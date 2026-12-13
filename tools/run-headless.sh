@@ -13,7 +13,8 @@
 #   NG2_TEST_AUDIO=disk  real audio output, written to <out_dir>/audio.raw
 #     (SDL's disk driver) instead of the null audio device
 #   NG2_TEST_AUDIO=pipewire NG2_PW_RUNTIME=<dir>  audio in real time through
-#     a private PipeWire at that runtime dir (one null sink, no sound cards)
+#     a private PipeWire at that runtime dir (one null sink, no sound cards);
+#     NG2_TEST_PULSE_SERVER=unix:<dir>/pulse/native its pipewire-pulse too (#217)
 set -euo pipefail
 
 secs=${1:?seconds}
@@ -27,8 +28,8 @@ mkdir -p "$out/xdg/data" "$out/xdg/config" "$out/xdg/cache" "$out/user" "$out/ho
 # originals are never opened).
 if [[ -n ${NG2_SAVE_FROM:-} ]]; then cp -a "$NG2_SAVE_FROM/." "$out/user/"; fi
 
-# Settings from the user's shell (REX_* cvar variables) must not leak in.
-unset $(compgen -e | grep '^REX') 2>/dev/null || true
+# Settings from the user's shell (REX_* cvar variables) must not leak in; REX_TEST_* switches may.
+unset $(compgen -e | grep '^REX' | grep -v '^REX_TEST_') 2>/dev/null || true
 
 # Runs inside gamescope: start the game, take the requested screenshots.
 # The game gets its own time limit: one that hangs would otherwise outlive
@@ -65,7 +66,7 @@ elif [ "${NG2_TEST_AUDIO:-}" = pipewire ]; then
   # A real-time audio device on a private PipeWire (NG2_PW_RUNTIME: its
   # runtime dir, one null sink, no sound cards), never the user's.
   audio=(NG2_AUDIO=1 SDL_AUDIO_DRIVER=pipewire PIPEWIRE_RUNTIME_DIR="${NG2_PW_RUNTIME:?NG2_PW_RUNTIME}"
-         PULSE_SERVER=disabled)
+         PULSE_SERVER="${NG2_TEST_PULSE_SERVER:-disabled}")
 fi
 
 exec env -u WAYLAND_DISPLAY -u DISPLAY HOME="$out/home" NG2_CONFIG="$out/ng2.toml" \

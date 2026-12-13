@@ -16,6 +16,7 @@
 #include <vector>
 
 #include <SDL3/SDL.h>
+#include <rex/audio/sdl/sdl_audio_driver.h>
 #include <rex/filesystem.h>
 #include <rex/logging.h>
 
@@ -68,6 +69,7 @@ struct HostMovie::State {
   SwsContext* scaler = nullptr;
   SwrContext* resampler = nullptr;
   SDL_AudioStream* audioOut = nullptr;
+  bool audioInit = false;  // (SDL's audio taken for it: given back when it closes, so the game's output can change driver)
   int outputChannels = 2;
   double startTime = 0.0;  // the first video frame's timestamp
   double decodedTime = 0.0;  // the latest decoded frame's time
@@ -104,8 +106,14 @@ struct HostMovie::State {
     if (audioThread.joinable()) {
       audioThread.join();
     }
-    if (audioOut) {
-      SDL_DestroyAudioStream(audioOut);
+    if (audioOut || audioInit) {
+      std::lock_guard<std::mutex> sdlLock(rex::audio::sdl::AudioSubsystemMutex());
+      if (audioOut) {
+        SDL_DestroyAudioStream(audioOut);
+      }
+      if (audioInit) {
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+      }
     }
     swr_free(&resampler);
     sws_freeContext(scaler);
@@ -133,10 +141,6 @@ struct HostMovie::State {
   }
 
   bool OpenAudioOutput() {
-    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
-      REXLOG_WARN("movie: {}: no audio ({})", name, SDL_GetError());
-      return false;
-    }
     // Mono, stereo and 5.1 go out as they are (SDL's channel order matches
     // FFmpeg's), so the system mixes them for its speakers; anything else
     // becomes stereo.
@@ -155,13 +159,20 @@ struct HostMovie::State {
       REXLOG_WARN("movie: {}: cannot convert its audio", name);
       return false;
     }
+    std::lock_guard<std::mutex> sdlLock(rex::audio::sdl::AudioSubsystemMutex());
+    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+      REXLOG_WARN("movie: {}: no audio ({})", name, SDL_GetError());
+      return false;
+    }
     SDL_AudioSpec spec{SDL_AUDIO_F32, outputChannels, 48000};
     audioOut =
         SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
     if (!audioOut) {
       REXLOG_WARN("movie: {}: no audio device ({})", name, SDL_GetError());
+      SDL_QuitSubSystem(SDL_INIT_AUDIO);
       return false;
     }
+    audioInit = true;
     return true;
   }
 
