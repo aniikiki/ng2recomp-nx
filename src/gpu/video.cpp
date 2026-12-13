@@ -1179,8 +1179,13 @@ struct CachedTexture {
   uint64_t contentHash = 0;
   uint64_t checkedFrame = ~0ull;
   uint64_t changedFrame = 0;
+  uint64_t unlockStamp = 0;
 };
 std::unordered_map<uint64_t, CachedTexture> g_textures;
+// Per-4KB-page counter bumped when D3D unlocks a dirty texture (d3d_hooks.cpp, #218), and a
+// global sequence checked once per GetTexture lookup to drop the per-frame memo when needed.
+std::atomic<uint64_t> g_textureUnlockSeq{0};
+std::array<std::atomic<uint64_t>, (GUEST_MEMORY_SIZE >> 12)> g_textureUnlockPage{};
 // A guest coordinate (pixel edge) at a target's scale, in host pixels: at a
 // half scale, odd ones land on a host pixel's centre, which the rasterizer
 // gives to the shape starting there (top-left rule): rounded down, the same
@@ -1464,6 +1469,7 @@ struct ResolvedMemory {
   uint32_t size = 0;
   uint64_t hash = 0;
   uint64_t checkedFrame = ~0ull;
+  uint64_t unlockStamp = 0;
   bool stale = false;
 };
 std::unordered_map<uint32_t, ResolvedMemory> g_resolvedMemory;
@@ -3512,6 +3518,10 @@ HostTexture* GetResolveDestination(uint32_t address, const xenos::xe_gpu_texture
                                             GUEST_MEMORY_SIZE - address));
   memory.hash = ResolvedMemoryHash(address, memory.size);
   memory.checkedFrame = g_logicFrameCount;
+  memory.unlockStamp =
+      (address >> 12) < g_textureUnlockPage.size()
+          ? g_textureUnlockPage[address >> 12].load(std::memory_order_acquire)
+          : 0;
   memory.stale = false;
   return slot.get();
 }
@@ -3545,8 +3555,13 @@ bool ResolveCurrent(uint32_t address) {
     return true;
   }
   auto& memory = it->second;
-  if (!memory.stale && memory.checkedFrame != g_logicFrameCount) {
+  const uint64_t unlockStamp =
+      (address >> 12) < g_textureUnlockPage.size()
+          ? g_textureUnlockPage[address >> 12].load(std::memory_order_acquire)
+          : 0;
+  if (!memory.stale && (memory.checkedFrame != g_logicFrameCount || unlockStamp != memory.unlockStamp)) {
     memory.checkedFrame = g_logicFrameCount;
+    memory.unlockStamp = unlockStamp;
     memory.stale = ResolvedMemoryHash(address, memory.size) != memory.hash;
     if (memory.stale && Tracing()) {
       TraceLog("video: resolve memory {:#x} overwritten", address);
@@ -4904,18 +4919,25 @@ uint32_t LookUpTexture(const xenos::xe_gpu_texture_fetch_t& fetch) {
   // The button atlas and its palette too, with the prompts shown in the hash.
   bool promptTexture = cached.host && cached.host->prompts;
   header |= promptTexture;
+  const uint64_t unlockStamp =
+      (base >> 12) < g_textureUnlockPage.size()
+          ? g_textureUnlockPage[base >> 12].load(std::memory_order_acquire)
+          : 0;
+  bool unlocked = cached.host && unlockStamp != cached.unlockStamp;
   bool stable = cached.host && !header && cached.checkedFrame != ~0ull &&
                 g_logicFrameCount - cached.changedFrame > kTextureStableFrames;
   // (stable ones on their own turn, from the key, as the memory ranges: the
   // textures of a stage came due together, 6 MB hashed one frame in 8; at
   // most twice as long for one not drawn on its turn)
-  bool due = stable ? ((g_logicFrameCount + (key >> 59)) % kTextureRecheckFrames == 0 &&
-                       cached.checkedFrame != g_logicFrameCount) ||
-                          g_logicFrameCount - cached.checkedFrame >= 2 * kTextureRecheckFrames
-                    : cached.checkedFrame != g_logicFrameCount;
+  bool due = unlocked ||
+             (stable ? ((g_logicFrameCount + (key >> 59)) % kTextureRecheckFrames == 0 &&
+                        cached.checkedFrame != g_logicFrameCount) ||
+                           g_logicFrameCount - cached.checkedFrame >= 2 * kTextureRecheckFrames
+                     : cached.checkedFrame != g_logicFrameCount);
   g_profile.textureLookups++;
   if (due) {
     cached.checkedFrame = g_logicFrameCount;
+    cached.unlockStamp = unlockStamp;
     g_profile.hashedBytes += guestSize + layout.mipsSize;
     const uint8_t* data = guest::Physical(base);
     const uint8_t* mipData = guest::Physical(layout.mipAddress);
@@ -4977,14 +4999,17 @@ std::unordered_map<FetchKey, uint32_t, FetchKeyHash> g_frameTextures;
 // it's stamped with: older ones are empty).
 struct FrameTextureKeys {
   uint64_t frame = ~0ull;
+  uint64_t unlockSeq = 0;
   std::vector<FetchKey> keys;
 };
 std::unordered_map<uint32_t, FrameTextureKeys> g_frameTexturesByBase;
 uint64_t g_frameTexturesFrame = ~0ull;
+uint64_t g_frameTexturesUnlockSeq = 0;
 
 void ForgetFrameTextures(uint32_t base) {
   auto it = g_frameTexturesByBase.find(base);
-  if (it == g_frameTexturesByBase.end() || it->second.frame != g_logicFrameCount) {
+  if (it == g_frameTexturesByBase.end() || it->second.frame != g_logicFrameCount ||
+      it->second.unlockSeq != g_frameTexturesUnlockSeq) {
     return;
   }
   for (const FetchKey& key : it->second.keys) {
@@ -4995,8 +5020,10 @@ void ForgetFrameTextures(uint32_t base) {
 
 uint32_t GetTexture(const xenos::xe_gpu_texture_fetch_t& fetch) {
   StageTimer timer(Stage::kTexture);
-  if (g_frameTexturesFrame != g_logicFrameCount) {
+  const uint64_t unlockSeq = g_textureUnlockSeq.load(std::memory_order_acquire);
+  if (g_frameTexturesFrame != g_logicFrameCount || g_frameTexturesUnlockSeq != unlockSeq) {
     g_frameTexturesFrame = g_logicFrameCount;
+    g_frameTexturesUnlockSeq = unlockSeq;
     g_frameTextures.clear();
   }
   FetchKey key;
@@ -5005,8 +5032,9 @@ uint32_t GetTexture(const xenos::xe_gpu_texture_fetch_t& fetch) {
   if (inserted) {
     it->second = LookUpTexture(fetch);
     FrameTextureKeys& byBase = g_frameTexturesByBase[uint32_t(fetch.base_address) << 12];
-    if (byBase.frame != g_logicFrameCount) {
+    if (byBase.frame != g_logicFrameCount || byBase.unlockSeq != g_frameTexturesUnlockSeq) {
       byBase.frame = g_logicFrameCount;
+      byBase.unlockSeq = g_frameTexturesUnlockSeq;
       byBase.keys.clear();
     }
     byBase.keys.push_back(key);
@@ -10895,6 +10923,14 @@ void OnClear(uint32_t device, uint32_t rectCount, const int32_t (*rects)[4], uin
   PutSurfaces(device);
   Put(a);
   SendRecord();
+}
+
+void OnTextureUnlock(uint32_t address) {
+  const uint32_t page = PhysicalAddress(address) >> 12;
+  if (page < g_textureUnlockPage.size()) {
+    g_textureUnlockPage[page].fetch_add(1, std::memory_order_release);
+    g_textureUnlockSeq.fetch_add(1, std::memory_order_release);
+  }
 }
 
 void OnResolve(uint32_t device, uint32_t flags, uint32_t sourceRect, uint32_t destTexture,

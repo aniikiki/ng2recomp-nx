@@ -56,6 +56,9 @@ void SetResolvesSkipped(bool on);
 bool ResolvesSkipped();
 void OnResolve(uint32_t device, uint32_t flags, uint32_t sourceRect, uint32_t destTexture,
                uint32_t destPoint, uint32_t clearColor, float clearZ, uint32_t clearStencil);
+// A CPU-written guest texture unlocked (D3D generic resource unlock): checked on its next draw
+// instead of waiting for kTextureRecheckFrames (#218).
+void OnTextureUnlock(uint32_t address);
 void OnSwap(uint32_t device, uint32_t frontBuffer);
 // Whether a frame is presented before the D3D library's Swap (Input Latency Low, Lowest) or after it.
 bool PresentsBeforeSwapWait();

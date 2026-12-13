@@ -262,6 +262,29 @@ REX_HOOK_RAW(sub_8375F810) {
   __imp__sub_8375F810(ctx, base);
 }
 
+// Generic resource unlock(resource, base, mip): decrements the lock count in Common and, on the
+// last unlock, flushes dirty BaseFlush/MipFlush ranges for CPU-cached resources (docs/d3d-map-a.md,
+// TU0 8373E848). Write-combined textures leave BaseFlush at 0xFFFF0000, so any texture's final
+// unlock marks it to be re-hashed on its next draw instead of waiting for kTextureRecheckFrames
+// (XUI's glyph atlas on a ninja scroll, #218).
+REX_EXTERN(__imp__sub_83763FD0);
+REX_HOOK_RAW(sub_83763FD0) {
+  uint32_t resource = 0, texBase = 0, preCommon = 0;
+  if (ng2::video::IsNativeRenderer() && ctx.r3.u32 && ctx.r4.u32) {
+    preCommon = ng2::guest::Load32(ctx.r3.u32);
+    // D3DCOMMON_TYPE_TEXTURE == 3 (bits 0-3).
+    if ((preCommon & 0xFu) == 3u) {
+      resource = ctx.r3.u32;
+      texBase = ctx.r4.u32;
+    }
+  }
+  __imp__sub_83763FD0(ctx, base);
+  // Lock count (bits 8-11) transitioned to 0 (checked post-call too in case two unlocks raced).
+  if (texBase && ((preCommon & 0xF00u) == 0x100u || (ng2::guest::Load32(resource) & 0xF00u) == 0u)) {
+    ng2::video::OnTextureUnlock(texBase);
+  }
+}
+
 // The callback handshake(dev, command buffer, flags, callback, argument) ->
 // command buffer: a CPU callback when the GPU gets there.
 REX_EXTERN(__imp__sub_8375FD30);
