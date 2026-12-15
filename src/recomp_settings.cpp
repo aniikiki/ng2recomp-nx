@@ -240,6 +240,8 @@ constexpr Setting kSettings[] = {
     {u"Screen Shake", {u"On", u"Off"}, 2, "screen_shake", Kind::kOnOff},
     // (cheats.cpp)
     {u"Infinite Ammo", {u"On", u"Off"}, 2, "cheat_infinite_ammo", Kind::kOnOff},
+    {u"Auto Guard", {u"On", u"Off"}, 2, "cheat_auto_guard", Kind::kOnOff},
+    {u"Ultimate Techniques", {u"Original", u"No Essence", u"Off"}, 3, "ut_mode", Kind::kLevel},
 };
 // The window sizes for the chosen aspect ratio.
 const WindowSize* WindowSizes() {
@@ -318,7 +320,7 @@ constexpr Page kPages[] = {
     // shows for its sixth category; builder sub_836D57B8), run as page 11
     // (the Options loop runs page 6 inline, 11 through sub_823E7C40); no
     // Restore Defaults of its own: ours.
-    {u"Gameplay", 11, 0x400, {{Row(27), Row(31), Row(32)}}, 3, 6},
+    {u"Gameplay", 11, 0x400, {{Row(27), Row(31), Row(32), Row(44)}}, 4, 6},
     // On the Options screen's page object for Return to Main Menu (8), an
     // empty page it makes and never shows (ShowControlsPage), run as page 7
     // (Restore Default's: its handler sub_823E82E0); its Restore Defaults is
@@ -328,8 +330,8 @@ constexpr Page kPages[] = {
     {u"Achievements", 7, 0x1E0, {}, 0, 8, false, true},
     // Last: on the title its question until unlocked, in game only once unlocked.
     {u"Cheats", 3, 0x13E0,
-     {{Row(8), Row(9), Row(34), Row(35), Row(11), Row(42), Row(24), Row(25), Row(26)}},
-     9},
+     {{Row(8), Row(9), Row(34), Row(35), Row(11), Row(42), Row(43), Row(24), Row(25), Row(26)}},
+     10},
 };
 constexpr uint32_t kPageCount = std::size(kPages);
 constexpr std::u16string_view kRestoreText = u"Restore Defaults";
@@ -1684,6 +1686,8 @@ std::u16string_view NoteOf(std::string_view name) {
       {"cheat_one_hit_kill", u"Enemies fall to one hit."},
       {"cheat_instant_charge", u"Charged attacks without the wait."},
       {"cheat_infinite_ammo", u"Arrows and special shuriken are never used up."},
+      {"cheat_auto_guard", u"Ryu blocks any hit he could have guarded."},
+      {"ut_mode", u"No Essence: essence doesn't charge UTs. Off: disables UT charging."},
       {"skip_intro", u"Straight to the title screen."},
       {"modern_camera", u"The camera of Master Edition."},
       {"free_camera_ot_ut", u"Move the camera during Obliteration and Ultimate Techniques."},

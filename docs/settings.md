@@ -28,7 +28,8 @@ each defaults to the game's own behaviour.
   Limit, Match Refresh or 120 FPS; it turns Frame Interpolation off, and Frame Interpolation turns it off)
 - **Cheats**: Infinite Health; Infinite Ninpo (each cast's ninpo filled back); One Hit Kill (any
   hit that does damage kills the enemy); Instant Charge (Ultimate Techniques charge at once); Infinite Ammo
-  (arrows and special shuriken aren't used up); Unlock Costumes;
+  (arrows and special shuriken aren't used up); Auto Guard (Ryu automatically blocks any hit he could have
+  guarded, without blocking unblockables or interrupting moves); Unlock Costumes;
   All Weapons and Ninpo (Level 1 or 3: every melee and projectile weapon, ninpo and ammo, given at a
   new game, a load and a stage's start; what it gives stays in the save when it's turned off, as
   items found); All Crystal Skulls; Max HP and Ninpo (the life and ninpo upgrades full while it's
@@ -47,7 +48,8 @@ each defaults to the game's own behaviour.
   either way); Modern Camera (Master Edition's camera, from the modern versions of the game: a
   freer camera that follows less tightly); OT/UT Free Camera
   (the camera stays under your control during Obliteration Techniques, Ultimate Techniques and
-  throws)
+  throws); Ultimate Techniques (Original, the default; No Essence: essence orbs are not drawn in to
+  immediately charge Ultimate Techniques; Off: disables Ultimate Technique charging)
 - **Controls**: a table of the game's actions, each with two keys (or mouse buttons) and a
   controller button. Confirm on a cell, then press the key or the button (Ninpo and Wind Run take
   one button or two held together); X clears a cell, Y gives the row its defaults, and Default

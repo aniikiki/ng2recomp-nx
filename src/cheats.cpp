@@ -52,6 +52,7 @@
 // are as before.
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 
@@ -70,6 +71,9 @@ REXCVAR_DEFINE_BOOL(cheat_unlock_costumes, false, "Cheats", "Every costume");
 REXCVAR_DEFINE_BOOL(cheat_one_hit_kill, false, "Cheats", "Any hit that does damage kills the enemy");
 REXCVAR_DEFINE_BOOL(cheat_instant_charge, false, "Cheats", "Ultimate Techniques charge at once");
 REXCVAR_DEFINE_BOOL(cheat_infinite_ammo, false, "Cheats", "Projectiles don't use up their ammo");
+REXCVAR_DEFINE_BOOL(cheat_auto_guard, false, "Cheats", "Ryu blocks any hit he could have guarded");
+REXCVAR_DEFINE_INT32(ut_mode, 0, "Gameplay",
+                     "Ultimate Techniques: 0 Original, 1 No Essence Charge, 2 Off");
 
 namespace {
 
@@ -239,7 +243,8 @@ void CheatsFrame() {
   if (REXCVAR_GET(cheat_infinite_ninpo) && (ng2::aspect::HudShown() || HudInPlay())) {
     FillPlayerNinpo();
   }
-  if (REXCVAR_GET(cheat_instant_charge) && (ng2::aspect::HudShown() || HudInPlay())) {
+  if (REXCVAR_GET(cheat_instant_charge) && REXCVAR_GET(ut_mode) < 2 &&
+      (ng2::aspect::HudShown() || HudInPlay())) {
     ChargePlayer();
   }
 }
@@ -320,4 +325,97 @@ REX_HOOK_RAW(sub_82469B30) {
     }
   }
   __imp__sub_82469B30(ctx, base);
+}
+
+// Auto Guard: sub_82370050 evaluates whether Ryu's current move can cancel
+// into guard, calling sub_82370448(0x84F11FF0, 3, 1) (action slot 3 = Block)
+// at five sites once all move/state preconditions pass, and sets +20252 on
+// the player controller when Block is held. We observe whether any of those
+// sites was reached without altering sub_82370050's own result (so player
+// moves are never interrupted), and only assert guard inside sub_8237C808
+// when an incoming hit is actually resolved. sub_8237C808's own unblockable
+// check (r27 & 0x8) runs afterward, so unblockables still hit.
+namespace {
+constexpr uint32_t kPlayerController = 0x84F11FF0;
+constexpr uint32_t kControllerActorOffset = 2520;
+constexpr uint32_t kControllerStateOffset = 2524;
+constexpr uint32_t kGuardFlagOffset = 20252;
+std::atomic<bool> g_autoGuardCanBlock{false};
+thread_local bool g_inAutoGuardHit = false;
+
+bool PlayerInputEnabled(uint32_t ctrl) {
+  uint32_t state = ng2::guest::Load32(ctrl + kControllerStateOffset);
+  return state >= 0x40000000u && state < 0xA0000000u && ng2::guest::Virtual(state)[2] != 0;
+}
+}  // namespace
+
+REX_EXTERN(__imp__sub_82370050);
+REX_HOOK_RAW(sub_82370050) {
+  g_autoGuardCanBlock.store(false, std::memory_order_relaxed);
+  __imp__sub_82370050(ctx, base);
+}
+
+REX_EXTERN(__imp__sub_82370448);
+REX_HOOK_RAW(sub_82370448) {
+  uint32_t from = uint32_t(ctx.lr);
+  if (ctx.r3.u32 == kPlayerController && ctx.r4.u32 == 3 &&
+      PlayerInputEnabled(kPlayerController)) {
+    if (from == 0x82370124 || from == 0x823701A0 || from == 0x8237027C || from == 0x823702D4 ||
+        from == 0x82370338) {
+      g_autoGuardCanBlock.store(true, std::memory_order_relaxed);
+    } else if (g_inAutoGuardHit && (from == 0x8237CA64 || from == 0x8237CA90)) {
+      ctx.r3.u64 = 1;
+      return;
+    }
+  }
+  __imp__sub_82370448(ctx, base);
+}
+
+REX_EXTERN(__imp__sub_8237C808);
+REX_HOOK_RAW(sub_8237C808) {
+  uint32_t ctrl = ctx.r3.u32;
+  bool active = false;
+  bool prevInHit = g_inAutoGuardHit;
+  bool setGuardFlag = false;
+  uint32_t savedGuardFlag = 0;
+  if (REXCVAR_GET(cheat_auto_guard) && ctrl == kPlayerController) {
+    uint32_t actor = ng2::guest::Load32(ctrl + kControllerActorOffset);
+    if (actor >= 0x40000000u && actor < 0xA0000000u &&
+        ng2::guest::Virtual(actor)[kPlayerIndex] != 0xFF) {
+      active = true;
+      g_inAutoGuardHit = true;
+      if (g_autoGuardCanBlock.load(std::memory_order_relaxed)) {
+        savedGuardFlag = ng2::guest::Load32(ctrl + kGuardFlagOffset);
+        if (savedGuardFlag == 0) {
+          ng2::guest::Store32(ctrl + kGuardFlagOffset, 1);
+          setGuardFlag = true;
+        }
+      }
+    }
+  }
+  __imp__sub_8237C808(ctx, base);
+  if (active) {
+    g_inAutoGuardHit = prevInHit;
+    if (setGuardFlag) {
+      ng2::guest::Store32(ctrl + kGuardFlagOffset, savedGuardFlag);
+    }
+  }
+}
+
+// Ultimate Techniques mode (Gameplay): sub_823A74B0 reports whether Ryu is
+// currently charging a UT. Suppressing it at 0x824105B4 prevents nearby
+// essence orbs from being drawn in to charge a UT; also suppressing it at
+// 0x8238BA94 and 0x82552758 disables UT charge accumulation and the charge
+// aura completely.
+REX_EXTERN(__imp__sub_823A74B0);
+REX_HOOK_RAW(sub_823A74B0) {
+  int32_t mode = REXCVAR_GET(ut_mode);
+  if (mode > 0) {
+    uint32_t from = uint32_t(ctx.lr);
+    if (from == 0x824105B4 || (mode >= 2 && (from == 0x8238BA94 || from == 0x82552758))) {
+      ctx.r3.u64 = 0;
+      return;
+    }
+  }
+  __imp__sub_823A74B0(ctx, base);
 }
