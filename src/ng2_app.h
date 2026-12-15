@@ -24,6 +24,7 @@
 #include "dlc.h"
 #include "app_icon.h"
 #include "gameplay.h"
+#include "guest_addrs.h"
 #include "mods.h"
 #include "gpu/native_gpu.h"
 #include "gpu/video.h"
@@ -38,7 +39,7 @@ class Ng2App : public rex::ReXApp {
  public:
   // Title Update 3's default.xexp, for the World disc (the installers also
   // check its SHA-1: the Japanese release's TU3 has the same size).
-  static constexpr uintmax_t kTitleUpdate3Size = 2416640;
+  static constexpr uintmax_t kTitleUpdate3Size = ng2::addrs::kTitleUpdate3Size;
 
   using rex::ReXApp::ReXApp;
 

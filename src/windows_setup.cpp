@@ -1,6 +1,7 @@
 // ng2 - Ninja Gaiden II static recompilation
 
 #include "windows_setup.h"
+#include "guest_addrs.h"
 
 #ifdef _WIN32
 
@@ -48,7 +49,7 @@ constexpr const char* kTitle = "Ninja Gaiden II";
 // Title Update 3's default.xexp for the World disc (media ID 69F555CB): its
 // size (ng2_app.h checks the same) and SHA-1 (the Japanese release's TU3 has
 // the same size, and doesn't apply to this disc).
-constexpr uintmax_t kTitleUpdate3Size = 2416640;
+constexpr uintmax_t kTitleUpdate3Size = ng2::addrs::kTitleUpdate3Size;
 constexpr uint8_t kTitleUpdate3Sha1[20] = {0xe9, 0xdf, 0x57, 0x87, 0x81, 0x35, 0x5d,
                                            0x9a, 0x25, 0xe1, 0xc0, 0xad, 0xba, 0x8f,
                                            0xbb, 0x85, 0x93, 0x33, 0x45, 0x6a};

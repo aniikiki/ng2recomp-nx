@@ -18,12 +18,15 @@
 #include <rex/logging.h>
 #include <rex/types.h>
 
+#include "env.h"
+#include "guest_addrs.h"
 #include "gpu/guest.h"
 #include "gpu/video.h"
 #include "gpu/win_display.h"
 #include "high_fps/camera_120hz.h"
 #include "high_fps/input_120hz.h"
 #include "high_fps/state_bridge.h"
+#include "high_fps/vfr_math.h"
 #include "high_fps/vfr_predict.h"
 #include "movie/movie.h"
 
@@ -40,37 +43,8 @@ namespace ng2::high_fps {
 namespace {
 
 bool VfrAlphaLogEnabled() {
-  static const bool enabled = [] {
-#ifdef _WIN32
-    char* val = nullptr;
-    size_t len = 0;
-    const bool on = (_dupenv_s(&val, &len, "NG2_VFR_ALPHA_LOG") == 0 && val && val[0] == '1');
-    if (val) std::free(val);
-    return on;
-#else
-    const char* v = std::getenv("NG2_VFR_ALPHA_LOG");
-    return v && v[0] == '1';
-#endif
-  }();
+  static const bool enabled = ng2::env::IsOne("NG2_VFR_ALPHA_LOG");
   return enabled;
-}
-
-// The number of presentation slots a logic window holds on a step that divides
-// it evenly (P = k * step, within 0.4 ms): 2 at 120 Hz, 4 at 240 Hz. 0 when the
-// step does not divide the window (117 Hz: 2 * 8.55 = 17.1 > P, so a Pass 1
-// raised to alpha 1.0 would sit past T(n) + P and be rejected by the horizon
-// check - passes/frame back to 1.00).
-int SlotSubdivisions(int64_t periodNs, int64_t stepNs) {
-  if (periodNs <= 0 || stepNs <= 0) {
-    return 0;
-  }
-  for (int k = 2; k <= 8; k++) {
-    const int64_t span = int64_t(k) * stepNs;
-    if (span <= periodNs + 400'000LL && std::llabs(periodNs - span) <= 400'000LL) {
-      return k;
-    }
-  }
-  return 0;
 }
 
 // How early a pass starts recording before its own presentation slot: the
@@ -82,20 +56,10 @@ int64_t VfrPassLeadNs(const ng2::video::VfrPresentTelemetry& tel) {
   return std::clamp<int64_t>(workNs + 500'000LL, 1'000'000LL, 4'000'000LL);
 }
 
-constexpr uint32_t kQuitFlag = 0x83C07844;
-constexpr uint32_t kPostPasses = 0x84C55758;
-constexpr uint32_t kSceneActive = 0x859EEB64 + 1324;  // 0x859EF090
-constexpr uint32_t kRenderMgrSlotParity = 0x859EEB64 + 1316;
-constexpr uint32_t kStagePoseParity = 0x851E2320;
-constexpr uint32_t kRenderCounter = 0x84C5572C;
-constexpr uint32_t kRenderEndFlagA = 0x84C55B48;
-constexpr uint32_t kRenderEndFlagB = 0x84C55B4C;
-constexpr uint32_t kSwapCounter = 0x84C55B54;
-constexpr uint32_t kVblankInterval = 0x84C5342C;
-constexpr uint32_t kCutscene30fpsFlag = 0x84C555D8;
-constexpr uint32_t kGammaDirty = 0x83C07820;
-constexpr uint32_t kTileResetFlag = 0x859F0518;
-constexpr uint32_t kRenderMgr = 0x859EEB64;
+using namespace ng2::addrs::render;
+using ng2::guest::Load64;
+using ng2::guest::Store32;
+using ng2::guest::Store64;
 
 struct SubFrameSnapshot {
   uint32_t postPasses = 0;
@@ -114,18 +78,6 @@ struct SubFrameSnapshot {
   uint32_t ring0Addr = 0;
   uint32_t ring1Addr = 0;
 };
-
-void Store32(uint32_t address, uint32_t value) {
-  *reinterpret_cast<uint32_t*>(ng2::guest::Virtual(address)) = rex::byte_swap(value);
-}
-
-uint64_t Load64(uint32_t address) {
-  return rex::byte_swap(*reinterpret_cast<const uint64_t*>(ng2::guest::Virtual(address)));
-}
-
-void Store64(uint32_t address, uint64_t value) {
-  *reinterpret_cast<uint64_t*>(ng2::guest::Virtual(address)) = rex::byte_swap(value);
-}
 
 std::atomic<bool> g_vblank120Active{false};
 std::atomic<bool> g_overloadDegraded{false};
@@ -178,10 +130,7 @@ uint32_t g_fixedSkipLogCount = 0;
 int64_t g_fixedLastSkipLogNs = 0;
 
 bool OverloadGuardEnabled() {
-  static const bool on = [] {
-    const char* v = std::getenv("NG2_HIGH_FPS_NO_GUARD");
-    return !(v && v[0] == '1');
-  }();
+  static const bool on = !ng2::env::IsOne("NG2_HIGH_FPS_NO_GUARD");
   return on;
 }
 

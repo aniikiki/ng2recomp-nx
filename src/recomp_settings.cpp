@@ -45,6 +45,7 @@
 #include "gpu/menu_label.h"
 #include "high_fps/high_fps.h"
 #include "recomp_settings.h"
+#include "guest_addrs.h"
 #include "overlay.h"
 #include "achievements.h"
 #include "settings_panel.h"
@@ -90,24 +91,12 @@ constexpr uint32_t kOptionsScreen = 9;
 // Options state (sub_823E59A0): the page (0 the category list, 1 Game
 // Settings, past 11 closes Options), the page before this frame's, the
 // depth, and a cursor per page.
-constexpr uint32_t kPage = 0x83D017B0;
-constexpr uint32_t kLastPage = 0x83D017B4;
-constexpr uint32_t kDepth = 0x83D017B8;
-constexpr uint32_t kCursors = 0x83D017CC;
+using namespace ng2::addrs::options;
 constexpr uint32_t kCategoryPage = 0;
 constexpr uint32_t kClosed = 0xFF;  // what the category list's Back sets
-// The pad state, the player's pad, and the menu model.
-constexpr uint32_t kPadState = 0x84F5BBD8;
-constexpr uint32_t kPlayerPad = 0x84C3DA3E;
-constexpr uint32_t kMenuModel = 0x8532EDB0;
-constexpr uint32_t kCursorSound = 0x8206EE68;  // the float the sounds take
 constexpr uint32_t kEnter = 6;
 constexpr uint32_t kLeave = 7;
 
-// An arrow list (made once: its arrows are the title panel's pictures).
-constexpr uint32_t kListVtable = 0x822869B0;
-constexpr uint32_t kListSize = 0x270;
-constexpr uint32_t kPlayTimeText = 0x859F5574;  // UTF-16, from sub_836D0E90
 constexpr uint32_t kPageRows = 0x10;           // a page object's row count
 constexpr uint32_t kMaxPageRows = 32;  // a page's settings
 

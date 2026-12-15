@@ -60,6 +60,18 @@ inline float LoadFloat(uint32_t address) {
   return value;
 }
 
+inline void Store32(uint32_t address, uint32_t value) {
+  *reinterpret_cast<uint32_t*>(Virtual(address)) = rex::byte_swap(value);
+}
+
+inline uint64_t Load64(uint32_t address) {
+  return rex::byte_swap(*reinterpret_cast<const uint64_t*>(Virtual(address)));
+}
+
+inline void Store64(uint32_t address, uint64_t value) {
+  *reinterpret_cast<uint64_t*>(Virtual(address)) = rex::byte_swap(value);
+}
+
 // D3D device fields (docs/d3d-map-*.md).
 namespace device {
 constexpr uint32_t kRenderTargets = 0x3090;  // 4 x D3DSurface*
