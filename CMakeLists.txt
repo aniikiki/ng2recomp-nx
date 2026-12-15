@@ -90,7 +90,9 @@ set(NG2_SOURCES
     src/camera.cpp
     src/screen_shake.cpp
     "${CMAKE_CURRENT_BINARY_DIR}/camera_records.cpp"
+    src/gpu/kernel_waits.cpp
     src/gpu/video.cpp
+    src/gpu/video_draw_worker.cpp
     src/gpu/interp.cpp
     src/gpu/native_gpu.cpp
     src/gpu/win_display.cpp
@@ -183,6 +185,7 @@ else()
     add_executable(ng2_dump_image tools/dump_image/main.cpp)
     target_link_libraries(ng2_dump_image PRIVATE rex::runtime)
 
+    option(NG2_REBUILD_XENOS_RECOMP "Re-run XenosRecomp sub-build on every incremental build" OFF)
     include(ExternalProject)
     ExternalProject_Add(xenos_recomp
         SOURCE_DIR "${NG2_XENOS_RECOMP_DIR}"
@@ -195,7 +198,7 @@ else()
             -DXENOS_RECOMP_DXIL=OFF
         BUILD_BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/xenos_recomp/XenosRecomp/XenosRecomp"
         INSTALL_COMMAND ""
-        BUILD_ALWAYS ON)
+        BUILD_ALWAYS ${NG2_REBUILD_XENOS_RECOMP})
 
     set(NG2_SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
     set(NG2_SHADER_CACHE "${NG2_SHADER_DIR}/ng2_shader_cache.cpp")

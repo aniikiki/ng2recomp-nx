@@ -12,6 +12,8 @@
 // guest address, which is also how Swap finds the front buffer.
 
 #include "video.h"
+#include "kernel_waits.h"
+#include "video_internal.h"
 
 #include "../achievements.h"
 #include "../aspect.h"
@@ -178,6 +180,27 @@ namespace xenos = rex::graphics::xenos;
 namespace reg = rex::graphics::reg;
 
 namespace ng2::video {
+namespace detail {
+std::recursive_mutex g_mutex;
+const std::vector<ReplayBoneSpan>* g_swapBoneSpans = nullptr;
+uint64_t g_logicFrameCount = 0;
+std::mutex g_vfrTelemetryMutex;
+VfrPresentTelemetry g_vfrTel;
+thread_local int64_t t_workerPassWaitNs = 0;
+thread_local int64_t t_passPaceSleepNs = 0;
+}  // namespace detail
+using detail::BoneSpan;
+using detail::GUEST_MEMORY_SIZE;
+using detail::ReplayBoneSpan;
+using detail::SteadyNs;
+using detail::g_logicFrameCount;
+using detail::g_mutex;
+using detail::g_swapBoneSpans;
+using detail::g_swapChain;
+using detail::g_vfrTel;
+using detail::g_vfrTelemetryMutex;
+using detail::t_passPaceSleepNs;
+using detail::t_workerPassWaitNs;
 
 void RequestDisplayRate();  // (the display clock, below)
 // The game's vblank count (0x84C55B50, its time) at each present: frames that
@@ -265,11 +288,14 @@ struct DescriptorAllocator {
   }
 };
 
-std::recursive_mutex g_mutex;
-
 std::unique_ptr<RenderInterface> g_interface;
 std::unique_ptr<RenderDevice> g_device;
 std::unique_ptr<RenderCommandQueue> g_queue;
+}  // namespace
+namespace detail {
+std::unique_ptr<RenderSwapChain> g_swapChain;
+}  // namespace detail
+namespace {
 std::unique_ptr<RenderCommandList> g_commandLists[NUM_FRAMES];
 // The frame's prologue: a command list of its own, submitted just before the
 // frame's (on its own: PrologueMode), holding the guest memory copies that
@@ -283,7 +309,6 @@ std::unique_ptr<RenderCommandSemaphore> g_acquireSemaphores[NUM_FRAMES];
 // next frame in flight starts.
 std::vector<std::unique_ptr<RenderCommandSemaphore>> g_renderSemaphores;
 bool g_commandListPending[NUM_FRAMES];
-std::unique_ptr<RenderSwapChain> g_swapChain;
 
 // NG2_LATENCY_LOG=1, from the pad to the screen: the time each frame read
 // the pad (the main thread's input update), carried to the frame's present
@@ -297,7 +322,6 @@ struct TaggedPresent {
 std::mutex g_taggedMutex;
 TaggedPresent g_tagged[64];
 
-int64_t SteadyNs();
 // (NG2_LATENCY_LOG) which: 0 the frame's first picture, 1 its own (the last)
 void NotePadToPresent(int64_t ns, int which) {
   static std::mutex mutex;
@@ -320,11 +344,6 @@ void NotePadToPresent(int64_t ns, int which) {
   }
 }
 
-int64_t SteadyNs() {
-  return std::chrono::duration_cast<std::chrono::nanoseconds>(
-             std::chrono::steady_clock::now().time_since_epoch())
-      .count();
-}
 
 std::vector<std::unique_ptr<RenderFramebuffer>> g_swapChainFramebuffers;
 bool g_swapChainValid = false;
@@ -724,182 +743,6 @@ void ReportThreads() {
 #endif
 }
 
-// With NG2_PROFILE, every 5 s: where the game's threads block in the kernel
-// (sleeps, events, semaphores, critical sections), by thread and by the game
-// code that waits (the address of its call). The game's threads wait for each
-// other there, so a frame that is slow while no thread is busy shows up here.
-namespace kernel_waits {
-struct Entry {
-  const char* name;
-  uint32_t call;
-  int64_t ns;
-  uint32_t count;
-};
-// A critical section waited for: who held it as the wait began, and where.
-struct Held {
-  uint32_t holder;  // (its handle: the thread names end with it, "(F8000080)"; 0 unknown)
-  uint32_t holderCall, cs;
-  int64_t ns;
-  uint32_t count;
-};
-struct Buffer {
-  std::mutex mutex;
-  uint32_t tid = 0;
-  std::unordered_map<uint64_t, Entry> entries;
-  std::map<std::tuple<uint32_t, uint32_t, uint32_t>, Held> held;  // (holder, its call, lock)
-};
-std::mutex g_mutex;
-std::vector<std::shared_ptr<Buffer>> g_buffers;
-
-// A thread's name by id, looked up when reported (a new thread starts with
-// its creator's name and the game names it after).
-std::string ThreadName(uint32_t tid) {
-  std::string name;
-#if defined(_WIN32)
-  using GetDescription = HRESULT(WINAPI*)(HANDLE, PWSTR*);
-  static const auto getDescription = reinterpret_cast<GetDescription>(reinterpret_cast<void*>(
-      GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription")));
-  HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, DWORD(tid));
-  if (thread) {
-    PWSTR wide = nullptr;
-    if (getDescription && SUCCEEDED(getDescription(thread, &wide)) && wide) {
-      int bytes = WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr);
-      if (bytes > 1) {
-        name.resize(size_t(bytes - 1));
-        WideCharToMultiByte(CP_UTF8, 0, wide, -1, name.data(), bytes, nullptr, nullptr);
-      }
-      LocalFree(wide);
-    }
-    CloseHandle(thread);
-  }
-#else
-  if (FILE* f = std::fopen(fmt::format("/proc/self/task/{}/comm", tid).c_str(), "r")) {
-    char text[64] = {};
-    if (std::fgets(text, sizeof(text), f)) {
-      name = text;
-      while (!name.empty() && (name.back() == '\n' || name.back() == '\r')) {
-        name.pop_back();
-      }
-    }
-    std::fclose(f);
-  }
-#endif
-  return name.empty() ? fmt::format("thread {}", tid) : name;
-}
-
-uint32_t CurrentThreadId() {
-#if defined(_WIN32)
-  return uint32_t(GetCurrentThreadId());
-#else
-  return uint32_t(gettid());
-#endif
-}
-
-Buffer& Mine() {
-  thread_local std::shared_ptr<Buffer> mine;
-  if (!mine) {
-    mine = std::make_shared<Buffer>();
-    mine->tid = CurrentThreadId();
-    std::lock_guard lock(g_mutex);
-    g_buffers.push_back(mine);
-  }
-  return *mine;
-}
-
-void ObserveLock(uint32_t holderHandle, uint32_t holderLr, uint32_t cs, int64_t ns) {
-  Buffer& mine = Mine();
-  uint32_t call = holderLr ? holderLr - 4 : 0;
-  std::lock_guard lock(mine.mutex);
-  auto& held = mine.held[{holderHandle, call, cs}];
-  held.holder = holderHandle, held.holderCall = call, held.cs = cs, held.ns += ns, held.count++;
-}
-
-void Observe(const char* name, uint32_t lr, uint32_t, int64_t ns) {
-  Buffer& buffer = Mine();
-  auto* mine = &buffer;
-  std::lock_guard lock(mine->mutex);
-  uint32_t call = lr - 4;
-  auto& entry = mine->entries[(uint64_t(call) << 32) ^ uint64_t(uintptr_t(name))];
-  entry.name = name, entry.call = call, entry.ns += ns, entry.count++;
-}
-
-void Report() {
-  static bool started = false;
-  static auto last = std::chrono::steady_clock::now();
-  if (!started) {
-    started = true;
-    const char* off = std::getenv("NG2_PROFILE_KERNEL");  // (0: not timed)
-    if (!off || std::strcmp(off, "0") != 0) {
-      rex::SetWaitObserver(&Observe);
-      rex::SetLockObserver(&ObserveLock);
-    }
-    return;
-  }
-  auto now = std::chrono::steady_clock::now();
-  double seconds = std::chrono::duration<double>(now - last).count();
-  if (seconds < 5.0) {
-    return;
-  }
-  last = now;
-  const uint32_t self = CurrentThreadId();
-  struct Row {
-    double ms;
-    std::string text;
-  };
-  std::vector<Row> rows, heldRows;
-  std::lock_guard lock(g_mutex);
-  for (auto& buffer : g_buffers) {
-    std::lock_guard bufferLock(buffer->mutex);
-    if (buffer->entries.empty() && buffer->held.empty()) {
-      continue;
-    }
-    std::string thread = ThreadName(buffer->tid);
-    if (buffer->tid == self) {
-      thread += " (renderer)";
-    }
-    for (auto& [key, entry] : buffer->entries) {
-      double ms = entry.ns / 1e6 / seconds;
-      if (ms >= 2.0) {
-        const char* name = entry.name;
-        if (std::strncmp(name, "__imp__", 7) == 0) {
-          name += 7;
-        }
-        rows.push_back({ms, fmt::format("{}: {} at {:08X} {:.0f} ({:.0f} a second)", thread, name,
-                                        entry.call, ms, entry.count / seconds)});
-      }
-    }
-    buffer->entries.clear();
-    for (auto& [key, held] : buffer->held) {
-      double ms = held.ns / 1e6 / seconds;
-      if (ms >= 2.0) {
-        heldRows.push_back({ms, held.holder ? fmt::format("{} for {:08X} (its last call at {:08X}; lock {:08X}) {:.0f} ({:.0f} a second)",
-                                                         thread, held.holder, held.holderCall, held.cs, ms,
-                                                         held.count / seconds)
-                                             : fmt::format("{} for a thread that had let go (lock {:08X}) {:.0f} ({:.0f} a second)",
-                                                         thread, held.cs, ms, held.count / seconds)});
-      }
-    }
-    buffer->held.clear();
-  }
-  std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.ms > b.ms; });
-  std::string line;
-  for (size_t i = 0; i < rows.size() && i < 24; i++) {
-    line += fmt::format("{}{}", i ? "; " : " ", rows[i].text);
-  }
-  if (!line.empty()) {
-    REXLOG_INFO("kernel waits, ms each second:{}", line);
-  }
-  // (critical sections: the waiting thread, the one that held it and its last call)
-  std::sort(heldRows.begin(), heldRows.end(), [](const Row& a, const Row& b) { return a.ms > b.ms; });
-  line.clear();
-  for (size_t i = 0; i < heldRows.size() && i < 12; i++) {
-    line += fmt::format("{}{}", i ? "; " : " ", heldRows[i].text);
-  }
-  if (!line.empty()) {
-    REXLOG_INFO("locks waited for, ms each second:{}", line);
-  }
-}
-}  // namespace kernel_waits
 
 void ReportProfile() {
   ReportHitch();
@@ -999,7 +842,6 @@ void ReportProfile() {
 
 // Guest physical memory as the GPU sees it (512 MB): vertex data read by the
 // shaders and memory export targets, addressed like the console.
-constexpr uint64_t GUEST_MEMORY_SIZE = 512ull << 20;
 std::unique_ptr<RenderBuffer> g_guestMemory;
 uint64_t g_guestMemoryAddress = 0;
 // What g_guestMemory holds, byte for byte, as of the uploads recorded so far
@@ -1097,18 +939,6 @@ struct FrameRange {
 // Ranges drawn with this frame, each once.
 std::vector<FrameRange> g_frameRanges;
 
-// Per-pass Vertex Fetch Slot 94 snapshots captured at OnSwap on the render
-// thread before subsequent sub-frame passes overwrite 0x83C105D8[slot] in place.
-struct BoneSpan {
-  uint32_t address = 0;
-  uint32_t size = 0;
-};
-struct ReplayBoneSpan {
-  uint32_t address = 0;
-  uint32_t size = 0;
-  const uint8_t* data = nullptr;
-};
-const std::vector<ReplayBoneSpan>* g_swapBoneSpans = nullptr;
 
 // Per-frame upload memory for constants and copies.
 constexpr uint64_t UPLOAD_CHUNK_SIZE = 32ull << 20;
@@ -1219,7 +1049,6 @@ uint32_t RenderScaleHalves() {
 // frame's fence has passed.
 std::vector<std::unique_ptr<HostTexture>> g_garbage[NUM_FRAMES];
 uint64_t g_frameCount = 0;
-uint64_t g_logicFrameCount = 0;
 // Render scale: render targets and the textures resolved from them have this
 // many host pixels per guest pixel each way (render_scale, applied between
 // frames by ApplyRenderScale).
@@ -1638,8 +1467,7 @@ void PaceVfrSleepUntilNs(int64_t targetNs) {
   }
 }
 
-std::mutex g_vfrTelemetryMutex;
-VfrPresentTelemetry g_vfrTel;
+// Tracks real-time VFR pacing telemetry (defined in detail::).
 std::atomic<int64_t> g_vfrGpuFenceWaitNs{0};
 int64_t g_vfrPaceNextNs = 0;
 int64_t g_vfrPaceLastPeriodNs = 0;
@@ -2589,7 +2417,6 @@ bool ResolveReadbacksQueued(uint32_t frame);
 // noteWait: under gamescope, the wait counts toward a drain request
 // (NoteFrameWait). Not the read-back wait at the end of Present: earlier in
 // the frame, it is longer in a GPU-heavy scene without the game being ahead.
-thread_local int64_t t_workerPassWaitNs = 0;
 
 // The pacing sleep one pass took inside Present() - PaceVfrPresent,
 // EvenOutVfrBypassPresent, EvenOutPresent. It is a wait, not work: the draw
@@ -2603,7 +2430,6 @@ thread_local int64_t t_workerPassWaitNs = 0;
 // never cleared, and the worker's subtraction would silently be a no-op. In
 // that configuration any back-pressure the pacing causes in the worker shows up
 // in t_workerPassWaitNs (WaitForFrame), which is already subtracted.
-thread_local int64_t t_passPaceSleepNs = 0;
 
 void WaitForFrame(uint32_t frame, bool noteWait = true) {
   if (g_commandListPending[frame]) {
@@ -9946,984 +9772,47 @@ void RunSwap(uint32_t device, uint32_t frontBuffer, bool isFirstPass, bool advan
 }
 
 
-// The draw worker (NG2_DRAW_WORKER=1) ----------------------------------------
-//
-// The game's render thread only records each Direct3D call: the device's
-// 64-byte blocks that changed since the call before (the window 0x480-0x3200
-// the drawing reads), the call's arguments, and what it points to that the
-// game reuses at once (Clear's and Resolve's rects, the immediate-mode
-// vertices). A worker replays the records with the same code (Run*) against
-// a mirror of the device in guest memory, so the drawing reads the device as
-// before. Guest memory the drawing reads (vertex and index buffers, textures,
-// shaders, declarations) is read on the worker, later: the GPU steps
-// (native_gpu.cpp) wait for the worker to pass the calls before them, so a
-// fence the game waits on to reuse memory passes only once it was drawn, and
-// the game is held at most one frame ahead (at Swap). Shader creation drains
-// the worker and runs at the call. Edge of Time
-// Recompiled's render thread did the same.
 
-namespace {
-
-constexpr uint32_t kWindowBegin = 0x480, kWindowEnd = 0x3200, kBlock = 64;
-// The mirror: the device window, Swap's fields (the front buffer's format at
-// +0x3518, the gamma table at +0x3A8C, 1536 bytes), then Resolve's rect,
-// point and clear color.
-constexpr uint32_t kFrontFormat = 0x3518, kGamma = 0x3A8C, kGammaBytes = 1536;
-constexpr uint32_t kMirrorRect = 0x4100, kMirrorPoint = 0x4110, kMirrorColor = 0x4120;
-// Copies of objects the device points to, which the game may change or free
-// right after the call (on the console D3D copies them into the command
-// buffer at the call): the index buffer's header, the vertex declaration, a
-// resolve's or Swap's texture header. The mirror's pointer is set to the copy.
-constexpr uint32_t kIndexBufferField = 0x308C, kDeclarationField = 0x2E24;
-constexpr uint32_t kMirrorIndexBuffer = 0x4140, kIndexBufferBytes = 32;
-constexpr uint32_t kMirrorTexture = 0x4180, kTextureBytes = 64;
-constexpr uint32_t kMirrorDeclaration = 0x4200, kDeclarationMax = 52 + 64 * 12;
-// The 4 render targets' and the depth surface's objects (their fields at +0
-// to +40), the same way.
-constexpr uint32_t kSurfaceFields = 0x3090, kSurfaceCount = 5, kSurfaceBytes = 48;
-constexpr uint32_t kMirrorSurfaces = 0x4600;
-constexpr uint32_t kMirrorSize = 0x4800;
-// Immediate-mode data (HUD-sized): segmented guest physical staging pools (two
-// halves toggled at Swap) that grow on demand so large immediate-mode draws
-// (> 2 MB) are never dropped and same-frame draws never wrap over each other.
-constexpr uint32_t kInitialStagingChunk = 2u << 20;
-
-struct StagingChunk {
-  uint32_t address = 0;
-  uint32_t capacity = 0;
-  uint32_t used = 0;
-  uint32_t idleSwaps = 0;
-};
-
-enum class Rec : uint32_t { kDraw, kInline, kClear, kResolve, kSwap, kUiImagesUnder, kLogicFrame };
-struct RecHeader {
-  Rec type;
-  uint32_t bytes;  // the whole record, this header and the delta included
-};
-struct DrawArgs {
-  uint32_t primitive, start, count, indexed, startIndex;
-};
-// After the args of draws: the index buffer header (indexed draws), then the
-// declaration (its size first, 0: none).
-struct InlineArgs {
-  uint32_t primitive, baseVertex, vertexCount, count, indexed, wide, stride, vertexBytes,
-      indexBytes;
-};
-struct ClearArgs {
-  uint32_t count, flags, color, stencil;
-  float z;
-  int32_t rects[kMaxClearRects][4];
-};
-struct ResolveArgs {
-  uint32_t flags, texture, hasRect, hasPoint, hasColor, clearStencil;
-  float clearZ;
-  uint8_t rect[16], point[8], color[16], textureHeader[kTextureBytes];
-};
-struct SwapArgs {
-  uint32_t frontBuffer;
-  uint8_t isFirstPass;
-  uint8_t advanceLogicFrame;
-  uint8_t format[4];
-  uint8_t gamma[kGammaBytes];
-  uint8_t frontHeader[kTextureBytes];
-};
-
-struct DrawWorker {
-  std::mutex mutex;
-  std::condition_variable work_cv, done_cv;
-  std::vector<uint8_t> queue;  // (mutex) records not yet taken
-  bool waiting = false;        // (mutex) the worker sleeps for work
-  bool stop = false;           // (mutex)
-  std::thread thread;
-  std::atomic<bool> started{false};
-  // Records queued / replayed; Swaps queued / replayed.
-  std::atomic<uint64_t> queued{0}, done{0};
-  std::atomic<uint64_t> swapsQueued{0}, swapsDone{0};
-  // The lowest record count a waiter waits for (~0: none): the worker wakes
-  // waiters only once it gets there, not at every record.
-  std::atomic<uint64_t> wakeAt{~0ull};
-  uint64_t lastSwapRecord = 0;  // (producer) the last Swap's record count
-
-  // The game's render thread's side.
-  std::mutex producer;
-  std::vector<uint8_t> record;
-  std::vector<uint8_t> localQueue;  // batched records awaiting flush to queue
-  uint64_t localCount = 0;          // number of records in localQueue
-  // Dirty 64B-block masks (MSB-first, from sub_83767A10) for 0x780..0x2780.
-  std::atomic<uint64_t> dirtyVsConsts{~0ull};
-  std::atomic<uint64_t> dirtyPsConsts{~0ull};
-  std::atomic<bool> dirtyConstsFull{true};
-  uint8_t shadow[kWindowEnd] = {};
-  uint32_t device = 0;
-  bool surfaceValid = false;
-  uint8_t surfaceShadowPresent = 0;
-  uint8_t surfaceShadow[kSurfaceCount][kSurfaceBytes] = {};
-  bool ibValid = false, ibPresent = false;
-  uint8_t ibShadow[kIndexBufferBytes] = {};
-  bool declValid = false;
-  uint32_t declBytes = 0;
-  uint8_t declShadow[kDeclarationMax] = {};
-  std::vector<BoneSpan> boneSpans;
-  uint32_t lastBoneWord0 = 0, lastBoneWord1 = 0;
-  // An immediate-mode draw: its record (the device as at its call) waits for
-  // its data, which the game writes after the call.
-  struct {
-    bool pending = false;
-    std::vector<uint8_t> record;
-    uint32_t vertexData = 0, vertexBytes = 0, indexData = 0, indexBytes = 0;
-    std::thread::id thread;  // the one writing its data
-  } inl;
-  bool failed = false;  // (producer) no guest memory: the calls run at once
-  bool producerActive = false;  // (producer) true while recording into DrawWorker
-
-  // The worker's side: guest memory for the mirror and dynamic staging pools.
-  uint32_t mirror = 0;
-  std::vector<StagingChunk> stagingHalves[2];
-  uint32_t stagingHalf = 0;
-  size_t stagingChunkIdx = 0;
-  int64_t passStartNs = 0;
-  std::atomic<int64_t> avgSwapWorkNs{0};
-  std::vector<ReplayBoneSpan> replayBoneSpans;
-
-};
-// Never destroyed: an exit without DestroyHostDevice leaves the thread running
-// on it.
-DrawWorker& g_worker = *new DrawWorker;
-
-bool DrawWorkerEnabled() {
-  static const int overrideMode = [] {
-    const char* v = std::getenv("NG2_DRAW_WORKER");
-    if (!v || !v[0]) {
-      return -1;
-    }
-    return v[0] == '1' ? 1 : 0;
-  }();
-  if (overrideMode >= 0) {
-    return overrideMode != 0;
-  }
-  return ng2::high_fps::Enabled();
+static auto* const kFlushPendingDraw = &FlushPendingDraw;
+static auto* const kRunUiImagesUnder = &RunUiImagesUnder;
+static auto* const kConfiguredPresentMode = &ConfiguredPresentMode;
+static auto* const kVfrWantsMailbox = &VfrWantsMailbox;
+namespace detail {
+void FlushPendingDraw() { kFlushPendingDraw(); }
+void RunUiImagesUnder(uint32_t device) { kRunUiImagesUnder(device); }
+int32_t ConfiguredPresentMode() { return kConfiguredPresentMode(); }
+bool VfrWantsMailbox(int32_t configuredMode) { return kVfrWantsMailbox(configuredMode); }
+void RunClear(uint32_t device, uint32_t rectCount, const int32_t (*rects)[4], uint32_t flags,
+              uint32_t color, float z, uint32_t stencil) {
+  ng2::video::RunClear(device, rectCount, rects, flags, color, z, stencil);
 }
-
-uint32_t AllocGuest(uint32_t size) {
-  auto* heap = rex::Runtime::instance()->memory()->LookupHeapByType(true, 4096);
-  uint32_t address = 0;
-  if (!heap || !heap->Alloc(size, 4096,
-                            rex::memory::kMemoryAllocationReserve |
-                                rex::memory::kMemoryAllocationCommit,
-                            rex::memory::kMemoryProtectRead | rex::memory::kMemoryProtectWrite,
-                            true, &address)) {
-    return 0;
-  }
-  return address;
+void RunResolve(uint32_t device, uint32_t flags, uint32_t sourceRect, uint32_t destTexture,
+                uint32_t destPoint, uint32_t clearColor, float clearZ, uint32_t clearStencil) {
+  ng2::video::RunResolve(device, flags, sourceRect, destTexture, destPoint, clearColor, clearZ,
+                         clearStencil);
 }
-
-void FreeGuest(uint32_t address) {
-  if (!address) {
-    return;
-  }
-  auto* heap = rex::Runtime::instance()->memory()->LookupHeapByType(true, 4096);
-  if (heap) {
-    heap->Release(address);
-  }
+void RunCreateShader(uint32_t object, uint32_t container, bool pixel) {
+  ng2::video::RunCreateShader(object, container, pixel);
 }
-
-void TrimExtraStagingHalf(std::vector<StagingChunk>& chunks) {
-  while (chunks.size() > 1) {
-    FreeGuest(chunks.back().address);
-    chunks.pop_back();
-  }
-  if (!chunks.empty()) {
-    chunks[0].used = 0;
-    chunks[0].idleSwaps = 0;
-  }
+void RunDraw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t count,
+             bool indexed, uint32_t startIndex) {
+  ng2::video::RunDraw(device, primitive, startVertex, count, indexed, startIndex);
 }
-
-void Put(const void* data, size_t bytes) {
-  auto& r = g_worker.record;
-  size_t at = r.size();
-  r.resize(at + bytes);
-  std::memcpy(r.data() + at, data, bytes);
+void RunBeginVertices(uint32_t device, uint32_t primitive, uint32_t vertexCount, uint32_t stride,
+                      uint32_t vertexData) {
+  ng2::video::RunBeginVertices(device, primitive, vertexCount, stride, vertexData);
 }
-template <class T>
-void Put(const T& value) {
-  Put(&value, sizeof(value));
+void RunBeginIndexedVertices(uint32_t device, uint32_t primitive, uint32_t baseVertex,
+                             uint32_t vertexCount, uint32_t indexCount, bool wideIndices,
+                             uint32_t stride, uint32_t indexData, uint32_t vertexData) {
+  ng2::video::RunBeginIndexedVertices(device, primitive, baseVertex, vertexCount, indexCount,
+                                      wideIndices, stride, indexData, vertexData);
 }
-
-inline bool BlockEqual64(const uint8_t* a, const uint8_t* b) {
-#if defined(__AVX2__)
-  const __m256i x0 = _mm256_xor_si256(
-      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a)),
-      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b)));
-  const __m256i x1 = _mm256_xor_si256(
-      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + 32)),
-      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 32)));
-  return _mm256_testz_si256(_mm256_or_si256(x0, x1), _mm256_or_si256(x0, x1)) != 0;
-#else
-  uint64_t diff = 0;
-  for (uint32_t i = 0; i < 8; i++) {
-    uint64_t va, vb;
-    std::memcpy(&va, a + i * 8, 8);
-    std::memcpy(&vb, b + i * 8, 8);
-    diff |= (va ^ vb);
-  }
-  return diff == 0;
-#endif
+void RunSwap(uint32_t device, uint32_t frontBuffer, bool isFirstPass, bool advanceLogicFrame,
+             bool fromWorker) {
+  ng2::video::RunSwap(device, frontBuffer, isFirstPass, advanceLogicFrame, fromWorker);
 }
-
-// Starts a record: its header, then the device's changed blocks.
-void BeginRecord(Rec type, uint32_t device) {
-  auto& w = g_worker;
-  w.record.clear();
-  Put(RecHeader{type, 0});
-  bool fullConsts = w.dirtyConstsFull.exchange(false, std::memory_order_relaxed);
-  if (device != w.device) {
-    w.device = device;
-    std::memset(w.shadow, 0xA5, sizeof(w.shadow));  // all blocks sent again
-    w.shadow[kWindowBegin] ^= 0xFF;
-    w.surfaceValid = false;
-    w.ibValid = false;
-    w.declValid = false;
-    fullConsts = true;
-  }
-  static const bool forceFullScan = [] {
-    const char* v = std::getenv("NG2_FULL_RECORD_SCAN");
-    return v && v[0] == '1';
-  }();
-  if (forceFullScan) {
-    fullConsts = true;
-  }
-  size_t countAt = w.record.size();
-  Put(uint32_t(0));
-  uint32_t count = 0;
-  const uint8_t* dev = guest::Virtual(device);
-  auto checkBlock = [&](uint32_t off) {
-    if (BlockEqual64(dev + off, w.shadow + off)) {
-      return;
-    }
-    std::memcpy(w.shadow + off, dev + off, kBlock);
-    Put(off);
-    Put(dev + off, kBlock);
-    count++;
-  };
-
-  constexpr uint32_t kVsConstsBegin = 0x780;
-  constexpr uint32_t kPsConstsBegin = 0x1780;
-  constexpr uint32_t kConstsEnd = 0x2780;
-
-  // 1. Fetch constants (0x480..0x780, 12 blocks).
-  for (uint32_t off = kWindowBegin; off < kVsConstsBegin; off += kBlock) {
-    checkBlock(off);
-  }
-
-  // 2. Float constants (0x780..0x2780, 128 blocks): only check blocks marked
-  //    dirty by D3D's sub_83767A10 unless a full sync was requested.
-  uint64_t vsMask = w.dirtyVsConsts.exchange(0, std::memory_order_relaxed);
-  uint64_t psMask = w.dirtyPsConsts.exchange(0, std::memory_order_relaxed);
-  if (fullConsts) {
-    for (uint32_t off = kVsConstsBegin; off < kConstsEnd; off += kBlock) {
-      checkBlock(off);
-    }
-  } else {
-    while (vsMask) {
-      uint32_t bit = uint32_t(__builtin_clzll(vsMask));
-      checkBlock(kVsConstsBegin + bit * kBlock);
-      vsMask &= ~(1ull << (63u - bit));
-    }
-    while (psMask) {
-      uint32_t bit = uint32_t(__builtin_clzll(psMask));
-      checkBlock(kPsConstsBegin + bit * kBlock);
-      psMask &= ~(1ull << (63u - bit));
-    }
-  }
-
-  // 3. Booleans, registers and shader objects (0x2780..0x3200, 42 blocks).
-  for (uint32_t off = kConstsEnd; off < kWindowEnd; off += kBlock) {
-    checkBlock(off);
-  }
-
-  std::memcpy(w.record.data() + countAt, &count, 4);
-}
-
-// The surfaces' objects, after the delta of draws, clears and resolves.
-// Encodes a 5-bit present mask, a 5-bit changed mask, and only changed
-// surface headers (PointAt still runs for every active slot on Replay).
-void PutSurfaces(uint32_t device) {
-  auto& w = g_worker;
-  uint8_t presentMask = 0;
-  uint8_t changedMask = 0;
-  uint8_t objects[kSurfaceCount][kSurfaceBytes];
-  for (uint32_t i = 0; i < kSurfaceCount; i++) {
-    uint32_t surface = guest::Load32(device + kSurfaceFields + i * 4);
-    if (surface) {
-      presentMask |= uint8_t(1u << i);
-      std::memcpy(objects[i], guest::Virtual(surface), kSurfaceBytes);
-      if (!w.surfaceValid || !(w.surfaceShadowPresent & (1u << i)) ||
-          std::memcmp(objects[i], w.surfaceShadow[i], kSurfaceBytes) != 0) {
-        changedMask |= uint8_t(1u << i);
-        std::memcpy(w.surfaceShadow[i], objects[i], kSurfaceBytes);
-      }
-    }
-  }
-  w.surfaceShadowPresent = presentMask;
-  w.surfaceValid = true;
-  Put(presentMask);
-  Put(changedMask);
-  for (uint32_t i = 0; i < kSurfaceCount; i++) {
-    if (changedMask & (1u << i)) {
-      Put(objects[i], kSurfaceBytes);
-    }
-  }
-}
-
-void DrawWorkerThread();
-void FlushInline();
-void FlushLocalQueue();
-void WaitForWorker(uint64_t records);
-
-// The worker is used (under the producer lock): started on first use; without
-// its guest memory the calls run at once. If disabled at runtime after being
-// started, drains all pending records first so direct execution stays in order.
-bool Recording() {
-  auto& w = g_worker;
-  if (!DrawWorkerEnabled() || w.failed) {
-    if (w.producerActive) {
-      w.producerActive = false;
-      if (w.started.load(std::memory_order_acquire)) {
-        if (w.inl.pending && w.inl.thread == std::this_thread::get_id()) {
-          FlushInline();
-        }
-        FlushLocalQueue();
-        uint64_t pending = w.queued.load(std::memory_order_acquire);
-        if (pending) {
-          WaitForWorker(pending);
-        }
-        {
-          std::lock_guard tlock(g_vfrTelemetryMutex);
-          g_vfrTel.drawWorkerPendingSwaps = 0;
-          g_vfrTel.drawWorkerActive = false;
-        }
-        TrimExtraStagingHalf(w.stagingHalves[0]);
-        TrimExtraStagingHalf(w.stagingHalves[1]);
-        w.stagingChunkIdx = 0;
-        w.device = 0;  // re-send full device shadow if re-enabled later
-        w.dirtyConstsFull.store(true, std::memory_order_relaxed);
-      }
-      w.surfaceValid = false;
-      w.ibValid = false;
-      w.declValid = false;
-      w.boneSpans.clear();
-      w.lastBoneWord0 = 0;
-      w.lastBoneWord1 = 0;
-      w.avgSwapWorkNs.store(0, std::memory_order_relaxed);
-    }
-    return false;
-  }
-  if (!w.started.load(std::memory_order_acquire)) {
-    // The mirror is only read through virtual addresses: the system heap.
-    auto* mem = rex::Runtime::instance()->memory();
-    w.mirror = mem->SystemHeapAlloc(kMirrorSize, 4096);
-    uint32_t half0 = AllocGuest(kInitialStagingChunk);
-    uint32_t half1 = half0 ? AllocGuest(kInitialStagingChunk) : 0;
-    if (!w.mirror || !half0 || !half1) {
-      FreeGuest(half0);
-      FreeGuest(half1);
-      if (w.mirror) {
-        mem->SystemHeapFree(w.mirror);
-        w.mirror = 0;
-      }
-      REXLOG_WARN("video: draw worker: no guest memory for it, the calls run at once");
-      w.failed = true;
-      return false;
-    }
-    w.stagingHalves[0].push_back({half0, kInitialStagingChunk, 0});
-    w.stagingHalves[1].push_back({half1, kInitialStagingChunk, 0});
-    w.stagingHalf = 0;
-    w.stagingChunkIdx = 0;
-    REXLOG_INFO("video: draw worker on (mirror {:#x}, staging {:#x}/{:#x}, {} MB/half initial)",
-                w.mirror, half0, half1, kInitialStagingChunk >> 20);
-    w.started.store(true, std::memory_order_release);
-    w.thread = std::thread(DrawWorkerThread);
-  }
-  w.producerActive = true;
-  return true;
-}
-
-// Flushes the producer's batched records to DrawWorker (must hold w.producer).
-void FlushLocalQueue() {
-  auto& w = g_worker;
-  if (w.localCount == 0) {
-    return;
-  }
-  bool wake;
-  {
-    std::lock_guard lock(w.mutex);
-    if (w.queue.empty()) {
-      w.queue.swap(w.localQueue);
-    } else {
-      w.queue.insert(w.queue.end(), w.localQueue.begin(), w.localQueue.end());
-      w.localQueue.clear();
-    }
-    wake = w.waiting;
-  }
-  w.queued.fetch_add(w.localCount, std::memory_order_release);
-  w.localCount = 0;
-  if (wake) {
-    w.work_cv.notify_one();
-  }
-}
-
-// Hands the record to the worker (batched locally to avoid per-draw mutex traffic).
-void SendRecord(bool flushNow = false) {
-  auto& w = g_worker;
-  uint32_t bytes = uint32_t(w.record.size());
-  std::memcpy(w.record.data() + offsetof(RecHeader, bytes), &bytes, 4);
-  w.localQueue.insert(w.localQueue.end(), w.record.begin(), w.record.end());
-  w.localCount++;
-  if (flushNow || w.localCount >= 64 || w.localQueue.size() >= 65536) {
-    FlushLocalQueue();
-  }
-}
-
-// An immediate-mode draw's data is written after its call: recorded at the
-// next call (or GPU step).
-void FlushInline() {
-  auto& w = g_worker;
-  if (!w.inl.pending) {
-    return;
-  }
-  w.inl.pending = false;
-  w.record.swap(w.inl.record);
-  Put(guest::Virtual(w.inl.vertexData), w.inl.vertexBytes);
-  if (w.inl.indexBytes) {
-    Put(guest::Virtual(w.inl.indexData), w.inl.indexBytes);
-  }
-  SendRecord();
-}
-
-// A draw's copies: the index buffer's header, the vertex declaration.
-// Uses bit 0 = present, bit 1 = payload changed to avoid resending identical
-// headers on every draw call.
-void PutDrawCopies(uint32_t device, bool indexed) {
-  auto& w = g_worker;
-  if (indexed) {
-    uint32_t ib = guest::Load32(device + kIndexBufferField);
-    uint8_t ibFlags = ib ? 1u : 0u;
-    uint8_t header[kIndexBufferBytes] = {};
-    if (ib) {
-      std::memcpy(header, guest::Virtual(ib), sizeof(header));
-      if (!w.ibValid || !w.ibPresent ||
-          std::memcmp(header, w.ibShadow, sizeof(header)) != 0) {
-        ibFlags |= 2u;
-        std::memcpy(w.ibShadow, header, sizeof(header));
-      }
-    }
-    w.ibPresent = (ib != 0);
-    w.ibValid = true;
-    Put(ibFlags);
-    if (ibFlags & 2u) {
-      Put(header, sizeof(header));
-    }
-  }
-  uint32_t declaration = guest::Load32(device + kDeclarationField);
-  uint32_t bytes = 0;
-  if (declaration) {
-    bytes = std::min(52 + std::min(guest::Load32(declaration + 24), 64u) * 12, kDeclarationMax);
-  }
-  uint8_t declFlags = bytes ? 1u : 0u;
-  const uint8_t* declPtr = bytes ? guest::Virtual(declaration) : nullptr;
-  if (bytes) {
-    if (!w.declValid || w.declBytes != bytes ||
-        std::memcmp(declPtr, w.declShadow, bytes) != 0) {
-      declFlags |= 2u;
-      std::memcpy(w.declShadow, declPtr, bytes);
-      w.declBytes = bytes;
-    }
-  } else {
-    w.declBytes = 0;
-  }
-  w.declValid = true;
-  Put(declFlags);
-  if (declFlags & 2u) {
-    Put(bytes);
-    Put(declPtr, bytes);
-  }
-}
-
-// Records Vertex Fetch Slot 94's bound physical range on the producer thread
-// so OnSwap can snapshot bone palettes before concurrent sub-frame writes.
-void NoteBonePaletteFetch(uint32_t device) {
-  auto& w = g_worker;
-  uint32_t word0 = guest::Load32(device + 0x480 + 94 * 8);
-  uint32_t word1 = guest::Load32(device + 0x480 + 94 * 8 + 4);
-  if (word0 == w.lastBoneWord0 && word1 == w.lastBoneWord1) {
-    return;
-  }
-  w.lastBoneWord0 = word0;
-  w.lastBoneWord1 = word1;
-  if ((word0 & 3u) != uint32_t(xenos::FetchConstantType::kVertex)) {
-    return;
-  }
-  uint32_t address = (word0 & 0xFFFFFFFCu) & 0x1FFFFFFFu;
-  uint32_t size = word1 & 0x3FFFFFCu;
-  if (!size || size > (16u << 20) || uint64_t(address) + size > GUEST_MEMORY_SIZE) {
-    return;
-  }
-  uint32_t end = address + size;
-  for (auto it = w.boneSpans.begin(); it != w.boneSpans.end();) {
-    if (address >= it->address && end <= it->address + it->size) {
-      return;
-    }
-    if (address <= it->address + it->size && it->address <= end) {
-      address = std::min(address, it->address);
-      end = std::max(end, it->address + it->size);
-      it = w.boneSpans.erase(it);
-    } else {
-      ++it;
-    }
-  }
-  w.boneSpans.push_back({address, end - address});
-}
-
-// Records an immediate-mode draw's call (the device now), sent with its data.
-void BeginInline(uint32_t device, const InlineArgs& args, uint32_t vertexData,
-                 uint32_t indexData) {
-  auto& w = g_worker;
-  NoteBonePaletteFetch(device);
-  BeginRecord(Rec::kInline, device);
-  PutSurfaces(device);
-  Put(args);
-  PutDrawCopies(device, false);
-  w.inl.record.swap(w.record);
-  w.inl.pending = true;
-  w.inl.thread = std::this_thread::get_id();
-  w.inl.vertexData = vertexData, w.inl.vertexBytes = args.vertexBytes;
-  w.inl.indexData = indexData, w.inl.indexBytes = args.indexBytes;
-}
-
-void WaitForWorker(uint64_t records) {
-  auto& w = g_worker;
-  if (w.done.load(std::memory_order_acquire) >= records) {
-    return;
-  }
-  std::unique_lock lock(w.mutex);
-  w.done_cv.wait(lock, [&] {
-    if (w.done.load(std::memory_order_seq_cst) >= records || w.stop) {
-      return true;
-    }
-    // (lowered under the lock; MarkReplayed resets it under the lock)
-    uint64_t at = w.wakeAt.load(std::memory_order_seq_cst);
-    while (records < at && !w.wakeAt.compare_exchange_weak(at, records)) {
-    }
-    return w.done.load(std::memory_order_seq_cst) >= records;
-  });
-}
-
-// The worker's copy of immediate-mode data, in guest physical memory.
-// Grows the active half's segmented chunk list on demand so large draws
-// (> 2 MB) or heavy frames never drop or overwrite earlier same-frame data.
-uint32_t Stage(const uint8_t* data, uint32_t bytes) {
-  auto& w = g_worker;
-  uint32_t size = (bytes + 255u) & ~255u;
-  if (size == 0) {
-    size = 256u;
-  }
-  auto& chunks = w.stagingHalves[w.stagingHalf];
-  if (chunks.empty()) {
-    return 0;
-  }
-  // Try the current chunk and any subsequent already-allocated chunks in this half.
-  for (size_t i = w.stagingChunkIdx; i < chunks.size(); i++) {
-    if (chunks[i].used + size <= chunks[i].capacity) {
-      w.stagingChunkIdx = i;
-      uint32_t address = chunks[i].address + chunks[i].used;
-      chunks[i].used += size;
-      chunks[i].idleSwaps = 0;
-      std::memcpy(guest::Virtual(address), data, bytes);
-      return address;
-    }
-  }
-  // Allocate a new segment sized to hold this draw (at least kInitialStagingChunk).
-  uint32_t allocSize = std::max(kInitialStagingChunk, (size + 0xFFFFu) & ~0xFFFFu);
-  uint32_t extra = AllocGuest(allocSize);
-  if (extra) {
-    chunks.push_back({extra, allocSize, size, 0});
-    w.stagingChunkIdx = chunks.size() - 1;
-    uint32_t totalMb = 0;
-    for (const auto& c : chunks) {
-      totalMb += c.capacity;
-    }
-    REXLOG_INFO("video: draw worker: expanded staging half {} by {} KB ({} chunks, {:.1f} MB)",
-                w.stagingHalf, allocSize >> 10, chunks.size(), double(totalMb) / double(1u << 20));
-    std::memcpy(guest::Virtual(extra), data, bytes);
-    return extra;
-  }
-  // Out of guest physical memory: fall back to reusing the first chunk that fits.
-  for (size_t i = 0; i < chunks.size(); i++) {
-    if (size <= chunks[i].capacity) {
-      static bool logged = false;
-      if (!logged) {
-        logged = true;
-        REXLOG_WARN("video: draw worker: staging alloc failed ({} KB), wrapping chunk {}",
-                    allocSize >> 10, i);
-      }
-      chunks[i].used = size;
-      chunks[i].idleSwaps = 0;
-      w.stagingChunkIdx = i;
-      std::memcpy(guest::Virtual(chunks[i].address), data, bytes);
-      return chunks[i].address;
-    }
-  }
-  REXLOG_WARN("video: draw worker: dropping immediate-mode draw ({} bytes, out of guest memory)",
-              bytes);
-  return 0;
-}
-
-// A record replayed (the steps and the frame limit waiting for it may go).
-void MarkReplayed() {
-  auto& w = g_worker;
-  uint64_t done = w.done.fetch_add(1, std::memory_order_seq_cst) + 1;
-  if (done < w.wakeAt.load(std::memory_order_seq_cst)) {
-    return;
-  }
-  {
-    std::lock_guard lock(w.mutex);  // (a waiter checks done under it)
-    w.wakeAt.store(~0ull, std::memory_order_seq_cst);  // the waiters still short set it again
-  }
-  w.done_cv.notify_all();
-}
-
-// Points the mirror's field at a copy in the mirror.
-void PointAt(uint32_t field, uint32_t copy) {
-  uint8_t* m = guest::Virtual(g_worker.mirror);
-  uint32_t address = rex::byte_swap(g_worker.mirror + copy);
-  std::memcpy(m + field, &address, 4);
-}
-
-// A draw's copies after its args: the index buffer header, the declaration.
-void ApplyDrawCopies(const uint8_t*& at, bool indexed) {
-  uint8_t* m = guest::Virtual(g_worker.mirror);
-  if (indexed) {
-    uint8_t ibFlags = *at++;
-    if (ibFlags & 2u) {
-      std::memcpy(m + kMirrorIndexBuffer, at, kIndexBufferBytes);
-      at += kIndexBufferBytes;
-    }
-    if (ibFlags & 1u) {
-      PointAt(kIndexBufferField, kMirrorIndexBuffer);
-    } else {
-      std::memset(m + kIndexBufferField, 0, 4);
-    }
-  }
-  uint8_t declFlags = *at++;
-  if (declFlags & 2u) {
-    uint32_t bytes;
-    std::memcpy(&bytes, at, 4);
-    at += 4;
-    std::memcpy(m + kMirrorDeclaration, at, bytes);
-    at += bytes;
-  }
-  if (declFlags & 1u) {
-    PointAt(kDeclarationField, kMirrorDeclaration);
-  } else {
-    std::memset(m + kDeclarationField, 0, 4);
-  }
-}
-
-void Replay(const uint8_t* p) {
-  auto& w = g_worker;
-  RecHeader h;
-  std::memcpy(&h, p, sizeof(h));
-  if (h.type == Rec::kLogicFrame) {
-    std::lock_guard lock(g_mutex);
-    g_logicFrameCount++;
-    return;
-  }
-  if (w.passStartNs == 0) {
-    w.passStartNs = SteadyNs();
-    t_workerPassWaitNs = 0;
-    t_passPaceSleepNs = 0;
-  }
-  const RecHeader* header = &h;
-  const uint8_t* at = p + sizeof(RecHeader);
-  uint32_t count;
-  std::memcpy(&count, at, 4);
-  at += 4;
-  uint8_t* mirror = guest::Virtual(w.mirror);
-  for (uint32_t i = 0; i < count; i++) {
-    uint32_t off;
-    std::memcpy(&off, at, 4);
-    std::memcpy(mirror + off, at + 4, kBlock);
-    at += 4 + kBlock;
-  }
-  if (header->type != Rec::kSwap) {
-    uint8_t presentMask = *at++;
-    uint8_t changedMask = *at++;
-    for (uint32_t i = 0; i < kSurfaceCount; i++) {
-      uint32_t copy = kMirrorSurfaces + i * kSurfaceBytes;
-      if (changedMask & (1u << i)) {
-        std::memcpy(mirror + copy, at, kSurfaceBytes);
-        at += kSurfaceBytes;
-      }
-      if (presentMask & (1u << i)) {
-        PointAt(kSurfaceFields + i * 4, copy);
-      } else {
-        std::memset(mirror + kSurfaceFields + i * 4, 0, 4);
-      }
-    }
-  }
-  uint32_t device = w.mirror;
-  switch (header->type) {
-    case Rec::kDraw: {
-      DrawArgs a;
-      std::memcpy(&a, at, sizeof(a));
-      at += sizeof(a);
-      ApplyDrawCopies(at, a.indexed != 0);
-      RunDraw(device, a.primitive, a.start, a.count, a.indexed != 0, a.startIndex);
-      break;
-    }
-    case Rec::kInline: {
-      InlineArgs a;
-      std::memcpy(&a, at, sizeof(a));
-      at += sizeof(a);
-      ApplyDrawCopies(at, false);
-      {
-        // The previous immediate-mode draw is uploaded before staging may wrap over it.
-        std::lock_guard lock(g_mutex);
-        FlushPendingDraw();
-      }
-      uint32_t vertices = Stage(at, a.vertexBytes);
-      uint32_t indices = a.indexBytes ? Stage(at + a.vertexBytes, a.indexBytes) : 0;
-      if (!vertices || (a.indexBytes && !indices)) {
-        break;
-      }
-      if (a.indexed) {
-        RunBeginIndexedVertices(device, a.primitive, a.baseVertex, a.vertexCount, a.count,
-                                a.wide != 0, a.stride, indices, vertices);
-      } else {
-        RunBeginVertices(device, a.primitive, a.vertexCount, a.stride, vertices);
-      }
-      break;
-    }
-    case Rec::kClear: {
-      ClearArgs a;
-      std::memcpy(&a, at, sizeof(a));
-      RunClear(device, a.count, a.rects, a.flags, a.color, a.z, a.stencil);
-      break;
-    }
-    case Rec::kResolve: {
-      ResolveArgs a;
-      std::memcpy(&a, at, sizeof(a));
-      std::memcpy(mirror + kMirrorRect, a.rect, sizeof(a.rect));
-      std::memcpy(mirror + kMirrorPoint, a.point, sizeof(a.point));
-      std::memcpy(mirror + kMirrorColor, a.color, sizeof(a.color));
-      std::memcpy(mirror + kMirrorTexture, a.textureHeader, sizeof(a.textureHeader));
-      RunResolve(device, a.flags, a.hasRect ? w.mirror + kMirrorRect : 0,
-                 a.texture ? w.mirror + kMirrorTexture : 0,
-                 a.hasPoint ? w.mirror + kMirrorPoint : 0,
-                 a.hasColor ? w.mirror + kMirrorColor : 0, a.clearZ, a.clearStencil);
-      break;
-    }
-    case Rec::kUiImagesUnder:
-      RunUiImagesUnder(device);
-      break;
-    case Rec::kSwap: {
-      SwapArgs a;
-      std::memcpy(&a, at, sizeof(a));
-      at += sizeof(a);
-      uint32_t spanCount = 0;
-      std::memcpy(&spanCount, at, 4);
-      at += 4;
-      w.replayBoneSpans.clear();
-      w.replayBoneSpans.reserve(spanCount);
-      for (uint32_t i = 0; i < spanCount; i++) {
-        ReplayBoneSpan span{};
-        std::memcpy(&span.address, at, 4);
-        std::memcpy(&span.size, at + 4, 4);
-        span.data = at + 8;
-        at += 8 + span.size;
-        w.replayBoneSpans.push_back(span);
-      }
-      std::memcpy(mirror + kFrontFormat, a.format, sizeof(a.format));
-      std::memcpy(mirror + kGamma, a.gamma, sizeof(a.gamma));
-      std::memcpy(mirror + kMirrorTexture, a.frontHeader, sizeof(a.frontHeader));
-      g_swapBoneSpans = w.replayBoneSpans.empty() ? nullptr : &w.replayBoneSpans;
-      RunSwap(device, a.frontBuffer ? w.mirror + kMirrorTexture : 0, a.isFirstPass != 0,
-              a.advanceLogicFrame != 0, true);
-      g_swapBoneSpans = nullptr;
-      w.swapsDone.fetch_add(1, std::memory_order_release);
-      const int64_t doneNs = SteadyNs();
-      const int64_t rawWorkNs =
-          w.passStartNs > 0 ? std::max<int64_t>(0, doneNs - w.passStartNs) : 0;
-      // The pacing sleep is a wait for the slot, not work for the
-      // pass: subtracting it keeps a software-paced mode's capacity sample from
-      // including the wait it just did. Only counted when the present ran on
-      // this thread (!RenderThreadEnabled); with the render thread on it is 0
-      // here and any back-pressure arrives as t_workerPassWaitNs instead.
-      const int64_t workNs =
-          std::max<int64_t>(0, rawWorkNs - t_workerPassWaitNs - t_passPaceSleepNs);
-      w.passStartNs = 0;
-      t_workerPassWaitNs = 0;
-      t_passPaceSleepNs = 0;
-      if (workNs > 0 && workNs < 50'000'000) {
-        const int64_t sampleNs = std::min<int64_t>(workNs, 16'666'667);
-        int64_t prevAvg = w.avgSwapWorkNs.load(std::memory_order_relaxed);
-        int64_t nextAvg = prevAvg <= 0 ? sampleNs : (prevAvg * 3 + sampleNs) / 4;
-        w.avgSwapWorkNs.store(nextAvg, std::memory_order_relaxed);
-      }
-      w.stagingHalf ^= 1;
-      auto& nextChunks = w.stagingHalves[w.stagingHalf];
-      if (!nextChunks.empty()) {
-        nextChunks[0].used = 0;
-        nextChunks[0].idleSwaps = 0;
-      }
-      for (size_t i = 1; i < nextChunks.size();) {
-        if (nextChunks[i].used == 0 && ++nextChunks[i].idleSwaps >= 120) {
-          FreeGuest(nextChunks[i].address);
-          nextChunks.erase(nextChunks.begin() + ptrdiff_t(i));
-          continue;
-        }
-        if (nextChunks[i].used != 0) {
-          nextChunks[i].used = 0;
-          nextChunks[i].idleSwaps = 0;
-        }
-        ++i;
-      }
-      w.stagingChunkIdx = 0;
-      break;
-    }
-    case Rec::kLogicFrame:
-      break;
-  }
-}
-
-void DrawWorkerThread() {
-#if defined(__linux__)
-  pthread_setname_np(pthread_self(), "Draw Worker");
-#endif
-  auto& w = g_worker;
-  std::vector<uint8_t> batch;
-  for (;;) {
-    {
-      std::unique_lock lock(w.mutex);
-      w.waiting = true;
-      w.work_cv.wait(lock, [&] { return !w.queue.empty() || w.stop; });
-      w.waiting = false;
-      if (w.stop) {
-        return;
-      }
-      batch.swap(w.queue);
-    }
-    for (size_t at = 0; at < batch.size();) {
-      RecHeader header;
-      std::memcpy(&header, batch.data() + at, sizeof(header));
-      Replay(batch.data() + at);
-      at += header.bytes;
-      MarkReplayed();
-    }
-    batch.clear();
-  }
-}
-
-}  // namespace
-
-void StopDrawWorker() {
-  auto& w = g_worker;
-  if (!w.started) {
-    return;
-  }
-  {
-    std::lock_guard lock(w.mutex);
-    w.stop = true;
-  }
-  w.work_cv.notify_all();
-  w.done_cv.notify_all();
-  if (w.thread.joinable()) {
-    w.thread.join();
-  }
-  for (int h = 0; h < 2; h++) {
-    for (const auto& c : w.stagingHalves[h]) {
-      FreeGuest(c.address);
-    }
-    w.stagingHalves[h].clear();
-  }
-  if (w.mirror) {
-    if (auto* rt = rex::Runtime::instance(); rt && rt->memory()) {
-      rt->memory()->SystemHeapFree(w.mirror);
-    }
-    w.mirror = 0;
-  }
-  w.started.store(false, std::memory_order_release);
-  w.producerActive = false;
-  {
-    std::lock_guard tlock(g_vfrTelemetryMutex);
-    g_vfrTel.drawWorkerPendingSwaps = 0;
-    g_vfrTel.drawWorkerActive = false;
-  }
-}
-
-uint64_t RecordedCalls() {
-  auto& w = g_worker;
-  if (!w.started.load(std::memory_order_acquire)) {
-    return 0;
-  }
-  std::lock_guard lock(w.producer);
-  // Always flush any pending immediate-mode draw owned by this thread before
-  // computing the fence / handshake record target so cross-thread GPU steps
-  // never read another thread's in-progress BeginVertices buffer.
-  if (w.inl.pending && w.inl.thread == std::this_thread::get_id()) {
-    FlushInline();
-  }
-  FlushLocalQueue();
-  return w.queued.load(std::memory_order_acquire);
-}
-
-void WaitForRecordedCalls(uint64_t records) {
-  if (g_worker.started.load(std::memory_order_acquire) && records) {
-    WaitForWorker(records);
-  }
-}
-
-// The game's D3D device, as its last draw gave it (its D3D thread).
-uint32_t g_lastDevice = 0;
-
-// The images under the game's 2D (video.h): in order with its draws.
-void UiImagesUnderNow() {
-  uint32_t device = g_lastDevice;
-  if (!device) {
-    return;  // (none yet: the first draws are 3D, long before any 2D)
-  }
-  std::unique_lock lock(g_worker.producer);
-  if (!Recording()) {
-    lock.unlock();
-    RunUiImagesUnder(device);
-    return;
-  }
-  FlushInline();
-  BeginRecord(Rec::kUiImagesUnder, device);
-  PutSurfaces(device);
-  SendRecord();
-}
-
-void OnClear(uint32_t device, uint32_t rectCount, const int32_t (*rects)[4], uint32_t flags,
-             uint32_t color, float z, uint32_t stencil) {
-  std::unique_lock lock(g_worker.producer);
-  if (!Recording()) {
-    lock.unlock();
-    RunClear(device, rectCount, rects, flags, color, z, stencil);
-    return;
-  }
-  FlushInline();
-  ClearArgs a{};
-  a.count = std::min(rectCount, kMaxClearRects);
-  a.flags = flags, a.color = color, a.stencil = stencil, a.z = z;
-  if (rects) {
-    std::memcpy(a.rects, rects, a.count * sizeof(a.rects[0]));
-  }
-  BeginRecord(Rec::kClear, device);
-  PutSurfaces(device);
-  Put(a);
-  SendRecord();
-}
+}  // namespace detail
 
 void OnTextureUnlock(uint32_t address) {
   const uint32_t page = PhysicalAddress(address) >> 12;
@@ -10931,290 +9820,6 @@ void OnTextureUnlock(uint32_t address) {
     g_textureUnlockPage[page].fetch_add(1, std::memory_order_release);
     g_textureUnlockSeq.fetch_add(1, std::memory_order_release);
   }
-}
-
-void OnResolve(uint32_t device, uint32_t flags, uint32_t sourceRect, uint32_t destTexture,
-               uint32_t destPoint, uint32_t clearColor, float clearZ, uint32_t clearStencil) {
-  std::unique_lock lock(g_worker.producer);
-  if (!Recording()) {
-    lock.unlock();
-    RunResolve(device, flags, sourceRect, destTexture, destPoint, clearColor, clearZ,
-               clearStencil);
-    return;
-  }
-  FlushInline();
-  ResolveArgs a{};
-  a.flags = flags, a.texture = destTexture, a.clearStencil = clearStencil, a.clearZ = clearZ;
-  a.hasRect = sourceRect != 0, a.hasPoint = destPoint != 0, a.hasColor = clearColor != 0;
-  if (sourceRect) {
-    std::memcpy(a.rect, guest::Virtual(sourceRect), sizeof(a.rect));
-  }
-  if (destPoint) {
-    std::memcpy(a.point, guest::Virtual(destPoint), sizeof(a.point));
-  }
-  if (clearColor) {
-    std::memcpy(a.color, guest::Virtual(clearColor), sizeof(a.color));
-  }
-  if (destTexture) {
-    std::memcpy(a.textureHeader, guest::Virtual(destTexture), sizeof(a.textureHeader));
-  }
-  BeginRecord(Rec::kResolve, device);
-  PutSurfaces(device);
-  Put(a);
-  SendRecord();
-}
-
-void OnLogicFrameBegin() {
-  std::unique_lock lock(g_worker.producer);
-  if (!Recording()) {
-    lock.unlock();
-    std::lock_guard gLock(g_mutex);
-    g_logicFrameCount++;
-    return;
-  }
-  FlushInline();
-  g_worker.record.clear();
-  Put(RecHeader{Rec::kLogicFrame, 0});
-  SendRecord();
-}
-
-bool CurrentPresentModeIsFifo() {
-  if (g_swapChain) {
-    return g_swapChain->isVsyncEnabled();
-  }
-  const int32_t configured = ConfiguredPresentMode();
-  return configured == 1 && !VfrWantsMailbox(configured);
-}
-
-uint32_t DrawWorkerPendingSwaps() {
-  if (!g_worker.started.load(std::memory_order_acquire)) {
-    return 0;
-  }
-  const uint64_t q = g_worker.swapsQueued.load(std::memory_order_acquire);
-  const uint64_t d = g_worker.swapsDone.load(std::memory_order_acquire);
-  return q > d ? uint32_t(q - d) : 0u;
-}
-
-int64_t DrawWorkerStepNs() {
-  const int64_t work = g_worker.avgSwapWorkNs.load(std::memory_order_acquire);
-  const double capFps = ng2::high_fps::EffectiveVfrFpsLimit();
-  const int64_t capNs =
-      capFps > 0.0 ? std::max<int64_t>(1'000'000, int64_t(1e9 / capFps + 0.5)) : 0;
-  return std::max(work, capNs);
-}
-
-VfrPresentTelemetry GetVfrPresentTelemetry() {
-  VfrPresentTelemetry copy;
-  {
-    std::lock_guard lock(g_vfrTelemetryMutex);
-    copy = g_vfrTel;
-  }
-  copy.drawWorkerActive = g_worker.started.load(std::memory_order_acquire) && DrawWorkerEnabled() && !g_worker.failed;
-  copy.drawWorkerWorkNs = copy.drawWorkerActive ? g_worker.avgSwapWorkNs.load(std::memory_order_acquire) : 0;
-  return copy;
-}
-
-void OnSwap(uint32_t device, uint32_t frontBuffer) {
-  const bool activeHighFps = ng2::high_fps::IsActive();
-  const bool inSubFramePass =
-      activeHighFps && ng2::high_fps::CurrentPhase() != ng2::high_fps::Phase::kDisabled;
-  const bool isFirstPass = !activeHighFps || ng2::high_fps::IsRenderThreadFirstPass();
-  const bool advanceLogicFrame = !inSubFramePass;
-  const bool vfrFrame = activeHighFps && ng2::high_fps::IsActiveFrameVfr();
-  const bool fifoPresent = vfrFrame && CurrentPresentModeIsFifo();
-  const bool mightLoop = activeHighFps ? (vfrFrame ? ng2::high_fps::PrepareVfrSwapContinue()
-                                                   : ng2::high_fps::PrepareFixed120SwapContinue())
-                                       : false;
-  uint64_t swaps;
-  int64_t estSwapNs = 0;
-  {
-    std::unique_lock lock(g_worker.producer);
-    if (!Recording()) {
-      lock.unlock();
-      RunSwap(device, frontBuffer, isFirstPass, advanceLogicFrame, false);
-      if (activeHighFps) {
-        if (vfrFrame) {
-          ng2::high_fps::LatchVfrContinueAfterSwap(mightLoop, 0, fifoPresent);
-        } else {
-          ng2::high_fps::LatchFixed120ContinueAfterSwap(mightLoop, 0);
-        }
-      }
-      return;
-    }
-    FlushInline();
-    SwapArgs a{};
-    a.frontBuffer = frontBuffer;
-    a.isFirstPass = isFirstPass ? 1u : 0u;
-    a.advanceLogicFrame = advanceLogicFrame ? 1u : 0u;
-    std::memcpy(a.format, guest::Virtual(device + kFrontFormat), sizeof(a.format));
-    std::memcpy(a.gamma, guest::Virtual(device + kGamma), sizeof(a.gamma));
-    if (frontBuffer) {
-      std::memcpy(a.frontHeader, guest::Virtual(frontBuffer), sizeof(a.frontHeader));
-    }
-    BeginRecord(Rec::kSwap, device);
-    Put(a);
-    // Snapshot every Vertex Fetch Slot 94 range touched during this pass into
-    // Rec::kSwap while still under producer lock, before the next sub-frame
-    // pass overwrites 0x83C105D8[slot] in place.
-    Put(uint32_t(g_worker.boneSpans.size()));
-    for (const auto& span : g_worker.boneSpans) {
-      Put(span.address);
-      Put(span.size);
-      Put(guest::Physical(span.address), span.size);
-    }
-    g_worker.boneSpans.clear();
-    g_worker.lastBoneWord0 = 0;
-    g_worker.lastBoneWord1 = 0;
-    uint64_t previous = g_worker.lastSwapRecord;
-    {
-      std::lock_guard tlock(g_vfrTelemetryMutex);
-      g_vfrTel.drawWorkerPendingSwaps++;
-      g_vfrTel.drawWorkerActive = true;
-    }
-    g_worker.swapsQueued.fetch_add(1, std::memory_order_release);
-    SendRecord(true);
-    g_worker.lastSwapRecord = g_worker.queued.load(std::memory_order_relaxed);
-    // Slot 94 bones are safely isolated in Rec::kSwap, so WaitForWorker only
-    // bounds the queue to one pass ahead of DrawWorker.
-    swaps = previous;
-    estSwapNs = g_worker.avgSwapWorkNs.load(std::memory_order_acquire);
-  }
-  WaitForWorker(swaps);
-  if (activeHighFps) {
-    if (vfrFrame) {
-      ng2::high_fps::LatchVfrContinueAfterSwap(mightLoop, estSwapNs, fifoPresent);
-    } else {
-      ng2::high_fps::LatchFixed120ContinueAfterSwap(mightLoop, estSwapNs);
-    }
-  }
-}
-
-void OnCreateShader(uint32_t object, uint32_t container, bool pixel) {
-  auto& w = g_worker;
-  if (w.started.load(std::memory_order_acquire)) {
-    uint64_t target = 0;
-    {
-      std::lock_guard lock(w.producer);
-      // Only flush an inline draw if this thread owns it; a loader thread
-      // creating a shader doesn't own the D3D device and shouldn't read
-      // another thread's in-progress BeginVertices buffer.
-      if (w.inl.pending && w.inl.thread == std::this_thread::get_id()) {
-        FlushInline();
-      }
-      FlushLocalQueue();
-      target = w.queued.load(std::memory_order_acquire);
-    }
-    if (target) {
-      WaitForWorker(target);  // (rare: at loads) the worker idle, then at the call
-    }
-  }
-  RunCreateShader(object, container, pixel);
-}
-
-void OnDirtyFloatConstants(uint32_t device, uint64_t mask, uint32_t srcPtr) {
-  if (!mask || !DrawWorkerEnabled() || !g_worker.started.load(std::memory_order_relaxed)) {
-    return;
-  }
-  auto& w = g_worker;
-  if (srcPtr == device + 0x780u) {
-    w.dirtyVsConsts.fetch_or(mask, std::memory_order_relaxed);
-  } else if (srcPtr == device + 0x1780u) {
-    w.dirtyPsConsts.fetch_or(mask, std::memory_order_relaxed);
-  } else {
-    w.dirtyConstsFull.store(true, std::memory_order_relaxed);
-  }
-}
-
-void OnDraw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t count,
-            bool indexed, uint32_t startIndex) {
-  g_lastDevice = device;
-  std::unique_lock lock(g_worker.producer);
-  if (!Recording()) {
-    lock.unlock();
-    RunDraw(device, primitive, startVertex, count, indexed, startIndex);
-    return;
-  }
-  FlushInline();
-  NoteBonePaletteFetch(device);
-  BeginRecord(Rec::kDraw, device);
-  PutSurfaces(device);
-  Put(DrawArgs{primitive, startVertex, count, indexed ? 1u : 0u, startIndex});
-  PutDrawCopies(device, indexed);
-  SendRecord();
-}
-
-namespace {
-thread_local bool t_inlineUnblended = false;
-thread_local bool t_resolvesSkipped = false;
-}
-
-void SetInlineDrawsUnblended(bool on) {
-  t_inlineUnblended = on;
-}
-
-void SetResolvesSkipped(bool on) {
-  t_resolvesSkipped = on;
-}
-
-bool ResolvesSkipped() {
-  return t_resolvesSkipped;
-}
-
-void OnBeginVertices(uint32_t device, uint32_t primitive, uint32_t vertexCount, uint32_t stride,
-                     uint32_t vertexData) {
-  g_lastDevice = device;
-  // (SetInlineDrawsUnblended) The draw's state is read from the device's registers in this call: the first
-  // target's blend control (RB_BLENDCONTROL0, 0x2201) as "source, as it is" for it, then as the game had it.
-  struct Unblended {
-    uint8_t* reg = nullptr;
-    uint8_t kept[4];
-    explicit Unblended(uint32_t device) {
-      if (t_inlineUnblended) {
-        static constexpr uint8_t kSourceOnly[4] = {0x00, 0x01, 0x00, 0x01};
-        reg = guest::Virtual(device + 0x2934 + 4);
-        std::memcpy(kept, reg, 4);
-        std::memcpy(reg, kSourceOnly, 4);
-      }
-    }
-    ~Unblended() {
-      if (reg) {
-        std::memcpy(reg, kept, 4);
-      }
-    }
-  } unblended(device);
-  std::unique_lock lock(g_worker.producer);
-  if (!Recording()) {
-    lock.unlock();
-    RunBeginVertices(device, primitive, vertexCount, stride, vertexData);
-    return;
-  }
-  if (!vertexData) {
-    return;
-  }
-  FlushInline();
-  BeginInline(device,
-              InlineArgs{primitive, 0, vertexCount, vertexCount, 0, 0, stride, vertexCount * stride, 0},
-              vertexData, 0);
-}
-
-void OnBeginIndexedVertices(uint32_t device, uint32_t primitive, uint32_t baseVertex,
-                            uint32_t vertexCount, uint32_t indexCount, bool wideIndices,
-                            uint32_t stride, uint32_t indexData, uint32_t vertexData) {
-  std::unique_lock lock(g_worker.producer);
-  if (!Recording()) {
-    lock.unlock();
-    RunBeginIndexedVertices(device, primitive, baseVertex, vertexCount, indexCount, wideIndices,
-                            stride, indexData, vertexData);
-    return;
-  }
-  if (!vertexData || !indexData) {
-    return;
-  }
-  FlushInline();
-  BeginInline(device,
-              InlineArgs{primitive, baseVertex, vertexCount, indexCount, 1, wideIndices ? 1u : 0u,
-                         stride, vertexCount * stride, indexCount * (wideIndices ? 4u : 2u)},
-              vertexData, indexData);
 }
 
 }  // namespace ng2::video
