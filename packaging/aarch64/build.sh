@@ -115,4 +115,10 @@ cp "$repo/packaging/ng2-pipelines-seed.bin" "$dist/"
 cp "$repo/LICENSE" "$repo/THIRD_PARTY.md" "$dist/licenses/"
 cp "$ffmpeg_src/LICENSE.md" "$dist/licenses/LICENSE-FFmpeg.md"
 cp "$ffmpeg_src/COPYING.LGPLv2.1" "$dist/licenses/COPYING-FFmpeg.LGPLv2.1"
-echo "$dist"
+
+# The release archive, as packaging/windows/build.sh packs its zip: the same files in one
+# NinjaGaiden2-arm64 folder.
+archive=$repo/out/NinjaGaiden2-linux-arm64.tar.gz
+rm -f "$archive"
+bsdtar -C "$repo/out" -s ',^aarch64-dist,NinjaGaiden2-arm64,' -czf "$archive" aarch64-dist
+echo "$archive"
