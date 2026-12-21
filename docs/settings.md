@@ -25,7 +25,7 @@ each defaults to the game's own behaviour.
   refreshes by itself, whichever Frame Pacing is set; Frame Rate (60 FPS, 120 FPS (Fixed) or Variable
   (VFR), experimental: the game's renderer draws extra frames between each of the game's 60 Hz ticks, from
   game state blended between the ticks; Variable draws as many as the display holds, up to its VFR FPS
-  Limit, Match Refresh or 120 FPS; it turns Frame Interpolation off, and Frame Interpolation turns it off)
+  Limit, Match Refresh or 120 FPS)
 - **Cheats**: Infinite Health; Infinite Ninpo (each cast's ninpo filled back); One Hit Kill (any
   hit that does damage kills the enemy); Instant Charge (Ultimate Techniques charge at once); Infinite Ammo
   (arrows and special shuriken aren't used up); Auto Guard (Ryu automatically blocks any hit he could have

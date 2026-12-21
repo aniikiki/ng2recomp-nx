@@ -116,37 +116,14 @@ devices, and none of the player's settings or saves.
   sets the headless display's rate.
 - `NG2_RENDER_THREAD=0`: Vulkan commands, submits and presents on the game's render thread again
   instead of the "Render Commands" thread (for comparisons).
-- Exclusive full screen (Windows): with Frame Interpolation on and Window Mode Fullscreen (`fullscreen`
-  and `exclusive_fullscreen`), the swapchain takes the display (VK_EXT_full_screen_exclusive, plume
+- Exclusive full screen (Windows): with Window Mode Fullscreen (`fullscreen`
+  and `exclusive_fullscreen`) and a high-FPS Frame Rate mode on, the swapchain takes the display (VK_EXT_full_screen_exclusive, plume
   patches 0017, 0020 and 0021), so its presents are flipped by the display instead of composed by DWM, which
   drops pictures at high refresh rates; decided again when either changes. In Borderless the swapchain
   never takes it (AMD otherwise does, and screen capture sees black, #74). A driver that keeps refusing the display
   (NVIDIA, #206: every present lost, a black screen) gets swapchains made without it after half a second, until the
   mode or the window's size changes or the window comes back to the front. `NG2_EXCLUSIVE=1` takes it
   always, `2` leaves it to the driver, `0` doesn't ask, `3` never.
-- Frame Interpolation (RECOMP SETTINGS, Display; `frame_interpolation` 0 off, 1 a picture each refresh,
-  2 each second, each one at 120 Hz and below, 3 2x: one picture between the game's frames; experimental,
-  off by default; switched live), or `NG2_INTERP=1`/`0` over it: each frame's draws
-  drawn again with their constants and bone palettes part of the way from the last frame's, a picture for each refresh of the
-  display, as far along as when it is shown (`NG2_INTERP_REFRESH=<Hz>`: paced as for that display, for tests).
-  Draws are matched by mesh, then by shaders and constants; stats every 600 frames. When building the pictures
-  takes the game below 60 (a big fight on a slow CPU) it drops to half rate (above 125 Hz), then pauses them for
-  a while; not where the game itself runs at 30 (its frame limiter's word, 0x84C5342C). For displays above
-  60 Hz: at 60 Hz only the game's 30 fps sections get pictures. A frame's own picture is always one of those
-  shown, a whole number of refreshes after the last frame's, where the game's frame is a whole number of refreshes
-  (120, 180, 240 Hz) and not under gamescope; elsewhere (144, 165, 90 Hz, the Steam Deck) the pictures are on the
-  display's grid, as before. With it on, read-back resolves aren't waited for (`NG2_READBACK_SYNC=1` does) and
-  Input Latency Lowest acts as Low; the game's frame is shown about a frame and 2-20 ms later than with it off.
-  Best in Window Mode Fullscreen (exclusive). `NG2_INTERP_DEBUG=1` leaves out the draws without their own match.
-  No pictures between while a cutscene script runs (`NG2_INTERP_CUTSCENES=1` gives them pictures again).
-  Copies of one mesh (a row of pods, a ceiling's racks) are matched by the camera's change, found each
-  frame from the things drawn once: a copy whose matrix now is a copy before's carried by it stood still
-  and is that one; a copy with none near is new in view and gets the matrix it would have had before
-  (#131). The interp stats line "camera change known" says how often that worked.
-- `NG2_INTERP_SHOTS=<dir>`: every picture shown (the pictures between and the frame's own) saved as
-  `shot-<frame>-<k>.ppm` (k from 0 between, 9 own) for `NG2_INTERP_SHOTS_FRAMES` (6, at most 12) frames
-  when F8 is pressed (12 frames), `<dir>/go` appears, or every `NG2_INTERP_SHOTS_EVERY` seconds; written about 30
-  frames later. To compare a picture between with the frames around it.
 - `--log_slow_reads=<ms>`: log game file reads that take at least that long (thread, size, file).
   `--async_file_reads=false`: reads the game asks to be asynchronous block its thread again.
   `--test_read_delay_us_per_mb=12000`: slow every read to about SD card speed, to measure loading
@@ -173,7 +150,7 @@ devices, and none of the player's settings or saves.
   state). `NG2_TEST_WAIT_GPU=1`: the CPU waits for the GPU at each present.
 - `NG2_READBACK_SYNC=0`: read-back resolves applied at the frame slot's next use again instead of at
   the end of the next present (the game's brightness and object animation read them: flicker,
-  chest jitter); `=1` also with frame interpolation, where it is off by default (it cost frames).
+  chest jitter).
 - `NG2_POSE_SNAPSHOT=0`: the render thread reads the stage parts' poses from the array the update
   tasks work in again, instead of the copies made as the main loop starts it on a frame
   (src/frame_wait.cpp: Muramasa's door flickered, #21).

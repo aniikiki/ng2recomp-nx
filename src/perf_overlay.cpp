@@ -436,15 +436,14 @@ REX_HOOK_RAW(sub_822F0EF8) {
   if (g_seconds >= 0.5 || g_shown.empty()) {
     double logicFps = (g_frames && g_seconds > 0.0) ? double(g_frames) / g_seconds : 0.0;
     double frameTime = g_frames ? g_seconds / g_frames : 0.0;
-    // With the pictures between the game's frames (Frame Interpolation, or
-    // the sub-frames of 120 FPS and Variable), the pictures shown, and the
-    // game's own frame rate after them: "120 FPS (60)".
+    // With the sub-frames of 120 FPS and Variable, the pictures shown, and
+    // the game's own frame rate after them: "120 FPS (60)".
     bool pictureRate = false;
     static uint64_t lastPictures = 0;
     uint64_t pictures = ng2::video::PicturesPresented();
     bool havePictures = lastPictures && pictures > lastPictures && g_seconds > 0.0;
     bool highFps = ng2::high_fps::IsActive();
-    if ((highFps || ng2::video::InterpolationOn()) && havePictures) {
+    if (highFps && havePictures) {
       frameTime = g_seconds / double(pictures - lastPictures);
       pictureRate = true;
     }

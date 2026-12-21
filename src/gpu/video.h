@@ -150,10 +150,8 @@ void TakeWaitTimes(int64_t* ns);  // ns[WaitKind::kCount], since the last call
 // NG2_TRACE_STACKS=1: the guest call chain of the draw about to be made, for its trace line.
 void NoteDrawStack(const std::string& stack);
 
-// The FPS counter: pictures presented so far, and whether interpolation makes
-// pictures between the game's frames (then the counter shows their rate).
+// The FPS counter: pictures presented so far.
 uint64_t PicturesPresented();
-bool InterpolationOn();
 
 // UI images: pictures of ours over the game's frame, in its 1280x720 UI
 // (the achievements' icons). An image's RGBA pixels are given once, by key;

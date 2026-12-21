@@ -93,7 +93,6 @@ set(NG2_SOURCES
     src/gpu/kernel_waits.cpp
     src/gpu/video.cpp
     src/gpu/video_draw_worker.cpp
-    src/gpu/interp.cpp
     src/gpu/native_gpu.cpp
     src/gpu/win_display.cpp
     src/gpu/menu_label.cpp

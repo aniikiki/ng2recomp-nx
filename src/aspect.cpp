@@ -473,10 +473,6 @@ uint64_t Pair(float high, float low) {
 
 namespace ng2::aspect {
 
-bool In2DPass() {
-  return g_in2DPass;
-}
-
 namespace {
 bool g_constantWritable = false;
 }  // namespace

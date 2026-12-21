@@ -108,7 +108,6 @@ constexpr uint32_t kCategoryNames[] = {0x00, 0x01, 0x97, 0x03, 0x02, 0x04, 0x05,
 constexpr uint32_t kPlayTimeName = 0x2F;
 // Notes under the panel (NoteOf).
 constexpr std::u16string_view kAllWeaponsNote = u"Weapons given stay in your saves, even turned off.";
-constexpr std::u16string_view kInterpNote = u"Experimental: pictures blended from the game's last two frames.";
 // Frame Rate's description (high_fps/high_fps.cpp).
 constexpr std::u16string_view kFrameRateNote =
     u"Experimental: the game draws extra frames itself, between its 60 Hz ticks.";
@@ -202,15 +201,6 @@ constexpr Setting kSettings[] = {
     {u"Input Latency", {u"Original", u"Low", u"Lowest"}, 3, "input_latency_level", Kind::kLevel},
     // The guest's vblanks on the display's refreshes (gpu/native_gpu.cpp).
     {u"Frame Pacing", {u"Auto", u"Timer"}, 2, "frame_pacing", Kind::kLevel},
-    // Pictures made between the game's frames: one each refresh of the
-    // display (Full Rate) or each second one (Half Rate; each one at 120 Hz
-    // and below, where a second one would leave none between), or one
-    // between each two of the game's frames (2x: 120 for its 60);
-    // gpu/interp.cpp. Nothing on a 60 Hz display but where the game itself
-    // runs at 30 or less.
-    // (Short: a longer choice is squeezed narrow to fit.)
-    {u"Frame Interpolation", {u"Off", u"Full Rate", u"Half Rate", u"2x"}, 4,
-     "frame_interpolation", Kind::kLevel},
     // The 1024x1024 shadow map in fights too (extras.cpp).
     {u"Shadows", {u"Original", u"Hi-Res"}, 2, "shadows", Kind::kLevel},
     // Master Edition's camera (camera.cpp); camera control in OT and UT.
@@ -228,7 +218,7 @@ constexpr Setting kSettings[] = {
     // An unlock shown in the bottom right corner (achievements.cpp).
     {u"Achievement Notifications", {u"On", u"Off"}, 2, "achievement_notifications", Kind::kOnOff},
     // Frame Rate mode: 0 = 60 FPS, 1 = 120 FPS (Fixed), 2 = Variable (VFR)
-    // (high_fps/high_fps.cpp; mutually exclusive with Frame Interpolation).
+    // (high_fps/high_fps.cpp).
     {u"Frame Rate", {u"60 FPS", u"120 FPS (Fixed)", u"Variable (VFR)"}, 3, "frame_rate_mode", Kind::kLevel},
     // VFR frame rate cap (high_fps/high_fps.cpp).
     {u"VFR FPS Limit",
@@ -307,20 +297,20 @@ constexpr PageRow Row(uint32_t setting) {
 }
 constexpr Page kPages[] = {
     {u"Graphics", 1, 0x2BB0,
-     {{Row(0), Row(37), Row(3), Row(1), Row(21), Row(33), Row(30), Row(2), Row(20), Row(41)}},
+     {{Row(0), Row(36), Row(3), Row(1), Row(21), Row(32), Row(29), Row(2), Row(20), Row(40)}},
      10},
-    {u"Display", 2, 0x1CC0, {{Row(4), Row(5), Row(14), Row(6), Row(28), Row(39), Row(40), Row(29)}}, 8},
+    {u"Display", 2, 0x1CC0, {{Row(4), Row(5), Row(14), Row(6), Row(28), Row(38), Row(39)}}, 7},
     {u"Interface", 4, 0x26A0,
-     {{Row(19), Row(23), Row(22), Row(7), Row(15), Row(16), Row(38)}},
+     {{Row(19), Row(23), Row(22), Row(7), Row(15), Row(16), Row(37)}},
      7},
     // The Audio Settings page (5, builder sub_836D54F8, which stores its
     // page number at +12; Restore Defaults at +0x1380).
-    {u"Extras", 5, 0x1460, {{Row(12), Row(13), Row(17), Row(18), Row(10), Row(36)}}, 6},
+    {u"Extras", 5, 0x1460, {{Row(12), Row(13), Row(17), Row(18), Row(10), Row(35)}}, 6},
     // Shown on the Copyright Information page (6: what the category list
     // shows for its sixth category; builder sub_836D57B8), run as page 11
     // (the Options loop runs page 6 inline, 11 through sub_823E7C40); no
     // Restore Defaults of its own: ours.
-    {u"Gameplay", 11, 0x400, {{Row(27), Row(31), Row(32), Row(44)}}, 4, 6},
+    {u"Gameplay", 11, 0x400, {{Row(27), Row(30), Row(31), Row(43)}}, 4, 6},
     // On the Options screen's page object for Return to Main Menu (8), an
     // empty page it makes and never shows (ShowControlsPage), run as page 7
     // (Restore Default's: its handler sub_823E82E0); its Restore Defaults is
@@ -330,7 +320,7 @@ constexpr Page kPages[] = {
     {u"Achievements", 7, 0x1E0, {}, 0, 8, false, true},
     // Last: on the title its question until unlocked, in game only once unlocked.
     {u"Cheats", 3, 0x13E0,
-     {{Row(8), Row(9), Row(34), Row(35), Row(11), Row(42), Row(43), Row(24), Row(25), Row(26)}},
+     {{Row(8), Row(9), Row(33), Row(34), Row(11), Row(41), Row(42), Row(24), Row(25), Row(26)}},
      10},
 };
 constexpr uint32_t kPageCount = std::size(kPages);
@@ -830,15 +820,6 @@ void SetValue(const Setting& setting, uint32_t value) {
       break;
     case Kind::kLevel:
       SetSetting(setting.name, std::to_string(value));
-      // Frame Interpolation and active Frame Rate modes (120 FPS / VFR) are mutually
-      // exclusive; on a 60 Hz V-Synced display 120 FPS (Fixed) is a no-op.
-      if (std::string_view(setting.name) == "frame_interpolation" && value != 0) {
-        SetSetting("frame_rate_mode", "0");
-      } else if (std::string_view(setting.name) == "frame_rate_mode" && value != 0) {
-        // (also when 120 FPS is unavailable here: it comes on by itself once it
-        // is available, and Frame Interpolation would then show On while off)
-        SetSetting("frame_interpolation", "0");
-      }
       break;
     case Kind::kSensitivity:
       SetSetting(setting.name, fmt::format("{}", kSensitivities[std::min<size_t>(value, std::size(kSensitivities) - 1)]));
@@ -1674,7 +1655,6 @@ std::u16string_view NoteOf(std::string_view name) {
       {"present_mode", u"Off can tear. FIFO waits for each refresh."},
       {"input_latency_level", u"Low: frames shown as soon as drawn. Lowest: also none queued for the screen."},
       {"frame_pacing", u"Auto times frames to the display, Timer to the game's clock."},
-      {"frame_interpolation", kInterpNote},
       {"frame_rate_mode", kFrameRateNote},
       {"vfr_fps_limit", kVfrLimitNote},
       {"show_fps", u"The frame rate in a corner of the screen."},

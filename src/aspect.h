@@ -26,9 +26,6 @@ bool MenuShown();
 // and 72, the inventory 49 and 50).
 bool ManualShown();
 
-// A draw now is the 2D pass's (HUD, menus; render thread).
-bool In2DPass();
-
 // How much 2D is squeezed along x and y (1: not), about the centre of the
 // game's 1280x720 space, for the presenter to stretch back.
 float SqueezeX();

@@ -34,7 +34,6 @@ bool Base720p();  // base_resolution.cpp
 #include <deque>
 #include <functional>
 #include <filesystem>
-#include <future>
 #include <thread>
 #if defined(__linux__)
 #include <pthread.h>
@@ -53,7 +52,6 @@ bool Base720p();  // base_resolution.cpp
 #include <optional>
 #include <unordered_set>
 #include <algorithm>
-#include <bitset>
 #include <cstddef>
 #include <unordered_map>
 #include <vector>
@@ -86,11 +84,9 @@ bool Base720p();  // base_resolution.cpp
 #include <zstd.h>
 
 #include <plume_render_interface.h>
-#include <plume_vulkan.h>  // (the textures' layouts plume keeps: frame interpolation's pictures)
 #include <smolv.h>
 
 #include "guest.h"
-#include "interp.h"
 #include "menu_label.h"
 #include "shader_cache.h"
 
@@ -160,12 +156,10 @@ REXCVAR_DEFINE_INT32(input_latency, 0, "Video", "before 0.9.4: 1 becomes input_l
 REXCVAR_DEFINE_INT32(input_latency_level, 0, "Video",
                      "0: original (a frame shown after the game's wait for the vblank), 1: low (shown as soon "
                      "as it is drawn), 2: lowest (and no finished frame queued; needs VK_KHR_present_wait)");
-// Frame Interpolation: pictures made between the game's frames (its draws
-// again, part of the way from the last frame's), one for each refresh of the
-// display, or each second one; switched live. NG2_INTERP=1/0 overrides.
+// Frame Interpolation has been removed; keep the cvar as a deprecated no-op
+// so existing ng2.toml files load without errors.
 REXCVAR_DEFINE_INT32(frame_interpolation, 0, "Video",
-                     "0: off, 1: a picture each refresh, 2: each second refresh (each one at 120 Hz and "
-                     "below), 3: 2x (one picture between the game's frames); for displays above 60 Hz");
+                     "Deprecated (removed): use frame_rate_mode instead");
 REXCVAR_DEFINE_INT32(anisotropic_filtering, -1, "Video",
                      "Anisotropic filtering for mipmapped textures: -1 as the game asks, "
                      "0 off, 1-5 for 1x, 2x, 4x, 8x, 16x")
@@ -207,28 +201,21 @@ void RequestDisplayRate();  // (the display clock, below)
 // saw none or two and more, for the display log line (frames shown evenly can
 // still move unevenly when the game's ticks per frame vary).
 std::atomic<uint32_t> g_framesNoTick{0}, g_framesManyTicks{0};
-// Pictures presented, the game's frames and interpolation's between them
-// (the FPS counter's rate with interpolation on).
+// Pictures presented (for the FPS counter).
 std::atomic<uint64_t> g_picturesPresented{0};
 uint64_t PicturesPresented() {
   return g_picturesPresented.load(std::memory_order_relaxed);
-}
-bool InterpolationOn() {
-  return InterpEnabled() || ng2::high_fps::IsActive();
 }
 
 extern std::atomic<double> g_displayModeHz;
 
 namespace {
 
-// Frame slots: the game is at most this many frames ahead of the GPU. Two;
-// three with NG2_INTERP (FrameSlots): the pictures between are made after the
-// frame and drawn before it, so with two the game waited for the build and
-// three draws of the scene (in a crowd, 25 ms frames); a third lets each go
-// on at once (the game, the build, the GPU), each within a frame.
+// Frame slots: the game is at most this many frames ahead of the GPU (two,
+// or three in high_fps Fixed 120 / VFR modes).
 constexpr size_t NUM_FRAMES = 3;
 uint32_t FrameSlots() {
-  return (InterpEnabled() || ng2::high_fps::Enabled()) ? 3u : 2u;
+  return ng2::high_fps::Enabled() ? 3u : 2u;
 }
 constexpr RenderFormat BACKBUFFER_FORMAT = RenderFormat::B8G8R8A8_UNORM;
 // Bindless heaps, laid out as the translated shaders expect (docs/shaders.md).
@@ -967,9 +954,6 @@ UploadAllocator g_uploads[NUM_FRAMES];
 // constants and indices the shaders read stay in VRAM: the GPU would read them
 // over the link at every draw.
 UploadAllocator g_copyUploads[NUM_FRAMES];
-// The pictures between's constants and bones, made on their own thread while
-// the game goes on (NG2_INTERP): reset with the frame's.
-UploadAllocator g_interpUploads[NUM_FRAMES];
 struct Upload {
   RenderBuffer* buffer;
   uint64_t offset;
@@ -1181,7 +1165,6 @@ void DebugColor(uint64_t vertexShader, float color[4]) {
 // reports. The key is seen on SDL's event thread; the trace starts at the
 // next present.
 std::atomic<bool> g_traceRequest{false};
-std::atomic<bool> g_interpShotRequest{false};  // F8 (NG2_INTERP_SHOTS): take the pictures now
 FILE* g_traceFile = nullptr;
 std::string g_traceDir;
 int64_t g_traceFrames = 0, g_traceLeft = 0;
@@ -1201,9 +1184,6 @@ bool TraceAllConstants() {
 thread_local std::string g_drawStack;  // NG2_TRACE_STACKS: the last draw's guest call chain
 
 bool SDLCALL WatchTraceKey(void*, SDL_Event* event) {
-  if (event->type == SDL_EVENT_KEY_DOWN && event->key.key == SDLK_F8 && !event->key.repeat) {
-    g_interpShotRequest = true;
-  }
   if (event->type == SDL_EVENT_KEY_DOWN && event->key.key == SDLK_F7 && !event->key.repeat) {
     g_traceRequest = true;
   }
@@ -1522,7 +1502,7 @@ int32_t ConfiguredPresentMode() {
 }
 
 bool VfrWantsMailbox(int32_t configuredMode) {
-  if (!ng2::high_fps::IsVfrActive() || InterpEnabled()) {
+  if (!ng2::high_fps::IsVfrActive()) {
     return false;
   }
   if (configuredMode == 0) {
@@ -1534,7 +1514,7 @@ bool VfrWantsMailbox(int32_t configuredMode) {
   // Match Refresh (-2) always keeps FIFO: the display itself paces at its
   // refresh rate. Explicit FPS caps keep FIFO too so VRR/cap pacing drives
   // scanout directly with 3 images. Uncapped VFR on high-refresh displays uses
-  // lightweight direct Mailbox (4 images, no g_presenter) to avoid FIFO stalls.
+  // lightweight direct Mailbox (4 images) to avoid FIFO stalls.
   if (ng2::high_fps::VfrMatchRefresh() || ng2::high_fps::EffectiveVfrFpsLimit() > 0.0) {
     return false;
   }
@@ -1546,7 +1526,7 @@ bool VfrWantsMailbox(int32_t configuredMode) {
 }
 
 int32_t DesiredPresentMode(int32_t configuredMode) {
-  if ((InterpEnabled() && configuredMode != 0) || VfrWantsMailbox(configuredMode)) {
+  if (VfrWantsMailbox(configuredMode)) {
     return 2;
   }
   return configuredMode;
@@ -1790,33 +1770,6 @@ class OpArena {
     count_ = 0;
   }
 
-  // Runs every op in order and keeps them (a frame's log, run again).
-  void RunKeep(RenderCommandList* list) {
-    for (size_t c = 0; c < chunks_.size(); c++) {
-      Chunk& chunk = chunks_[c];
-      for (size_t at = 0; at < chunk.used;) {
-        auto* header = reinterpret_cast<Header*>(chunk.data.get() + at);
-        header->run(chunk.data.get() + at + kHeaderSize, list);
-        at += header->size;
-      }
-    }
-  }
-
-  // Forgets every op without running it.
-  void Clear() {
-    for (size_t c = 0; c < chunks_.size(); c++) {
-      Chunk& chunk = chunks_[c];
-      for (size_t at = 0; at < chunk.used;) {
-        auto* header = reinterpret_cast<Header*>(chunk.data.get() + at);
-        header->destroy(chunk.data.get() + at + kHeaderSize);
-        at += header->size;
-      }
-      chunk.used = 0;
-    }
-    current_ = 0;
-    count_ = 0;
-  }
-
   size_t count() const { return count_; }
 
  private:
@@ -1845,202 +1798,6 @@ class OpArena {
   std::vector<Chunk> chunks_;
   size_t current_ = 0;
   size_t count_ = 0;
-};
-
-// Frame interpolation (NG2_INTERP=1, with the render thread): each frame's
-// commands are kept (g_frameLogs, per frame slot) and run again at its
-// present with each draw's vertex constants part of the way from the last
-// frame's, for pictures between the two (interp.cpp).
-OpArena g_frameLogs[NUM_FRAMES];
-bool g_logOps = false;     // game thread: commands are being kept
-int32_t g_drawTag = -1;    // game thread: the draw whose push constants come next
-// Render thread: while a log runs again, each tagged draw's push constants.
-thread_local const std::vector<std::array<uint64_t, 3>>* g_replayConstants = nullptr;
-// Bone palettes (fetch slot 94, in guest memory): the copy that fills one is
-// tagged with its index in the frame, and filled from elsewhere when the log
-// runs again (g_replayCopies, by palette; ref null = as it was).
-int32_t g_copyTag = -1;
-thread_local const std::vector<RenderBufferReference>* g_replayCopies = nullptr;
-// Draws that export to memory (memexport) aren't run again for the pictures:
-// what they write is the frame's, once (g_drawMemExport: the next draw is one).
-bool g_drawMemExport = false;
-
-// What a frame carries from the last one in textures: a resolved texture
-// read in the frame before anything is resolved to it (the eye's adaptation
-// to the brightness, afterimages and glows mixed with the last frame's).
-// Each picture between runs the whole frame again, so each would move that
-// state on once more (the effect sped up, and the next frame starting from a
-// picture's state instead of the last frame's): it's saved before the
-// pictures and put back after each one (SaveCarried, RestoreCarried).
-std::unordered_map<HostTexture*, bool> g_carriedTouch;  // game thread: the frame's first use, true if read
-void NoteCarriedRead(HostTexture* texture) {
-  if (g_logOps) {
-    g_carriedTouch.emplace(texture, true);
-  }
-}
-void NoteCarriedWrite(HostTexture* texture) {
-  if (g_logOps) {
-    g_carriedTouch.emplace(texture, false);
-  }
-}
-struct CarriedTexture {
-  HostTexture* texture;  // (freed frames later, through g_garbage)
-  RenderTextureLayout layout;  // its layout at the frame's end, as the frame left it
-};
-// The frame's carried textures, and the touches forgotten for the next.
-std::vector<CarriedTexture> TakeCarried() {
-  std::vector<CarriedTexture> carried;
-  for (auto [texture, read] : g_carriedTouch) {
-    if (read && texture->texture && texture->samples == RenderSampleCount::COUNT_1) {
-      carried.push_back({texture, texture->layout});
-    }
-  }
-  g_carriedTouch.clear();
-  // Each count once (it can flip between two every frame: #153's log had
-  // 30 lines a second).
-  static std::bitset<64> logged;
-  size_t count = std::min<size_t>(carried.size(), 63);
-  if (!logged[count]) {
-    logged[count] = true;
-    std::string list;
-    for (auto& c : carried) {
-      list += fmt::format(" {}x{}", c.texture->width, c.texture->height);
-    }
-    REXLOG_INFO("video: interp: {} textures carried from frame to frame:{}", carried.size(), list);
-  }
-  return carried;
-}
-// Render thread: each carried texture's saved copy, kept while it's carried
-// (one no longer used goes after a few frames: the GPU may still read it).
-struct CarriedCopy {
-  std::unique_ptr<RenderTexture> texture;
-  uint32_t width = 0, height = 0;
-  RenderFormat format = RenderFormat::UNKNOWN;
-  uint64_t usedFrame = 0;
-};
-std::unordered_map<const HostTexture*, CarriedCopy> g_carriedCopies;
-std::vector<std::pair<uint64_t, std::unique_ptr<RenderTexture>>> g_carriedRetired;
-uint64_t g_carriedFrame = 0;
-RenderTexture* CarriedCopyOf(const HostTexture& texture) {
-  auto& copy = g_carriedCopies[&texture];
-  if (copy.texture && (copy.width != texture.width || copy.height != texture.height ||
-                       copy.format != texture.format)) {
-    g_carriedRetired.emplace_back(g_carriedFrame, std::move(copy.texture));
-  }
-  if (!copy.texture) {
-    copy.texture = g_device->createTexture(RenderTextureDesc::Texture2D(
-        texture.width, texture.height, 1, texture.format, RenderTextureFlag::RENDER_TARGET));
-    copy.width = texture.width, copy.height = texture.height, copy.format = texture.format;
-  }
-  copy.usedFrame = g_carriedFrame;
-  return copy.texture.get();
-}
-// Before the first picture: each carried texture copied aside.
-void SaveCarried(RenderCommandList* l, const std::vector<CarriedTexture>& carried) {
-  g_carriedFrame++;
-  for (auto& c : carried) {
-    RenderTexture* copy = CarriedCopyOf(*c.texture);
-    if (!copy) {
-      continue;
-    }
-    l->barriers(RenderBarrierStage::GRAPHICS | RenderBarrierStage::COPY,
-                RenderTextureBarrier(c.texture->texture.get(), RenderTextureLayout::COPY_SOURCE));
-    l->barriers(RenderBarrierStage::COPY, RenderTextureBarrier(copy, RenderTextureLayout::COPY_DEST));
-    l->copyTextureRegion(RenderTextureCopyLocation::Subresource(copy),
-                         RenderTextureCopyLocation::Subresource(c.texture->texture.get()));
-    if (c.layout != RenderTextureLayout::UNKNOWN) {
-      l->barriers(RenderBarrierStage::GRAPHICS | RenderBarrierStage::COPY,
-                  RenderTextureBarrier(c.texture->texture.get(), c.layout));
-    }
-  }
-  // Copies of textures no longer carried, and replaced ones, freed a few frames on.
-  for (auto it = g_carriedCopies.begin(); it != g_carriedCopies.end();) {
-    if (g_carriedFrame - it->second.usedFrame > 8) {
-      g_carriedRetired.emplace_back(g_carriedFrame, std::move(it->second.texture));
-      it = g_carriedCopies.erase(it);
-    } else {
-      ++it;
-    }
-  }
-  std::erase_if(g_carriedRetired, [](auto& retired) { return g_carriedFrame - retired.first > 8; });
-}
-// After each picture: the carried textures as the last frame left them.
-void RestoreCarried(RenderCommandList* l, const std::vector<CarriedTexture>& carried) {
-  for (auto& c : carried) {
-    auto it = g_carriedCopies.find(c.texture);
-    if (it == g_carriedCopies.end() || !it->second.texture) {
-      continue;
-    }
-    RenderTexture* copy = it->second.texture.get();
-    l->barriers(RenderBarrierStage::COPY, RenderTextureBarrier(copy, RenderTextureLayout::COPY_SOURCE));
-    l->barriers(RenderBarrierStage::GRAPHICS | RenderBarrierStage::COPY,
-                RenderTextureBarrier(c.texture->texture.get(), RenderTextureLayout::COPY_DEST));
-    l->copyTextureRegion(RenderTextureCopyLocation::Subresource(c.texture->texture.get()),
-                         RenderTextureCopyLocation::Subresource(copy));
-    l->barriers(RenderBarrierStage::COPY, RenderTextureBarrier(copy, RenderTextureLayout::COPY_DEST));
-    if (c.layout != RenderTextureLayout::UNKNOWN) {
-      l->barriers(RenderBarrierStage::GRAPHICS | RenderBarrierStage::COPY,
-                  RenderTextureBarrier(c.texture->texture.get(), c.layout));
-    }
-  }
-}
-
-// The textures' layouts around the pictures. plume keeps a texture's layout
-// on the object, as last recorded; the pictures run the frame's commands
-// again, which were recorded for the layouts the frame found, but are
-// recorded after the frame's own commands (and each after the one before),
-// so plume would take those commands' last layouts for where a picture
-// starts (a texture made this frame: as if loaded already). Each texture's
-// layout as the frame found it is noted (game thread, in Transition, while
-// the frame's commands are kept); each picture is recorded from those, and
-// ends by putting the textures back to them, so the next picture and the
-// frame's own commands start from them.
-using TextureLayouts = std::vector<std::pair<HostTexture*, RenderTextureLayout>>;
-std::unordered_map<HostTexture*, RenderTextureLayout> g_frameStartLayouts;
-void NoteStartLayout(HostTexture& texture) {
-  if (g_logOps) {
-    g_frameStartLayouts.emplace(&texture, texture.layout);
-  }
-}
-struct PictureLayouts {
-  TextureLayouts start;  // as the frame found them
-  TextureLayouts end;    // as a picture's commands (and the frame's) leave them
-  // The frame's (game thread), and the notes forgotten for the next.
-  void Take() {
-    start.assign(g_frameStartLayouts.begin(), g_frameStartLayouts.end());
-    g_frameStartLayouts.clear();
-  }
-  static void Track(const TextureLayouts& layouts) {  // (plume's idea of them)
-    for (auto [texture, layout] : layouts) {
-      if (texture->texture) {
-        static_cast<plume::VulkanTexture*>(texture->texture.get())->textureLayout = layout;
-      }
-    }
-  }
-  // Before a picture's commands are recorded.
-  void BeforeRecord() const { Track(start); }
-  // After the first picture's: where they leave each texture.
-  void NoteEnd() {
-    end = start;
-    for (auto& [texture, layout] : end) {
-      if (texture->texture) {
-        layout = static_cast<plume::VulkanTexture*>(texture->texture.get())->textureLayout;
-      }
-    }
-  }
-  // Before a picture's submit (its blit and the rest recorded then), and
-  // after the pictures (for the frame's present and the next frame).
-  void AtEnd() const { Track(end); }
-  // Barriers back to where the frame started.
-  void BackToStart(RenderCommandList* l) const {
-    for (auto [texture, layout] : start) {
-      auto* vk = texture->texture ? static_cast<plume::VulkanTexture*>(texture->texture.get()) : nullptr;
-      if (vk && layout != RenderTextureLayout::UNKNOWN && vk->textureLayout != layout) {
-        l->barriers(RenderBarrierStage::GRAPHICS | RenderBarrierStage::COPY,
-                    RenderTextureBarrier(texture->texture.get(), layout));
-      }
-    }
-  }
 };
 
 // NG2_PROFILE: how long the Render Commands thread ran batches (ns), and of
@@ -2198,9 +1955,6 @@ class QueuedCommandList final : public RenderCommandList {
  public:
   template <typename F>
   void Op(F&& f) {
-    if (g_logOps) {
-      g_frameLogs[g_frame].Push(f);  // (a copy, run again for the pictures between: NG2_INTERP)
-    }
     g_renderThread.Push(std::forward<F>(f));
   }
 
@@ -2217,20 +1971,10 @@ class QueuedCommandList final : public RenderCommandList {
     });
   }
   void drawInstanced(uint32_t a, uint32_t b, uint32_t c, uint32_t d) override {
-    bool once = g_logOps && g_drawMemExport;  // (not in the pictures: g_replayConstants set)
-    Op([=](RenderCommandList* l) {
-      if (!(once && g_replayConstants)) {
-        l->drawInstanced(a, b, c, d);
-      }
-    });
+    Op([=](RenderCommandList* l) { l->drawInstanced(a, b, c, d); });
   }
   void drawIndexedInstanced(uint32_t a, uint32_t b, uint32_t c, int32_t d, uint32_t e) override {
-    bool once = g_logOps && g_drawMemExport;
-    Op([=](RenderCommandList* l) {
-      if (!(once && g_replayConstants)) {
-        l->drawIndexedInstanced(a, b, c, d, e);
-      }
-    });
+    Op([=](RenderCommandList* l) { l->drawIndexedInstanced(a, b, c, d, e); });
   }
   void setPipeline(const RenderPipeline* p) override {
     Op([=](RenderCommandList* l) { l->setPipeline(p); });
@@ -2247,20 +1991,6 @@ class QueuedCommandList final : public RenderCommandList {
     std::array<uint8_t, PUSH_CONSTANT_SIZE> bytes{};
     size = uint32_t(std::min<size_t>(size ? size : PUSH_CONSTANT_SIZE, bytes.size()));
     std::memcpy(bytes.data(), data, size);
-    if (g_logOps && g_drawTag >= 0) {
-      // A draw's: its constants are replaced when the log runs again.
-      int32_t tag = g_drawTag;
-      g_frameLogs[g_frame].Push([=](RenderCommandList* l) {
-        if (g_replayConstants && size_t(tag) < g_replayConstants->size()) {
-          l->setGraphicsPushConstants(range, (*g_replayConstants)[tag].data(), offset, size);
-        } else {
-          l->setGraphicsPushConstants(range, bytes.data(), offset, size);
-        }
-      });
-      g_renderThread.Push(
-          [=](RenderCommandList* l) { l->setGraphicsPushConstants(range, bytes.data(), offset, size); });
-      return;
-    }
     Op([=](RenderCommandList* l) { l->setGraphicsPushConstants(range, bytes.data(), offset, size); });
   }
   void setGraphicsDescriptorSet(RenderDescriptorSet* set, uint32_t index) override {
@@ -2304,18 +2034,6 @@ class QueuedCommandList final : public RenderCommandList {
     });
   }
   void copyBufferRegion(RenderBufferReference dst, RenderBufferReference src, uint64_t size) override {
-    if (g_logOps && g_copyTag >= 0) {
-      int32_t tag = g_copyTag;
-      g_frameLogs[g_frame].Push([=](RenderCommandList* l) {
-        if (g_replayCopies && size_t(tag) < g_replayCopies->size() && (*g_replayCopies)[tag].ref) {
-          l->copyBufferRegion(dst, (*g_replayCopies)[tag], size);
-        } else {
-          l->copyBufferRegion(dst, src, size);
-        }
-      });
-      g_renderThread.Push([=](RenderCommandList* l) { l->copyBufferRegion(dst, src, size); });
-      return;
-    }
     Op([=](RenderCommandList* l) { l->copyBufferRegion(dst, src, size); });
   }
   void copyTextureRegion(const RenderTextureCopyLocation& dst, const RenderTextureCopyLocation& src,
@@ -2363,7 +2081,6 @@ class QueuedCommandList final : public RenderCommandList {
   void buildTopLevelAS(const RenderAccelerationStructure*, RenderBufferReference, RenderBufferReference,
                        const RenderTopLevelASBuildInfo&) override { Unused("buildTopLevelAS"); }
   void discardTexture(const RenderTexture*) override { Unused("discardTexture"); }
-  // (not kept for interpolation: a query written twice)
   void resetQueryPool(const RenderQueryPool* pool, uint32_t first, uint32_t count) override {
     g_renderThread.Push([=](RenderCommandList* l) { l->resetQueryPool(pool, first, count); });
   }
@@ -2459,373 +2176,10 @@ void WaitForFrame(uint32_t frame, bool noteWait = true) {
   }
 }
 
-// NG2_INTERP: a frame's pictures are presented one at a time, a part of
-// the frame interval apart, by a thread of their own (presents queued
-// together may be shown as one, the newest, as Windows does), while the
-// render thread goes on with the next frame.
-// NG2_INTERP: long waits for a swapchain image, logged.
-void NoteAcquire(int64_t ns) {
-  static int64_t total = 0, longest = 0;
-  static uint32_t count = 0, slow = 0;
-  total += ns;
-  longest = std::max(longest, ns);
-  slow += ns > 4000000;
-  if (++count == 1800) {
-    REXLOG_INFO("video: interp: acquires {:.2f} ms each, max {:.1f}, {} over 4 ms; {} images",
-                double(total) / 1800e6, double(longest) / 1e6, slow, g_swapChain->getTextureCount());
-    total = longest = 0;
-    count = slow = 0;
-  }
-}
-
-// A picture's drawing's fence, waited for once after each submit (plume's
-// wait resets it): by the presenter before presenting the picture, or by the
-// render thread before the picture's list and fence are used again, three
-// frames on (in exclusive full screen the presenter doesn't wait, and a
-// fence submitted again while still signaled is invalid).
-struct PictureFence {
-  std::unique_ptr<RenderCommandFence> fence;
-  std::atomic<int> state{0};  // 0: nothing to wait for, 1: submitted, 2: being waited for
-  void Submitted() {
-    state = 1;
-  }
-  void Wait() {
-    int expected = 1;
-    if (state.compare_exchange_strong(expected, 2)) {
-      g_queue->waitForCommandFence(fence.get());
-      state = 0;
-      state.notify_all();
-      return;
-    }
-    while (expected == 2) {  // (the other thread's wait: until it's done)
-      state.wait(2);
-      expected = state.load();
-    }
-  }
-};
-
-// Each frame slot's pictures between: their acquire semaphores, lists and
-// fences (the render thread's; released in DestroyHostDevice, before the
-// device).
-std::unique_ptr<RenderCommandSemaphore> g_interpAcquire[NUM_FRAMES][kInterpMaxPictures - 1];
-std::unique_ptr<RenderCommandList> g_interpLists[NUM_FRAMES][kInterpMaxPictures - 1];
-PictureFence g_interpFences[NUM_FRAMES][kInterpMaxPictures - 1];
-
-// Since when the render thread waits in an acquire for an image (frame
-// interpolation's; 0: it doesn't). An image can be one that only a present
-// still waiting for its time gives back: past kAcquireStallNs the presenter
-// shows what waits at once (Presenter::Main), till the acquire returns.
-std::atomic<int64_t> g_acquireWaitingNs{0};
-constexpr int64_t kAcquireStallNs = 4'000'000;
-bool AcquireStalled() {
-  int64_t since = g_acquireWaitingNs.load(std::memory_order_relaxed);
-  return since && SteadyNs() - since > kAcquireStallNs;
-}
-
-// A short sleep, about 0.2 ms, for the presenter's waits: spun with yield
-// they took most of a core (on a 4-core CPU, time the game's threads needed).
-// Windows' own sleeps are whole milliseconds: a high-resolution timer there
-// (under Wine it may still be a whole millisecond: what a nap really takes is
-// kept, PresenterNapNs, and none is taken closer than that to a picture's time).
-thread_local int64_t g_presenterNapNs = 300000;  // the longest lately, let go slowly
-int64_t PresenterNapNs() {
-  return g_presenterNapNs;
-}
-void PresenterNapOnce();
-void PresenterNap() {
-  int64_t start = SteadyNs();
-  PresenterNapOnce();
-  int64_t took = SteadyNs() - start;
-  g_presenterNapNs = took > g_presenterNapNs ? took : g_presenterNapNs - (g_presenterNapNs - took) / 64;
-}
-void PresenterNapOnce() {
-#if defined(_WIN32)
-#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
-#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
-#endif
-  thread_local HANDLE timer =
-      CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-  LARGE_INTEGER due;
-  due.QuadPart = -2000;  // 200 us, in 100 ns units, relative
-  if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
-    WaitForSingleObject(timer, INFINITE);
-  } else {
-    Sleep(0);
-  }
-#else
-  std::this_thread::sleep_for(std::chrono::microseconds(150));
-#endif
-}
-
-class Presenter {
- public:
-  struct Item {
-    uint32_t index;
-    RenderCommandSemaphore* semaphore;
-    int64_t atNs;
-    uint64_t frame;                     // the game's frame it shows
-    PictureFence* done = nullptr;        // its drawing's (a picture between)
-    int64_t inputNs = 0;                 // the frame's pad read (NG2_LATENCY_LOG)
-    uint8_t order = 0;                   // 1: the frame's first picture, 2: its own, 3: both
-    bool timed = false;                  // a slow screen's: by the clock always
-  };
-
-  ~Presenter() {
-    Stop();
-  }
-
-  // The thread stopped and joined (DestroyHostDevice, after WaitForGPU: nothing
-  // queued is left); a later Push starts it again.
-  void Stop() {
-    if (thread_.joinable()) {
-      {
-        std::lock_guard lock(mutex_);
-        stop_ = true;
-      }
-      cv_.notify_all();
-      idle_.notify_all();
-      thread_.join();
-      std::lock_guard lock(mutex_);
-      stop_ = false;
-      queue_.clear();
-      busy_ = 0;
-      busyTimed_ = false;
-      lastId_ = 0;
-    }
-  }
-
-  void Push(const Item& item) {
-    {
-      std::lock_guard lock(mutex_);
-      queue_.push_back(item);
-      if (!thread_.joinable()) {
-        thread_ = std::thread([this] { Main(); });
-      }
-    }
-    cv_.notify_all();
-  }
-
-  // The pictures waiting for their time (a slow screen's) presented at once,
-  // and waited for: before a frame's drawing that acquires images (in
-  // exclusive full screen an image is freed only by a later present, which
-  // queued behind that drawing's wait would never come: the GPU stood 12 s).
-  void Hurry() {
-    {
-      std::lock_guard lock(mutex_);
-      bool timed = busyTimed_;
-      for (auto& queued : queue_) {
-        timed |= queued.timed;
-      }
-      if (!timed) {
-        return;  // (none waits for its time)
-      }
-      for (auto& queued : queue_) {
-        queued.atNs = 0;
-      }
-      hurry_ = true;
-    }
-    WaitFor(0);
-    hurry_ = false;
-  }
-
-  // Pictures handed over and not yet presented.
-  size_t Pending() {
-    std::lock_guard lock(mutex_);
-    return queue_.size() + busy_;
-  }
-
-  // Until at most `left` pictures wait.
-  void WaitFor(size_t left) {
-    std::unique_lock lock(mutex_);
-    idle_.wait(lock, [&] { return queue_.size() + busy_ <= left || stop_; });
-  }
-
-  std::atomic<bool> failed{false};  // a present found the swapchain out of date
-  std::atomic<uint64_t> presented{0};
-  std::atomic<int64_t> presentNs{0}, presentMaxNs{0};
-
- private:
-  void Main() {
-    while (true) {
-      Item item;
-      {
-        std::unique_lock lock(mutex_);
-        cv_.wait(lock, [&] { return !queue_.empty() || stop_; });
-        if (stop_) {
-          return;
-        }
-        item = queue_.front();
-        queue_.pop_front();
-        busy_ = 1;
-        busyTimed_ = item.timed;
-        // Behind (a later frame waits): shown at once, to catch up (the
-        // screen keeps the newest of them). Not one with its time on the
-        // display's grid: the last frame's last picture still waits for its
-        // refresh when the next frame's come, and shown at once it came a
-        // refresh or two early, then a gap (a stutter in a turn).
-        if (!item.timed && !queue_.empty() && queue_.back().frame > item.frame) {
-          item.atNs = 0;
-        }
-      }
-      // Presented once drawn: a present ahead of its picture's drawing is
-      // shown when that ends, with the next one if it ends with it.
-      // (Not while the swapchain holds the display, exclusive full screen:
-      // there a drawing can wait for its image, freed by a later present, and
-      // the display flips one a refresh itself. Asked for and not held, or
-      // lost to an overlay, it's composed as in a window, and paced so.)
-      const bool exclusive = g_swapChain->isFullScreenExclusive();
-      if (item.done && !exclusive) {
-        item.done->Wait();
-      }
-      // Exclusive full screen: the display flips one picture a refresh from
-      // its queue itself, so each goes at once (a timer that let the queue
-      // run dry showed a picture two or three refreshes, a double to the
-      // eye in a turn).
-      if (exclusive && !item.timed) {
-        item.atNs = 0;
-      }
-#if defined(_WIN32)
-      // Sleeps of a millisecond (the system timer at 1 ms: timeBeginPeriod)
-      // to near the time, the rest spun. (Waiting for the display's vblank,
-      // D3DKMT or DwmFlush, stalled the game in full screen.)
-      static const bool period = [] {
-        HMODULE winmm = LoadLibraryA("winmm.dll");
-        using PeriodFn = UINT(WINAPI*)(UINT);
-        auto begin = winmm ? reinterpret_cast<PeriodFn>(GetProcAddress(winmm, "timeBeginPeriod")) : nullptr;
-        return begin && begin(1) == 0;
-      }();
-      (void)period;
-      while (!hurry_.load() && !AcquireStalled() && item.atNs - SteadyNs() > 2000000) {
-        Sleep(1);
-      }
-#endif
-      bool stalled = false;
-      for (int64_t now = SteadyNs(); now < item.atNs && !hurry_.load(); now = SteadyNs()) {
-        if (AcquireStalled()) {
-          stalled = true;  // (the render thread waits for an image this one may hold)
-          break;
-        }
-        if (item.atNs - now > 2000000) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        } else if (item.atNs - now > PresenterNapNs() + 100000) {
-          PresenterNap();
-        } else {
-          std::this_thread::yield();  // (the last stretch: a nap could overshoot the time)
-        }
-      }
-      if (stalled) {
-        static uint32_t stalls = 0;
-        if (++stalls <= 10 || stalls % 1000 == 0) {
-          REXLOG_INFO("video: interp: an acquire waited over {} ms for an image: the picture waiting shown "
-                      "{:.1f} ms early ({} times)",
-                      kAcquireStallNs / 1'000'000, double(item.atNs - SteadyNs()) / 1e6, stalls);
-        }
-      }
-      // The last present shown first (one at a refresh). Where the presents
-      // aren't reported shown (a hidden or minimised window: each wait ran
-      // its 30 ms, the pictures behind it holding the game back), not
-      // waited for, and tried again after 5 s.
-      if (item.atNs && lastId_ && !stalled && SteadyNs() >= shownPausedUntil_) {
-        int64_t until = SteadyNs() + 30000000;
-        bool shown = false;
-        // (a hurry ends it, but under gamescope, where every frame hurries)
-        const bool hurryEnds = !UnderGamescope();
-        while (!(shown = g_swapChain->pollPresent(lastId_) != 0) && SteadyNs() < until &&
-               !(hurryEnds && hurry_.load()) && !AcquireStalled()) {
-          PresenterNap();
-        }
-        if (shown || SteadyNs() < until) {
-          shownTimeouts_ = 0;  // (shown, or let go for a hurry: not a timeout)
-        } else if (++shownTimeouts_ >= 3) {
-          shownTimeouts_ = 0;
-          shownPausedUntil_ = SteadyNs() + 5'000'000'000;
-          static bool logged = false;
-          if (!logged) {
-            logged = true;
-            REXLOG_WARN("video: interp: presents aren't reported shown (a hidden window?): not waited for, "
-                        "5 s at a time while they aren't");
-          }
-        }
-      }
-      int64_t presentStart = SteadyNs();
-      if (!g_swapChain->present(item.index, &item.semaphore, 1)) {
-        failed = true;
-      } else {
-        g_picturesPresented.fetch_add(1, std::memory_order_relaxed);
-      }
-      lastId_ = g_swapChain->getPresentId();
-      if (item.inputNs) {
-        if (item.order & 1) {
-          NotePadToPresent(SteadyNs() - item.inputNs, 0);
-          if (lastId_) {
-            std::lock_guard lock(g_taggedMutex);
-            g_tagged[lastId_ % 64] = {lastId_, item.inputNs, SteadyNs()};
-          }
-        }
-        if (item.order & 2) {
-          NotePadToPresent(SteadyNs() - item.inputNs, 1);
-        }
-      }
-      if (item.timed) {
-        static int64_t lastNs = 0, lateSum = 0, lateMax = 0, gapMin = INT64_MAX, gapMax = 0;
-        static uint32_t count = 0, gaps = 0, short4 = 0, long15 = 0;
-        // (one hurried out, its time dropped: not late, counted apart; its
-        // time 0 made the average hours late)
-        static uint32_t hurried = 0;
-        int64_t late = item.atNs ? presentStart - item.atNs : 0;
-        if (item.atNs) {
-          g_interpLateNs.store(std::max<int64_t>(late, 0), std::memory_order_relaxed);
-        }
-        hurried += item.atNs == 0;
-        lateSum += late, lateMax = std::max(lateMax, late);
-        if (lastNs && presentStart - lastNs < 100'000'000) {
-          int64_t gap = presentStart - lastNs;
-          gapMin = std::min(gapMin, gap), gapMax = std::max(gapMax, gap);
-          short4 += gap < 4'000'000, long15 += gap > 15'000'000;
-          gaps++;
-        }
-        lastNs = presentStart;
-        if (++count == 120) {
-          REXLOG_INFO("video: interp: slow screen presents: {:.2f} ms late on average (max {:.1f}); "
-                      "{:.1f} to {:.1f} ms apart, {} under 4 ms, {} over 15 ms of {}; {} hurried out",
-                      double(lateSum) / 120e6, double(lateMax) / 1e6, double(gapMin) / 1e6, double(gapMax) / 1e6,
-                      short4, long15, gaps, hurried);
-          lateSum = lateMax = gapMax = 0, gapMin = INT64_MAX;
-          count = gaps = short4 = long15 = hurried = 0;
-        }
-      }
-      int64_t took = SteadyNs() - presentStart;
-      presentNs += took;
-      presentMaxNs = std::max<int64_t>(presentMaxNs, took);
-      presented++;
-      {
-        std::lock_guard lock(mutex_);
-        busy_ = 0;
-        busyTimed_ = false;
-      }
-      idle_.notify_all();
-    }
-  }
-
-  std::mutex mutex_;
-  std::condition_variable cv_, idle_;
-  std::deque<Item> queue_;
-  size_t busy_ = 0;
-  std::atomic<bool> hurry_{false};
-  bool busyTimed_ = false;  // the picture being presented is a timed one (mutex_)
-  uint32_t shownTimeouts_ = 0;     // waits for the last present shown that ran out, in a row (the thread's)
-  int64_t shownPausedUntil_ = 0;   // those waits left out till then (the thread's)
-  bool stop_ = false;
-  uint64_t lastId_ = 0;  // the last present's (presenter thread)
-  std::thread thread_;
-};
-Presenter g_presenter;
-
 void WaitForGPU() {
   if (RenderThreadEnabled()) {
     g_renderThread.Flush();
   }
-  g_presenter.WaitFor(0);
   for (uint32_t i = 0; i < NUM_FRAMES; i++) {
     WaitForFrame(i);
   }
@@ -2953,46 +2307,25 @@ void BeginFrame() {
   }
 }
 
-void SwitchInterp();
-
-// What a frame slot's last frame left, its drawing done: its uploads, the
-// textures freed during it, its log (its present, which ran the log again,
-// has been submitted).
+// What a frame slot's last frame left, its drawing done: its uploads and the
+// textures freed during it.
 void ReclaimSlot(uint32_t slot) {
   g_uploads[slot].Reset();
   g_copyUploads[slot].Reset();
-  g_interpUploads[slot].Reset();
   for (auto& texture : g_garbage[slot]) {
     g_descriptors.Free(texture->descriptor);
     ForgetTexture(texture.get());
   }
   g_garbage[slot].clear();
-  g_frameLogs[slot].Clear();
-}
-
-// The images a frame may hold at once (its pictures and its own) before any
-// is presented: an acquire is only sure to return while no more than the
-// count less the surface's minimum are held (gamescope: 3 of 8 the minimum).
-uint32_t SpareImages() {
-  uint32_t count = g_swapChain->getTextureCount();
-  uint32_t least = g_swapChain->getMinTextureCount();
-  return count >= least ? count - least + 1 : 0;
-}
-
-// The most pictures a frame, its own counted: what the swapchain's images
-// leave (after each resize, which may change their count).
-void SetInterpPictureCap() {
-  g_interpPictureCap = std::max(1u, std::min(kInterpMaxPictures, SpareImages()));
 }
 
 // Exclusive full screen (the swapchain takes the display, its presents
-// flipped by it instead of composed by DWM, which spoils the pictures'
-// pacing): only for frame interpolation, in Window Mode Fullscreen
-// (fullscreen and exclusive_fullscreen). In Borderless never: AMD's driver
-// otherwise takes the display for a window covering the screen, and screen
-// capture (OBS, Game Bar, Discord) then sees black while the game has focus
-// (#74). NG2_EXCLUSIVE (0: not asked, 1, 2: left to the driver, 3: never)
-// over it. Decided again between frames: the menu changes both.
+// flipped by it instead of composed by DWM): in high-FPS Frame Rate modes
+// and Window Mode Fullscreen (fullscreen and exclusive_fullscreen). In
+// Borderless never: AMD's driver otherwise takes the display for a window
+// covering the screen, and screen capture (OBS, Game Bar, Discord) then sees
+// black while the game has focus (#74). NG2_EXCLUSIVE (0: not asked, 1, 2:
+// left to the driver, 3: never) over it. Decided again between frames.
 int ExclusiveMode() {
 #if defined(_WIN32)
   static const char* forced = std::getenv("NG2_EXCLUSIVE");
@@ -3005,7 +2338,7 @@ int ExclusiveMode() {
   if (!rex::cvar::Query<bool>("exclusive_fullscreen")) {
     return 3;
   }
-  return (InterpEnabled() || ng2::high_fps::Enabled()) ? 1 : 0;
+  return ng2::high_fps::Enabled() ? 1 : 0;
 #else
   return 0;
 #endif
@@ -3051,7 +2384,7 @@ void SyncFrameSlots() {
   } else if (images != g_lastSwapChainImages && g_swapChain) {
     WaitForGPU();
     g_swapChain->setTextureCount(images);
-    g_swapChain->setAcquireInShortWaits(InterpEnabled());
+    g_swapChain->setAcquireInShortWaits(false);
     g_swapChain->setPresentMode(RenderPresentMode(DesiredPresentMode(ConfiguredPresentMode())));
     g_resizeRequested = true;
     g_lastSwapChainImages = images;
@@ -3060,7 +2393,6 @@ void SyncFrameSlots() {
 
 RenderCommandList* CommandList() {
   if (!g_recording) {
-    SwitchInterp();
     SyncFrameSlots();
     if (UpdateExclusiveMode()) {
       g_resizeRequested = true;  // (Borderless from Fullscreen: no resize of its own)
@@ -3070,13 +2402,11 @@ RenderCommandList* CommandList() {
       g_resizeRequested.store(false);
       g_swapChainFramebuffers.clear();
       g_swapChainValid = g_swapChain->resize();
-      SetInterpPictureCap();
     }
     WaitForFrame(g_frame);
     ReadGpuTiming(g_frame);
     g_boundFramebuffer = nullptr;
     ReclaimSlot(g_frame);
-    g_logOps = InterpEnabled();
     uint32_t frame = g_frame;
     if (RenderThreadEnabled()) {
       g_renderThread.Push([frame](RenderCommandList*) {
@@ -3095,7 +2425,6 @@ RenderCommandList* CommandList() {
 }
 
 void Transition(HostTexture& texture, RenderTextureLayout layout) {
-  NoteStartLayout(texture);
   // A copy or resolve into a texture that was the last one's destination too
   // still needs a barrier: without it the earlier write (often the previous
   // frame's, a resolve redone each frame) can land after this one, and the
@@ -3588,8 +2917,7 @@ Upload AllocateFrom(UploadAllocator& allocator, uint64_t size, uint64_t alignmen
     chunk.data = static_cast<uint8_t*>(chunk.buffer->map());
     chunk.address = chunk.buffer->getDeviceAddress();
     allocator.chunks.push_back(std::move(chunk));
-    REXLOG_INFO("video: upload chunk {}{} ({} MB{})", allocator.chunks.size(),
-                &allocator >= g_interpUploads && &allocator < g_interpUploads + NUM_FRAMES ? " (interpolation)" : "",
+    REXLOG_INFO("video: upload chunk {} ({} MB{})", allocator.chunks.size(),
                 allocator.chunks.back().size >> 20, desc.preferHost ? ", system memory" : "");
   }
   auto& chunk = allocator.chunks[allocator.chunk];
@@ -3721,9 +3049,7 @@ void SyncGuestMemory(uint32_t address, uint32_t size, bool always = false, bool 
   StageTimer timer(Stage::kSync);
   bool inOrder = true;
   if (g_prologueMode) {
-    // (a bone palette with interpolation: in the frame's commands, where the
-    // pictures between put their own in its place)
-    inOrder = g_frameMemExport || ReadThisFrame(address, size) || (bones && InterpEnabled());
+    inOrder = g_frameMemExport || ReadThisFrame(address, size);
     if (g_frameReadKeys.insert((uint64_t(address) << 32) | size).second) {
       g_frameReads.push_back({address, size});
     }
@@ -3739,9 +3065,7 @@ void SyncGuestMemory(uint32_t address, uint32_t size, bool always = false, bool 
     if (range.lateFrame != g_frameCount) {
       range.lateFrame = g_frameCount;
       Upload upload = AllocateCopySource(size, 16);
-      g_copyTag = bones && InterpEnabled() ? NoteInterpPalette(address, size) : -1;
       RecordGuestMemoryCopy(address, upload, size, inOrder);
-      g_copyTag = -1;
       g_frameRanges.push_back({address, size, &range, upload.data});
     }
     return;
@@ -4702,12 +4026,10 @@ uint32_t LookUpTexture(const xenos::xe_gpu_texture_fetch_t& fetch) {
     // texels (XenosRecomp's getGuestTexture2DDimensions).
     if (auto it = g_resolvedTextures.find(ResolvedKey(base, fetch));
         it != g_resolvedTextures.end()) {
-      NoteCarriedRead(it->second.get());
       Transition(*it->second, RenderTextureLayout::SHADER_READ);
       return it->second->descriptor | ((it->second->halfScale - 2) << 20);
     }
     if (auto it = g_lastResolve.find(base); it != g_lastResolve.end()) {
-      NoteCarriedRead(it->second);
       Transition(*it->second, RenderTextureLayout::SHADER_READ);
       return it->second->descriptor | ((it->second->halfScale - 2) << 20);
     }
@@ -5533,7 +4855,6 @@ struct DrawRecord {
   uint32_t drawCount = 0;
   uint32_t startVertex = 0;
   uint64_t vertexShader = 0, pixelShader = 0;  // hashes, for NG2_PROFILE=2
-  int32_t interpIndex = -1;  // in g_interp.current (NG2_INTERP)
 };
 
 // BeginVertices / BeginIndexedVertices hand the game a pointer into the
@@ -5558,80 +4879,12 @@ std::optional<PendingDraw> g_pendingDraw;
 
 
 std::atomic<int64_t> g_modeRefreshNs{0};  // the display mode's refresh (SDL), 0 not known
-// The swapchain's images: 8 with interpolation, 4 with lightweight uncapped
-// VFR Mailbox, else 3.
+// The swapchain's images: 4 with lightweight uncapped VFR Mailbox, else 3.
 uint32_t SwapChainImages() {
-  if (InterpEnabled()) {
-    return 8u;
-  }
   if (VfrWantsMailbox(ConfiguredPresentMode())) {
     return 4u;
   }
   return 3u;
-}
-
-// What interpolation keeps on the GPU from frame to frame: the carried
-// render targets' copies, the pictures' upload memory, their lists (with the
-// GPU, the render thread and the presenter idle: switched off, or the device
-// going).
-void ReleaseInterpResources() {
-  g_carriedCopies.clear();
-  g_carriedRetired.clear();
-  for (auto& allocator : g_interpUploads) {
-    allocator.chunks.clear();
-    allocator.Reset();
-  }
-  for (auto& lists : g_interpLists) {
-    for (auto& list : lists) {
-      list.reset();
-    }
-  }
-  for (auto& semaphores : g_interpAcquire) {
-    for (auto& semaphore : semaphores) {
-      semaphore.reset();
-    }
-  }
-  for (auto& fences : g_interpFences) {
-    for (auto& fence : fences) {
-      fence.fence.reset();
-      fence.state = 0;
-    }
-  }
-}
-
-// Frame Interpolation switched in the menu: between frames, with the GPU and
-// the build idle; the swapchain made again with its images (8 with it, 3
-// without: FIFO's queue of 7 would be the latency of a frame that outruns
-// the display).
-void SwitchInterp() {
-  bool wanted = InterpWanted();
-  if (wanted == InterpEnabled()) {
-    return;
-  }
-  WaitInterpBuild();
-  WaitForGPU();
-  ResetInterp(wanted);
-  if (!wanted) {
-    ReleaseInterpResources();  // (memory given back: nothing of it is used off)
-    // The third slot's last frame, which no frame comes to reclaim while off.
-    for (uint32_t slot = FrameSlots(); slot < NUM_FRAMES; slot++) {
-      ReclaimSlot(slot);
-    }
-  }
-  UpdateExclusiveMode();  // (with interpolation only: made again below)
-  if (g_frame >= FrameSlots()) {
-    g_frame = 0;
-  }
-  g_swapChain->setTextureCount(SwapChainImages());
-  // (with it, an acquire lets the presenter thread's presents through)
-  g_swapChain->setAcquireInShortWaits(wanted);
-  g_swapChainFramebuffers.clear();
-  g_swapChainValid = g_swapChain->resize();
-  SetInterpPictureCap();
-  g_lastFrameSlots = FrameSlots();
-  g_lastSwapChainImages = SwapChainImages();  // (else SyncFrameSlots rebuilds the swapchain a second time)
-  REXLOG_INFO("video: frame interpolation {} ({} swapchain images)", wanted ? "on" : "off",
-              g_swapChain->getTextureCount());
 }
 
 void SubmitDraw(DrawRecord& record) {
@@ -5643,10 +4896,7 @@ void SubmitDraw(DrawRecord& record) {
   commandList->setGraphicsDescriptorSet(g_textureDescriptorSet.get(), 1);
   commandList->setGraphicsDescriptorSet(g_textureDescriptorSet.get(), 2);
   commandList->setGraphicsDescriptorSet(g_samplerDescriptorSet.get(), 3);
-  NoteInterpDraw(record.interpIndex, record.pushConstants);
-  g_drawTag = record.interpIndex;
   commandList->setGraphicsPushConstants(0, record.pushConstants, 0, sizeof(record.pushConstants));
-  g_drawTag = -1;
   // Plume gives a pipeline one viewport per color target.
   RenderViewport viewports[4];
   RenderRect scissors[4];
@@ -5664,14 +4914,12 @@ void SubmitDraw(DrawRecord& record) {
       WriteGpuMark(commandList, g_frame, mark);
     }
   }
-  g_drawMemExport = record.memExport;
   if (record.indexed) {
     commandList->setIndexBuffer(&*record.indexView);
     commandList->drawIndexedInstanced(record.drawCount, 1, 0, int32_t(record.startVertex), 0);
   } else {
     commandList->drawInstanced(record.drawCount, 1, record.startVertex, 0);
   }
-  g_drawMemExport = false;
   if (g_profile.perDraw) {
     // (what comes before the next draw, clears and copies, isn't the draw's)
     if (uint32_t mark = AllocGpuMark(GpuMark::kDrawEnd); mark != UINT32_MAX) {
@@ -6027,19 +5275,6 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
 
   // Vertex data the shader reads (inline data is synced when it has been
   // written).
-  uint32_t interpBoneAddress = 0, interpBoneSize = 0;  // the bone palette (NG2_INTERP)
-  // Which mesh this is (NG2_INTERP): its vertex and index data and range, the
-  // same a frame on whatever the camera did (0: inline data, not known).
-  uint64_t interpMesh = 0, interpMeshAlt = 0;
-  if (!inlineData && InterpEnabled()) {
-    interpMesh = (uint64_t(startVertex) << 32 | count) * 0x9E3779B97F4A7C15ull ^ startIndex;
-    if (indexed) {
-      if (uint32_t indexBuffer = guest::Load32(device + 0x308C)) {
-        interpMesh = interpMesh * 0x100000001B3ull ^ guest::Load32(indexBuffer + 24);
-        interpMeshAlt = interpMesh;
-      }
-    }
-  }
   // (the slots the shaders fetch, in order: their bits, not all 96 tested)
   const uint32_t slots = inlineData ? 95u : 96u;
   for (uint32_t word = 0, bits = fetchMask[0]; word < 3; bits = ++word < 3 ? fetchMask[word] : 0) {
@@ -6055,15 +5290,8 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
       }
       uint32_t address = word0 & 0xFFFFFFFC;
       uint32_t size = word1 & 0x3FFFFFC;  // size in dwords at bit 2: bytes
-      if (interpMesh && i != 94) {
-        interpMesh = (interpMesh ^ (uint64_t(i) << 32 | address)) * 0x100000001B3ull;
-      }
       if (size && size <= (16u << 20)) {
         SyncGuestMemory(address & 0x1FFFFFFF, size, false, i == 94);
-        if (i == 94) {
-          interpBoneAddress = address & 0x1FFFFFFF;
-          interpBoneSize = size;
-        }
       }
     }
   }
@@ -6150,21 +5378,6 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
   copyConstants(vsConstants.data, vsSource, vs->entry->floatConstantMask, 256);
   if (ps) {
     copyConstants(psConstants.data, psSource, ps->entry->floatConstantMask, 224);
-  }
-
-  int32_t interpIndex = -1;
-  if (InterpEnabled()) {
-    const HostTexture* shape = target ? target : depth;
-    uint64_t group = vs->entry->hash * 0x9E3779B97F4A7C15ull ^ (ps ? ps->entry->hash : 0) * 31 ^
-                     (uint64_t(shape->width) << 40) ^ (uint64_t(shape->height) << 16) ^
-                     uint64_t(shape->format) ^ (target ? 0 : 1ull << 63);
-    interpIndex = CaptureInterpDraw(group, vsSource, vs->entry->floatConstantMask, ps ? psSource : nullptr,
-                                    ps ? &ps->entry->floatConstantMask : nullptr);
-    InterpDraw& captured = InterpCaptured(interpIndex);
-    captured.boneAddress = interpBoneAddress;
-    captured.boneSize = interpBoneSize;
-    captured.mesh = interpMesh;
-    captured.meshAlt = interpMesh ? interpMeshAlt : 0;
   }
 
   Upload sharedUpload = Allocate(sizeof(shared));
@@ -6492,7 +5705,6 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
   record.vertexShader = vs->entry->hash;
   record.pixelShader = ps ? ps->entry->hash : 0;
   record.memExport = memExport;
-  record.interpIndex = interpIndex;
   g_frameMemExport |= memExport;
   std::copy(targets, targets + targetCount, record.targets);
   record.targetCount = targetCount;
@@ -6781,77 +5993,6 @@ HostTexture* MovieTexture() {
   return g_movieTexture.get();
 }
 
-// NG2_INTERP_SHOTS=<dir> (a debug aid, #131): when <dir>/go appears, every
-// picture shown for the next NG2_INTERP_SHOTS_FRAMES (6) frames, the pictures
-// between and the frames' own, is copied as it is blitted and written to
-// <dir>/shot-<frame>-<k>.ppm (k: the picture between's number, 9 the frame's
-// own) some frames later, whole. To compare a picture between with the
-// frames around it.
-struct InterpShot {
-  std::unique_ptr<RenderBuffer> buffer;
-  std::string path;
-  uint32_t width = 0, height = 0, rowWidth = 0;
-  RenderFormat format = RenderFormat::UNKNOWN;
-};
-std::vector<InterpShot> g_interpShots;
-std::atomic<int> g_interpShotsLeft{0};  // frames still to take
-uint64_t g_interpShotsWriteAt = 0;  // the frame they are written at
-const char* InterpShotsDir() {
-  static const char* dir = std::getenv("NG2_INTERP_SHOTS");
-  return dir && *dir ? dir : nullptr;
-}
-void TakeInterpShot(RenderCommandList* l, HostTexture* front, int k) {
-  if (g_interpShotsLeft <= 0 || !front || front->samples != RenderSampleCount::COUNT_1 ||
-      (front->format != RenderFormat::R8G8B8A8_UNORM && front->format != RenderFormat::R16G16B16A16_UNORM)) {
-    return;
-  }
-  InterpShot shot;
-  uint32_t texel = front->format == RenderFormat::R16G16B16A16_UNORM ? 8 : 4;
-  shot.rowWidth = (front->width + 63) & ~63u;
-  shot.width = front->width, shot.height = front->height, shot.format = front->format;
-  shot.buffer = g_device->createBuffer(
-      RenderBufferDesc::ReadbackBuffer(uint64_t(shot.rowWidth) * front->height * texel));
-  if (!shot.buffer) {
-    return;
-  }
-  shot.path = fmt::format("{}/shot-{}-{}.ppm", InterpShotsDir(), g_frameCount, k);
-  l->barriers(RenderBarrierStage::GRAPHICS | RenderBarrierStage::COPY,
-              RenderTextureBarrier(front->texture.get(), RenderTextureLayout::COPY_SOURCE));
-  l->copyTextureRegion(RenderTextureCopyLocation::PlacedFootprint(shot.buffer.get(), front->format, front->width,
-                                                                  front->height, 1, shot.rowWidth),
-                       RenderTextureCopyLocation::Subresource(front->texture.get()));
-  l->barriers(RenderBarrierStage::GRAPHICS | RenderBarrierStage::COPY,
-              RenderTextureBarrier(front->texture.get(), RenderTextureLayout::SHADER_READ));
-  g_interpShots.push_back(std::move(shot));
-}
-void WriteInterpShots() {
-  for (auto& shot : g_interpShots) {
-    bool wide = shot.format == RenderFormat::R16G16B16A16_UNORM;
-    uint32_t texel = wide ? 8 : 4;
-    const auto* data = static_cast<const uint8_t*>(shot.buffer->map());
-    FILE* file = data ? std::fopen(shot.path.c_str(), "wb") : nullptr;
-    if (file) {
-      fmt::print(file, "P6\n{} {}\n255\n", shot.width, shot.height);
-      std::vector<uint8_t> row(shot.width * 3);
-      for (uint32_t y = 0; y < shot.height; y++) {
-        for (uint32_t x = 0; x < shot.width; x++) {
-          const uint8_t* at = data + (size_t(y) * shot.rowWidth + x) * texel;
-          for (uint32_t c = 0; c < 3; c++) {
-            row[x * 3 + c] = wide ? at[c * 2 + 1] : at[c];
-          }
-        }
-        std::fwrite(row.data(), 1, row.size(), file);
-      }
-      std::fclose(file);
-    }
-    if (data) {
-      shot.buffer->unmap();
-    }
-  }
-  REXLOG_INFO("video: interp shots: {} pictures written to {}", g_interpShots.size(), InterpShotsDir());
-  g_interpShots.clear();
-}
-
 // UI images (video.h): pictures of ours in the game's 1280x720 UI, drawn
 // over its frame as the frame is presented (on a copy of the front buffer,
 // so every way of presenting it shows them), or under its 2D (under: into
@@ -7086,29 +6227,6 @@ void Present(HostTexture* frontBuffer, bool isFirstPass, bool advanceLogicFrame,
       g_traceRequest = true;
     }
   }
-  if (InterpShotsDir()) {
-    if (g_interpShotsLeft > 0 && --g_interpShotsLeft == 0) {
-      g_interpShotsWriteAt = g_frameCount + 30;
-    } else if (g_interpShotsWriteAt && g_frameCount >= g_interpShotsWriteAt) {
-      g_interpShotsWriteAt = 0;
-      WriteInterpShots();
-    } else if (!g_interpShotsLeft && !g_interpShotsWriteAt && g_interpShotRequest.exchange(false)) {
-      g_interpShotsLeft = 12;  // (F8: 12 frames, this one first)
-      REXLOG_INFO("video: interp shots: F8 at frame {}", g_frameCount);
-    } else if (g_frameCount % 30 == 0 && !g_interpShotsLeft && !g_interpShotsWriteAt) {
-      // (NG2_INTERP_SHOTS_EVERY=<s>: by itself every so many seconds of frames)
-      static const int every = [] {
-        const char* v = std::getenv("NG2_INTERP_SHOTS_EVERY");
-        return v ? std::max(std::atoi(v), 0) * 60 : 0;
-      }();
-      std::error_code error;
-      if ((every && g_frameCount % uint64_t(every) == 0) ||
-          std::filesystem::remove(fmt::format("{}/go", InterpShotsDir()), error)) {
-        const char* frames = std::getenv("NG2_INTERP_SHOTS_FRAMES");
-        g_interpShotsLeft = std::clamp(frames ? std::atoi(frames) : 6, 1, 12);
-      }
-    }
-  }
   // NG2_TEST_WAIT_GPU=1: the CPU waits for the GPU at each present, as F7's
   // pictures make it (a test for races between the two).
   static const bool waitGpu = [] {
@@ -7149,22 +6267,6 @@ void Present(HostTexture* frontBuffer, bool isFirstPass, bool advanceLogicFrame,
                                            : ng2::aspect::Aspect();
   uint32_t gamma = g_gammaTable ? g_gammaTable->descriptor : 0u;
   uint32_t frame = g_frame;
-  // The pictures between the last frame and this one (NG2_INTERP); not for a
-  // movie the presenter draws itself.
-  // Made on their own thread while the game goes on to its next frame (in a
-  // crowd it took up to 15 ms of the game's 16); the render thread waits for
-  // them before drawing them.
-  std::shared_future<std::shared_ptr<InterpFrames>> interpJob;
-  const bool interpWanted = source == frontBuffer && sourceDescriptor;
-  std::vector<CarriedTexture> carried;
-  PictureLayouts layouts;
-  if (InterpEnabled()) {
-    interpJob = StartInterpBuild(frame, g_frameCount, SteadyNs());
-    carried = TakeCarried();
-    layouts.Take();
-  }
-  g_logOps = false;
-  OpArena* frameLog = &g_frameLogs[frame];
   g_boundFramebuffer = nullptr;
   g_recording = false;
   (void)commandList;
@@ -7235,13 +6337,8 @@ void Present(HostTexture* frontBuffer, bool isFirstPass, bool advanceLogicFrame,
         }
       }
     } telScope{trackVfr};
-    // (render thread timing, NG2_INTERP: what a frame's pictures waited on)
-    static int64_t jobWaitNs = 0, jobWaitMaxNs = 0, replayNs = 0, replayMaxNs = 0, roomWaitNs = 0,
-                   roomWaitMaxNs = 0;
-    int64_t jobStart = SteadyNs();
-    // (NG2_PROFILE, once a second: this thread's time and the present's parts)
     struct PresentParts {
-      int64_t whole = 0, build = 0, record = 0, room = 0, acquire = 0, submit = 0, logAt = 0;
+      int64_t whole = 0, acquire = 0, submit = 0, logAt = 0;
       uint32_t frames = 0;
     };
     static PresentParts parts;
@@ -7257,32 +6354,18 @@ void Present(HostTexture* frontBuffer, bool isFirstPass, bool advanceLogicFrame,
         if (end - parts.logAt >= 1'000'000'000 && g_profile.enabled) {
           double s = double(end - parts.logAt) / 1e9;
           REXLOG_INFO("video: render commands thread: busy {:.0f} ms a second ({} frames); presents {:.0f} ms: "
-                      "waiting for the build {:.0f}, recording pictures {:.0f}, waiting for the presenter {:.0f}, "
                       "acquiring images {:.0f}, submitting {:.0f}",
                       double(g_renderBusyNs.exchange(0)) / 1e6 / s, parts.frames, double(parts.whole) / 1e6 / s,
-                      double(parts.build) / 1e6 / s, double(parts.record) / 1e6 / s, double(parts.room) / 1e6 / s,
                       double(parts.acquire) / 1e6 / s, double(parts.submit) / 1e6 / s);
           parts = PresentParts{};
           parts.logAt = end;
         }
       }
-    } partsTimed{jobStart};
-    std::shared_ptr<InterpFrames> interp = interpJob.valid() ? interpJob.get() : nullptr;
-    parts.build += SteadyNs() - jobStart;
-    if (interpJob.valid()) {
-      int64_t took = SteadyNs() - jobStart;
-      jobWaitNs += took;
-      jobWaitMaxNs = std::max(jobWaitMaxNs, took);
-    }
-    if (!interpWanted) {
-      interp.reset();
-    }
+    } partsTimed{SteadyNs()};
     static int32_t loggedMode = -1;
     const bool vfrActive = ng2::high_fps::IsVfrActive();
-    // NG2_INTERP: the presenter shows each frame's pictures at their times on
-    // its own thread; Mailbox presents don't block behind a FIFO queue.
-    // Uncapped high-refresh VFR uses lightweight direct Mailbox (4 images, no
-    // g_presenter), while VRR / Fixed-FPS-cap / 60 Hz keep FIFO.
+    // Uncapped high-refresh VFR uses lightweight direct Mailbox (4 images),
+    // while VRR / Fixed-FPS-cap / 60 Hz keep FIFO.
     mode = DesiredPresentMode(configuredMode);
     bool supported = g_swapChain->setPresentMode(RenderPresentMode(mode));
     g_presentsImmediately = mode == 0 && supported && !g_swapChain->needsResize();
@@ -7308,7 +6391,6 @@ void Present(HostTexture* frontBuffer, bool isFirstPass, bool advanceLogicFrame,
       WaitForGPU();
       g_swapChainFramebuffers.clear();
       g_swapChainValid = g_swapChain->resize();
-      SetInterpPictureCap();
       list->begin();
     }
 
@@ -7317,7 +6399,7 @@ void Present(HostTexture* frontBuffer, bool isFirstPass, bool advanceLogicFrame,
     // for 5 s then, and tried again)
     static int timeouts = 0;
     static auto pausedUntil = std::chrono::steady_clock::time_point{};
-    if (g_swapChainValid && REXCVAR_GET(input_latency_level) == 2 && !GamescopeUntimed() && !interp &&
+    if (g_swapChainValid && REXCVAR_GET(input_latency_level) == 2 && !GamescopeUntimed() &&
         std::chrono::steady_clock::now() >= pausedUntil) {
       // Low leaves a frame one refresh to be ready, and a scene whose frames
       // take about that long shows many of them twice for minutes (#36,
@@ -7409,7 +6491,6 @@ void Present(HostTexture* frontBuffer, bool isFirstPass, bool advanceLogicFrame,
 
     // The frame's picture into a swapchain image: index and the semaphore
     // its acquire signals.
-    int shotPicture = -1;  // (NG2_INTERP_SHOTS: which picture the next blit is)
     auto blit = [&](RenderCommandList* l, uint32_t index) {
       g_swapChainFramebuffers.resize(g_swapChain->getTextureCount());
       RenderTexture* target = g_swapChain->getTexture(index);
@@ -7462,252 +6543,34 @@ void Present(HostTexture* frontBuffer, bool isFirstPass, bool advanceLogicFrame,
         l->setScissors(&scissor, 1);
         l->drawInstanced(3, 1, 0, 0);
       }
-      if (shotPicture >= 0 && source == frontBuffer) {
-        TakeInterpShot(l, frontBuffer, shotPicture);
-      }
       l->barriers(RenderBarrierStage::GRAPHICS,
                      RenderTextureBarrier(target, RenderTextureLayout::PRESENT));
     };
 
-    // Images in the order they are shown: the pictures between, then the
-    // frame's (drawn first: its commands have run).
-    constexpr uint32_t kMaxPictures = kInterpMaxPictures;
-    // A slow screen's partial frame: the last picture again, not shown (the
-    // last full frame's pictures are still being shown by the clock).
-    // Too few images for a picture besides the frame's own: shown alone, as
-    // with interpolation off (an acquire would wait for an image that only a
-    // present behind it frees).
-    const uint32_t spare = SpareImages();
-    const bool starved = spare < 2;
-    if (interp && starved) {
-      static bool warned = false;
-      if (!warned) {
-        warned = true;
-        REXLOG_WARN("video: interp: the swapchain has {} images ({} its least): no pictures between",
-                    g_swapChain->getTextureCount(), g_swapChain->getMinTextureCount());
-      }
-    }
-    const bool hide = !starved && interp && interp->partial && (interp->slow || interp->paced);
-    const bool ownHidden = hide || (!starved && interp && interp->paced && !interp->ownShown);
-    // The pictures waiting for their time hurried out only when an acquire
-    // could otherwise wait for an image that only their present frees: the
-    // images not yet presented and those taken this frame near all the
-    // swapchain's, less the display's own (hurried each frame, the last
-    // frame's last picture came early: a stutter in a turn). In exclusive
-    // full screen the display holds no more than that. Elsewhere a
-    // compositor (gamescope, DWM) keeps images of its own: hurried when the
-    // images held pass what an acquire is sure to return with (SpareImages),
-    // and an acquire that waits all the same (an image taken whose release
-    // waited for a present behind its own drawing stood the GPU still, the
-    // Steam Deck: 40 s) has the presenter show what waits at once
-    // (g_acquireWaitingNs). (Each frame hurried the last one's out before
-    // its first acquire there before: the last picture of most frames a few
-    // milliseconds early, at times on top of the one before it.) Not under
-    // gamescope, the compositor of the Steam Deck's stall: each frame there
-    // still hurries the last one's out before its first acquire.
-    const bool exclusive = g_swapChain->isFullScreenExclusive();
-    auto hurryIfShort = [&](uint32_t taken) {
-      if (hide || !InterpEnabled()) {
-        return;
-      }
-      const size_t held = g_presenter.Pending() + taken;
-      if (exclusive        ? held + 3 > g_swapChain->getTextureCount()
-          : UnderGamescope() ? taken == 0
-                             : held + 1 > spare) {
-        g_presenter.Hurry();
-      }
-    };
-    // An acquire of interpolation's, timed for the presenter's watch (not in
-    // exclusive full screen, which the hurry above keeps whole).
-    auto acquire = [&](RenderCommandSemaphore* semaphore, uint32_t* index) {
-      const bool watch = InterpEnabled() && !hide && !exclusive && !UnderGamescope();
-      if (watch) {
-        g_acquireWaitingNs.store(SteadyNs(), std::memory_order_relaxed);
-      }
-      bool ok = g_swapChain->acquireTexture(semaphore, index);
-      if (watch) {
-        g_acquireWaitingNs.store(0, std::memory_order_relaxed);
-      }
-      return ok;
-    };
-    uint32_t indices[kMaxPictures] = {};
-    uint32_t pictures = 0;
     uint32_t frameIndex = 0;
-    // Each picture between in a list and submit of its own, before the
-    // frame's (so its drawing's end is its own, and what the next frame finds
-    // is the frame's): the frame's commands again, its draws part of the way
-    // from the last frame's. Recorded first, one after another (plume keeps
-    // each texture's and buffer's layout and stages on the object itself:
-    // lists recorded at once raced on them, for wrong barriers), before
-    // waiting for the presenter to have room.
-    size_t recorded = 0;
-    if (g_swapChainValid && interp) {
-      // (with the frame's own image, no more than the swapchain spares)
-      recorded = std::min<size_t>({interp->phases.size(), kMaxPictures - 1, size_t(spare > 1 ? spare - 1 : 0)});
-      int64_t replayStart = SteadyNs();
-      auto record = [&](size_t k) {
-        layouts.BeforeRecord();
-        if (k == 0) {
-          SaveCarried(g_interpLists[frame][k].get(), carried);
-          layouts.BackToStart(g_interpLists[frame][k].get());  // (SaveCarried leaves them as the frame ends)
-        }
-        g_replayConstants = &interp->phases[k];
-        g_replayCopies = k < interp->copies.size() ? &interp->copies[k] : nullptr;
-        frameLog->RunKeep(g_interpLists[frame][k].get());
-        g_replayConstants = nullptr;
-        g_replayCopies = nullptr;
-        if (k == 0) {
-          layouts.NoteEnd();
-        }
-      };
-      for (size_t k = 0; k < recorded; k++) {
-        if (!g_interpAcquire[frame][k]) {
-          g_interpAcquire[frame][k] = g_device->createCommandSemaphore();
-          g_interpLists[frame][k] = g_queue->createCommandList();
-          g_interpFences[frame][k].fence = g_device->createCommandFence();
-        }
-        g_interpFences[frame][k].Wait();  // (its last drawing done: the list is free)
-        g_interpLists[frame][k]->begin();
-      }
-      for (size_t k = 0; k < recorded; k++) {
-        record(k);
-      }
-      int64_t took = SteadyNs() - replayStart;
-      parts.record += took;
-      replayNs += took;
-      replayMaxNs = std::max(replayMaxNs, took);
+    int64_t acquireStart = SteadyNs();
+    if (g_swapChainValid) {
+      g_swapChainValid = g_swapChain->acquireTexture(g_acquireSemaphores[frame].get(), &frameIndex);
     }
-    // At most a frame's pictures waiting to be shown (the swapchain's images
-    // last; plume's acquire lets go of the swapchain between short waits).
-    int64_t roomWaited = 0;  // (this frame's wait for room in the presenter)
-    if ((interp || InterpEnabled()) && !hide) {
-      int64_t roomStart = SteadyNs();
-      g_presenter.WaitFor(3);
-      int64_t took = SteadyNs() - roomStart;
-      roomWaited = took;
-      parts.room += took;
-      roomWaitNs += took;
-      roomWaitMaxNs = std::max(roomWaitMaxNs, took);
-      if (g_presenter.failed.exchange(false)) {
-        g_swapChainValid = false;
-      }
+    const int64_t frameAcquireNs = std::max<int64_t>(0, SteadyNs() - acquireStart);
+    g_blockedNs = frameAcquireNs;  // (the present's wait is added below)
+    parts.acquire += frameAcquireNs;
+    while (g_renderSemaphores.size() < g_swapChain->getTextureCount()) {
+      g_renderSemaphores.push_back(g_device->createCommandSemaphore());
     }
-    // The game's frame interval, from these presents (the pictures between are spread over it).
-    static int64_t lastPresentNs = 0;
-    static double intervalNs = 1e9 / 60.0;
-    int64_t presentNs = SteadyNs();
-    if (lastPresentNs) {
-      double gap = double(presentNs - lastPresentNs);
-      if (gap > 5e6 && gap < 70e6) {
-        intervalNs += (gap - intervalNs) * 0.1;
-      }
-    }
-    lastPresentNs = presentNs;
-    auto growSemaphores = [] {
-      while (g_renderSemaphores.size() < g_swapChain->getTextureCount()) {
-        g_renderSemaphores.push_back(g_device->createCommandSemaphore());
-      }
-    };
-    RenderCommandSemaphore* signalSemaphores[kMaxPictures] = {};
-    PictureFence* doneFences[kMaxPictures] = {};
-    if (g_swapChainValid && interp) {
-      if (prologue && PrologueMode()) {
-        // (before the pictures, which read that memory; the frame's submit
-        // runs it too: copies of the same memory)
-        const RenderCommandList* lists[] = {g_prologueLists[frame].get()};
-        g_queue->executeCommandLists(lists, 1);
-      }
-      // The presenter behind (this frame waited for room there: pictures
-      // come as fast as it shows them, so what waits stays waiting): this
-      // frame's pictures between left out, and it catches up by one.
-      // (paced frames only: a slow screen's pictures are spread by the clock, and wait there)
-      const bool behind = interp->paced && roomWaited > 4'000'000;
-      if (behind) {
-        static uint64_t count = 0;
-        if (++count <= 10 || count % 600 == 0) {
-          REXLOG_INFO("video: interp: the presenter is behind ({:.1f} ms waited for room): a frame's pictures "
-                      "between left out ({} times)", double(roomWaited) / 1e6, count);
-        }
-      }
-      size_t k = 0;
-      for (; k < recorded && !behind; k++) {
-        auto& semaphore = g_interpAcquire[frame][k];
-        auto& interpList = g_interpLists[frame][k];
-        auto& fence = g_interpFences[frame][k];
-        uint32_t index = 0;
-        int64_t acquireStart = SteadyNs();
-        hurryIfShort(pictures);
-        if (!acquire(semaphore.get(), &index)) {
-          break;
-        }
-        NoteAcquire(SteadyNs() - acquireStart);
-        parts.acquire += SteadyNs() - acquireStart;
-        growSemaphores();
-        layouts.AtEnd();  // (the lists recorded since moved plume's idea of them on)
-        shotPicture = int(k);
-        blit(interpList.get(), index);
-        RestoreCarried(interpList.get(), carried);  // (the next picture, or the frame, starts from them)
-        layouts.BackToStart(interpList.get());
-        interpList->end();
-        RenderCommandSemaphore* wait = semaphore.get();
-        RenderCommandSemaphore* signal = g_renderSemaphores[index].get();
-        const RenderCommandList* lists[] = {interpList.get()};
-        g_queue->executeCommandLists(lists, 1, &wait, 1, &signal, 1, fence.fence.get());
-        fence.Submitted();
-        indices[pictures] = index;
-        signalSemaphores[pictures] = signal;
-        doneFences[pictures] = &fence;
-        pictures++;
-      }
-      for (; k < recorded; k++) {
-        g_interpLists[frame][k]->end();  // (recorded, not shown: no image)
-      }
-      layouts.AtEnd();
-    } else if (recorded) {
-      for (size_t k = 0; k < recorded; k++) {
-        g_interpLists[frame][k]->end();
-      }
-    }
-    int64_t frameAcquireNs = 0;
-    if (g_swapChainValid && !ownHidden) {
-      hurryIfShort(pictures);
-      int64_t acquireStart = SteadyNs();
-      g_swapChainValid = acquire(g_acquireSemaphores[frame].get(), &frameIndex);
-      frameAcquireNs = std::max<int64_t>(0, SteadyNs() - acquireStart);
-      if (InterpEnabled()) {
-        NoteAcquire(frameAcquireNs);
-      }
-      g_blockedNs = frameAcquireNs;  // (the present's wait is added below)
-      parts.acquire += frameAcquireNs;
-    }
-    growSemaphores();
     if (g_swapChainValid) {
       WriteGpuMark(list, frame, presentMark);
-      if (!ownHidden) {
-        shotPicture = 9;
-        blit(list, frameIndex);
-      }
+      blit(list, frameIndex);
     }
     WriteGpuMark(list, frame, endMark);
 
     list->end();
-    if (g_swapChainValid && !hide && (!ownHidden || pictures)) {
-      static int64_t submitNs = 0, submitMaxNs = 0;
-      if (!ownHidden) {
-        RenderCommandSemaphore* waits[] = {g_acquireSemaphores[frame].get()};
-        RenderCommandSemaphore* signals[] = {g_renderSemaphores[frameIndex].get()};
-        int64_t submitStart = SteadyNs();
-        submit(list, waits, 1, signals, 1);
-        int64_t took = SteadyNs() - submitStart;
-        parts.submit += took;
-        submitNs += took;
-        submitMaxNs = std::max(submitMaxNs, took);
-        indices[pictures] = frameIndex;
-        signalSemaphores[pictures] = signals[0];
-        pictures++;
-      } else {
-        submit(list, nullptr, 0, nullptr, 0);  // (its pictures between only)
-      }
+    if (g_swapChainValid) {
+      RenderCommandSemaphore* waits[] = {g_acquireSemaphores[frame].get()};
+      RenderCommandSemaphore* signals[] = {g_renderSemaphores[frameIndex].get()};
+      int64_t submitStart = SteadyNs();
+      submit(list, waits, 1, signals, 1);
+      parts.submit += SteadyNs() - submitStart;
       FrameSubmitted();
       // (Step 2) Pace after submit: the frame's command list is already with
       // the GPU while this thread sleeps, so GPU time and the pace wait
@@ -7725,187 +6588,101 @@ void Present(HostTexture* frontBuffer, bool isFirstPass, bool advanceLogicFrame,
           t_passPaceSleepNs += paceTakenNs;
         }
       }
-      static uint64_t presents = 0;
-      if (InterpEnabled() && interp && interp->paced && !starved) {
-        // Each at its time on the display's grid.
-        int64_t readyNs = SteadyNs();
-        // The time to make them, without the wait for room in the presenter:
-        // that wait comes of the pictures' own times, and counted here it
-        // fed itself (a queue once full put every frame's pictures later,
-        // which kept it full: the render thread waiting 15 ms a frame, the
-        // pictures 30 ms behind, for the rest of the session).
-        int64_t lag = std::max<int64_t>(readyNs - interp->presentNs - roomWaited, 0);
-        int64_t kept = g_interpReadyLagNs.load();
-        g_interpReadyLagNs = lag > kept ? lag : kept - (kept - lag) / 64;  // (the slowest, let go slowly)
-        static uint64_t late = 0, shownPaced = 0;
-        for (uint32_t i = 0; i < pictures; i++) {
-          // (the frame's own takes the last time, with fewer pictures made
-          // than asked for too: the images left)
-          int64_t at = i + 1 == pictures && !ownHidden && !interp->times.empty() ? interp->times.back()
-                       : i < interp->times.size()                                 ? interp->times[i]
-                                                                                  : readyNs;
-          late += at < readyNs;
-          shownPaced++;
-          g_presenter.Push({indices[i], signalSemaphores[i], at, presents, doneFences[i], inputNs,
-                            uint8_t((i == 0 ? 1 : 0) | (i + 1 == pictures ? 2 : 0)), true});
+      if (!vfrActive) {
+        const int64_t evenStartNs = SteadyNs();
+        EvenOutPresent();
+        const int64_t evenTakenNs = std::max<int64_t>(0, SteadyNs() - evenStartNs);
+        paceSleepNs += evenTakenNs;
+        if (paceSleepOnThisThread) {
+          t_passPaceSleepNs += evenTakenNs;
         }
-        if (shownPaced >= 6000) {
-          REXLOG_INFO("video: interp: paced by the display ({:.2f} Hz, a picture each {} refresh): {} of {} "
-                      "pictures ready after their time; made {:.1f} ms after the present at most lately",
-                      1e9 / double(std::max<int64_t>(InterpRefreshNs(), 1)), InterpDivider(), late, shownPaced,
-                      double(g_interpReadyLagNs.load()) / 1e6);
-          late = shownPaced = 0;
+      } else if (vfrFifoBypassed) {
+        const int64_t bypassStartNs = SteadyNs();
+        EvenOutVfrBypassPresent();
+        const int64_t bypassTakenNs = std::max<int64_t>(0, SteadyNs() - bypassStartNs);
+        paceSleepNs += bypassTakenNs;
+        if (paceSleepOnThisThread) {
+          t_passPaceSleepNs += bypassTakenNs;
         }
-      } else if (InterpEnabled() && interp && !starved) {
-        // One at a time, a part of the frame interval apart (Presenter); a
-        // slow screen's evenly over the time since its last full frame, the
-        // first at once.
-        int64_t firstNs = SteadyNs();
-        const bool timed = interp && interp->slow && !interp->partial && pictures > 1;
-        // A slow screen's: one after another a spacing apart, on from the
-        // last frame's (the game's frames come unevenly, 26 then 41 ms), the
-        // first no sooner than now.
-        static int64_t slowNext = 0;
-        int64_t spacing = 0;
-        if (timed) {
-          spacing = interp->spacingNs ? interp->spacingNs : interp->spanNs / pictures;
-          if (slowNext > firstNs + 4 * interp->spanNs || slowNext + 4 * interp->spanNs < firstNs) {
-            slowNext = firstNs;  // (a new screen, or far off)
+      }
+      int64_t presentStart = SteadyNs();
+      g_swapChainValid = g_swapChain->present(frameIndex, signals, 1);
+      const int64_t presentEnd = SteadyNs();
+      const int64_t presentCallNs = std::max<int64_t>(0, presentEnd - presentStart);
+      if (vfrFifoBypassed) {
+        g_vfrBypassLastNs = presentEnd;
+      }
+      if (g_swapChainValid) {
+        g_picturesPresented.fetch_add(1, std::memory_order_relaxed);
+        const bool trackActiveWork = ng2::high_fps::IsActive();
+        if (vfrActive || telScope.active || trackActiveWork) {
+          // Exclude swapchain acquire/present blocking waits (FIFO VSync or
+          // compositor-paced Mailbox/Adaptive) from renderActiveWorkNs, and
+          // fold in pure GPU fence wait from WaitForFrame() so only real
+          // CPU/GPU overload inflates activeWorkNs.
+          const bool swapIsFifo = g_swapChain->isVsyncEnabled();
+          int64_t activeWorkNs = std::max<int64_t>(
+              0, (presentEnd - presentWaitStartNs) - paceSleepNs - frameAcquireNs - presentCallNs);
+          activeWorkNs = std::max<int64_t>(
+              activeWorkNs, g_vfrGpuFenceWaitNs.load(std::memory_order_relaxed));
+          std::lock_guard tlock(g_vfrTelemetryMutex);
+          if (activeWorkNs >= 0 && activeWorkNs < 100'000'000LL) {
+            const int64_t prevActive = g_vfrTel.renderActiveWorkNs;
+            g_vfrTel.renderActiveWorkNs =
+                prevActive > 0 ? (prevActive * 7 + activeWorkNs) / 8 : activeWorkNs;
           }
-          while (slowNext < firstNs) {
-            slowNext += spacing;
-          }
-        }
-        for (uint32_t i = 0; i < pictures; i++) {
-          int64_t at = timed ? slowNext : firstNs + int64_t(intervalNs * (i + 1) / pictures);
-          if (timed) {
-            slowNext += spacing;
-          }
-          g_presenter.Push({indices[i], signalSemaphores[i], at, presents, doneFences[i], inputNs,
-                            uint8_t((i == 0 ? 1 : 0) | (i + 1 == pictures ? 2 : 0)), timed});
-        }
-      } else {
-        // (no pictures: autopause, a cut. Shown at once as with interpolation
-        // off, after any still waiting: through the presenter it came a whole
-        // frame later, and where the GPU took 10 ms a frame the game ran at 51)
-        if (InterpEnabled()) {
-          g_presenter.WaitFor(0);
-        }
-        if (!vfrActive) {
-          const int64_t evenStartNs = SteadyNs();
-          EvenOutPresent();
-          const int64_t evenTakenNs = std::max<int64_t>(0, SteadyNs() - evenStartNs);
-          paceSleepNs += evenTakenNs;
-          if (paceSleepOnThisThread) {
-            t_passPaceSleepNs += evenTakenNs;
-          }
-        } else if (vfrFifoBypassed) {
-          const int64_t bypassStartNs = SteadyNs();
-          EvenOutVfrBypassPresent();
-          const int64_t bypassTakenNs = std::max<int64_t>(0, SteadyNs() - bypassStartNs);
-          paceSleepNs += bypassTakenNs;
-          if (paceSleepOnThisThread) {
-            t_passPaceSleepNs += bypassTakenNs;
-          }
-        }
-        int64_t presentStart = SteadyNs();
-        g_swapChainValid = g_swapChain->present(indices[0], &signalSemaphores[0], 1);
-        const int64_t presentEnd = SteadyNs();
-        const int64_t presentCallNs = std::max<int64_t>(0, presentEnd - presentStart);
-        if (vfrFifoBypassed) {
-          g_vfrBypassLastNs = presentEnd;
-        }
-        if (g_swapChainValid) {
-          g_picturesPresented.fetch_add(1, std::memory_order_relaxed);
-          const bool trackActiveWork = ng2::high_fps::IsActive();
-          if (vfrActive || telScope.active || trackActiveWork) {
-            // Exclude swapchain acquire/present blocking waits (FIFO VSync or
-            // compositor-paced Mailbox/Adaptive) from renderActiveWorkNs, and
-            // fold in pure GPU fence wait from WaitForFrame() so only real
-            // CPU/GPU overload inflates activeWorkNs.
-            const bool swapIsFifo = g_swapChain->isVsyncEnabled();
-            int64_t activeWorkNs = std::max<int64_t>(
-                0, (presentEnd - presentWaitStartNs) - paceSleepNs - frameAcquireNs - presentCallNs);
-            activeWorkNs = std::max<int64_t>(
-                activeWorkNs, g_vfrGpuFenceWaitNs.load(std::memory_order_relaxed));
-            std::lock_guard tlock(g_vfrTelemetryMutex);
-            if (activeWorkNs >= 0 && activeWorkNs < 100'000'000LL) {
-              const int64_t prevActive = g_vfrTel.renderActiveWorkNs;
-              g_vfrTel.renderActiveWorkNs =
-                  prevActive > 0 ? (prevActive * 7 + activeWorkNs) / 8 : activeWorkNs;
-            }
-            if (vfrActive || telScope.active) {
-              g_vfrTel.fifoPresent = swapIsFifo;
-              if (g_vfrTel.lastPresentEndNs > 0) {
-                const int64_t dt = presentEnd - g_vfrTel.lastPresentEndNs;
-                if (dt >= 1'000'000LL && dt <= 100'000'000LL) {
-                  const int64_t prevPeriod = g_vfrTel.renderPresentPeriodNs;
-                  g_vfrTel.renderPresentPeriodNs =
-                      prevPeriod > 0 ? (prevPeriod * 7 + dt) / 8 : dt;
-                  int64_t step = g_vfrTel.renderPresentPeriodNs;
-                  if (vfrFifoBypassed) {
-                    if (int64_t dispPeriod = CurrentDisplayRefreshPeriodNs(); dispPeriod > 0) {
-                      step = dispPeriod;
-                    }
+          if (vfrActive || telScope.active) {
+            g_vfrTel.fifoPresent = swapIsFifo;
+            if (g_vfrTel.lastPresentEndNs > 0) {
+              const int64_t dt = presentEnd - g_vfrTel.lastPresentEndNs;
+              if (dt >= 1'000'000LL && dt <= 100'000'000LL) {
+                const int64_t prevPeriod = g_vfrTel.renderPresentPeriodNs;
+                g_vfrTel.renderPresentPeriodNs =
+                    prevPeriod > 0 ? (prevPeriod * 7 + dt) / 8 : dt;
+                int64_t step = g_vfrTel.renderPresentPeriodNs;
+                if (vfrFifoBypassed) {
+                  if (int64_t dispPeriod = CurrentDisplayRefreshPeriodNs(); dispPeriod > 0) {
+                    step = dispPeriod;
                   }
-                  const int64_t expected = g_vfrTel.lastPresentAnchorNs + step;
-                  if (g_vfrTel.lastPresentAnchorNs <= 0 ||
-                      std::llabs(presentEnd - expected) > std::max<int64_t>(2'000'000LL, step / 3)) {
-                    g_vfrTel.lastPresentAnchorNs = presentEnd;
-                  } else {
-                    g_vfrTel.lastPresentAnchorNs = expected + (presentEnd - expected) / 8;
-                  }
-                } else if (dt > 100'000'000LL) {
-                  g_vfrTel.lastPresentAnchorNs = presentEnd;
                 }
-              } else {
+                const int64_t expected = g_vfrTel.lastPresentAnchorNs + step;
+                if (g_vfrTel.lastPresentAnchorNs <= 0 ||
+                    std::llabs(presentEnd - expected) > std::max<int64_t>(2'000'000LL, step / 3)) {
+                  g_vfrTel.lastPresentAnchorNs = presentEnd;
+                } else {
+                  g_vfrTel.lastPresentAnchorNs = expected + (presentEnd - expected) / 8;
+                }
+              } else if (dt > 100'000'000LL) {
                 g_vfrTel.lastPresentAnchorNs = presentEnd;
               }
-              g_vfrTel.lastPresentEndNs = presentEnd;
-              if (telScope.active && !telScope.finished) {
-                telScope.finished = true;
-                if (g_vfrTel.inFlightPresents > 0) {
-                  g_vfrTel.inFlightPresents--;
-                }
+            } else {
+              g_vfrTel.lastPresentAnchorNs = presentEnd;
+            }
+            g_vfrTel.lastPresentEndNs = presentEnd;
+            if (telScope.active && !telScope.finished) {
+              telScope.finished = true;
+              if (g_vfrTel.inFlightPresents > 0) {
+                g_vfrTel.inFlightPresents--;
               }
             }
           }
         }
-        // A full FIFO queue blocks the acquire (AMD, Mesa) or the present
-        // (NVIDIA): either counts.
-        if (g_blockedNs + SteadyNs() - presentStart >= 1'500'000) {
-          g_acquireFreeRun.store(0, std::memory_order_relaxed);
-        } else if (g_acquireFreeRun.load(std::memory_order_relaxed) < 1000) {
-          g_acquireFreeRun.fetch_add(1, std::memory_order_relaxed);
-        }
-        // (timed at the present itself, on the thread that makes it)
-        ReportPresentGaps(std::chrono::steady_clock::now());
-        if (inputNs) {
-          NotePadToPresent(SteadyNs() - inputNs, 0);
-          NotePadToPresent(SteadyNs() - inputNs, 1);
-        }
       }
-      if (++presents == 600 && !InterpEnabled()) {
-        presents = 0;  // (the stats below are interpolation's)
+      // A full FIFO queue blocks the acquire (AMD, Mesa) or the present
+      // (NVIDIA): either counts.
+      if (g_blockedNs + SteadyNs() - presentStart >= 1'500'000) {
+        g_acquireFreeRun.store(0, std::memory_order_relaxed);
+      } else if (g_acquireFreeRun.load(std::memory_order_relaxed) < 1000) {
+        g_acquireFreeRun.fetch_add(1, std::memory_order_relaxed);
       }
-      if (presents == 600) {
-        uint64_t shown = g_presenter.presented.exchange(0);  // (once: the order arguments are read in isn't set)
-        REXLOG_INFO("video: interp: {} pictures shown for 600 frames; present {:.2f} ms each (max "
-                    "{:.1f}), the frame's submit {:.2f} ms (max {:.1f})",
-                    shown,
-                    double(g_presenter.presentNs.exchange(0)) / 1e6 / double(std::max<uint64_t>(shown, 1)),
-                    double(g_presenter.presentMaxNs.exchange(0)) / 1e6, double(submitNs) / 600e6,
-                    double(submitMaxNs) / 1e6);
-        submitNs = submitMaxNs = 0;
-        presents = 0;
-        REXLOG_INFO("video: interp: render thread ms a frame: waiting for the build {:.2f} (max {:.1f}), "
-                    "recording the pictures {:.2f} (max {:.1f}), waiting for the presenter {:.2f} (max {:.1f})",
-                    double(jobWaitNs) / 600e6, double(jobWaitMaxNs) / 1e6, double(replayNs) / 600e6,
-                    double(replayMaxNs) / 1e6, double(roomWaitNs) / 600e6, double(roomWaitMaxNs) / 1e6);
-        jobWaitNs = jobWaitMaxNs = replayNs = replayMaxNs = roomWaitNs = roomWaitMaxNs = 0;
+      // (timed at the present itself, on the thread that makes it)
+      ReportPresentGaps(std::chrono::steady_clock::now());
+      if (inputNs) {
+        NotePadToPresent(SteadyNs() - inputNs, 0);
+        NotePadToPresent(SteadyNs() - inputNs, 1);
       }
       ReportLatency();
-      if (inputNs && !InterpEnabled()) {
+      if (inputNs) {
         if (uint64_t id = g_swapChain->getPresentId()) {
           std::lock_guard lock(g_taggedMutex);
           g_tagged[id % 64] = {id, inputNs, SteadyNs()};
@@ -7934,16 +6711,13 @@ void Present(HostTexture* frontBuffer, bool isFirstPass, bool advanceLogicFrame,
   // wavered (the shop's door and paper panels flickering, #21 and others), and
   // so did what it reads for objects' animation (chests, #87). The GPU is one
   // frame behind at most then, where it was two.
-  // Not with frame interpolation (three slots): the previous frame's job there
-  // includes its pictures and their room in the presenter, and waiting for it
-  // cost the game frames (54.8 fps at worst against 60 in a Chapter 1 fight at
-  // 120 Hz). NG2_READBACK_SYNC=0 leaves them to the slot's next use, as before
-  // 0.5.65; =1 waits with interpolation too.
+  // NG2_READBACK_SYNC=0 leaves them to the slot's next use, as before 0.5.65;
+  // =1 waits for the frame before this one with three slots too (below).
   static const int readbackSync = [] {
     const char* v = std::getenv("NG2_READBACK_SYNC");
     return v && *v == '0' ? 0 : v && *v == '1' ? 2 : 1;
   }();
-  if (readbackSync == 2 || (readbackSync == 1 && !InterpEnabled())) {
+  if (readbackSync >= 1) {
     uint32_t slots = FrameSlots();
     // With 3 frame slots in high_fps (Fixed 120 / VFR), wait on k - 2 (g_frame)
     // rather than k - 1 so DrawWorker never blocks at the end of Present() on
@@ -7975,10 +6749,6 @@ void ReadModeRefresh(SDL_Window* window) {
         REXLOG_INFO("video: display mode {:.2f} Hz", mode->refresh_rate);
       }
     }
-  }
-  // NG2_INTERP_REFRESH=<Hz>: interpolation paced as for that display (tests).
-  if (const char* v = std::getenv("NG2_INTERP_REFRESH"); v && std::atof(v) > 20.0) {
-    refresh = int64_t(1e9 / std::atof(v));
   }
   if (refresh) {
     g_modeRefreshNs = refresh;
@@ -8462,31 +7232,12 @@ void ReportWindowsVblank(int64_t vblankNs, int64_t periodNs, bool steady) {
   g_displaySteady.store(steady && periodNs > 0);
 }
 
-// The display's refresh: measured (VK_KHR_present_wait) when steady, else
-// the display mode's; 0 not known.
-int64_t InterpRefreshNs() {
-  int64_t last = 0, period = 0;
-  if (DisplayRefresh(&last, &period)) {
-    return period;
-  }
-  return g_modeRefreshNs.load();
-}
-
 int64_t ModeRefreshNs() {
   return g_modeRefreshNs.load();
 }
 
 double DisplayModeHz() {
   return g_displayModeHz.load(std::memory_order_relaxed);
-}
-
-InterpUpload AllocateInterpUpload(uint32_t slot, uint64_t size, uint64_t alignment) {
-  Upload upload = AllocateFrom(g_interpUploads[slot], size, alignment);
-  return {upload.buffer, upload.offset, upload.data, upload.address};
-}
-
-bool UsesRenderThread() {
-  return RenderThreadEnabled();
 }
 
 bool DisplayRefresh(int64_t* lastNs, int64_t* periodNs) {
@@ -8612,7 +7363,7 @@ bool GamescopeUntimed() {
 // frames a second without a step and as many with two. Half a refresh after
 // it they never did (4-minute runs on a Deck: 25% still did).
 bool LowLocksVblanks() {
-  return REXCVAR_GET(input_latency_level) == 2 && UnderGamescope() && !GamescopeUntimed() && !InterpEnabled();
+  return REXCVAR_GET(input_latency_level) == 2 && UnderGamescope() && !GamescopeUntimed();
 }
 
 int64_t DisplayClockNow() {
@@ -8659,7 +7410,7 @@ bool CreateHostDevice() {
   }
 
   g_swapChain = g_queue->createSwapChain(renderWindow, SwapChainImages(), BACKBUFFER_FORMAT, 1);
-  g_swapChain->setAcquireInShortWaits(InterpEnabled());  // (see SwitchInterp)
+  g_swapChain->setAcquireInShortWaits(false);
   const bool modeChanged =
       g_swapChain->setPresentMode(RenderPresentMode(DesiredPresentMode(ConfiguredPresentMode()))) &&
       g_swapChain->needsResize();
@@ -8679,7 +7430,6 @@ bool CreateHostDevice() {
   REXLOG_INFO("video: present timing {}", g_swapChain->hasPresentTiming() ? "on"
               : g_device->getCapabilities().presentTiming ? (timing ? "not offered by the surface" : "off")
                                                           : "not offered by the device");
-  SetInterpPictureCap();
   g_presentDrainCheck.store(g_swapChain != nullptr);
   // NG2_TEST_DXGI_CLOCK=1 (Windows): the DXGI display clock even with present_wait.
   static const bool forceDxgi = [] {
@@ -9182,7 +7932,6 @@ void DestroyHostDevice() {
       g_renderThread.Stop();
     }
   }
-  g_presenter.Stop();  // (its presents use the swapchain and queue)
   StopPipelineWorkers();
   g_pipelines.clear();
   g_guestShaders.clear();
@@ -9201,7 +7950,6 @@ void DestroyHostDevice() {
   for (auto& allocator : g_copyUploads) {
     allocator.chunks.clear();
   }
-  ReleaseInterpResources();
   g_guestMemory.reset();
   g_frameRanges.clear();
   std::free(g_guestMemoryShadow);
@@ -9425,7 +8173,6 @@ void RunResolve(uint32_t device, uint32_t flags, uint32_t sourceRect, uint32_t d
     uint32_t address = PhysicalAddress(uint32_t(fetch.base_address) << 12);
     HostTexture* dest = GetResolveDestination(address, fetch, target->halfScale);
     if (dest) {
-      NoteCarriedWrite(dest);
       int32_t x1 = 0, y1 = 0, x2 = int32_t(target->width), y2 = int32_t(target->height);
       if (sourceRect) {
         x1 = guest::LoadS32(sourceRect);
