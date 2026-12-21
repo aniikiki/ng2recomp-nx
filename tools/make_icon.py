@@ -5,11 +5,12 @@
 # nothing from the game's files: the banner's first N, chrome rim round a
 # black face, on the piece of the banner's brushed-metal plate under it, cut
 # to a near square that keeps the plate's slanted left tip (shortened), with a
-# bevel drawn round the cut; and the banner's red brush-stroke II. Nothing
-# behind the shapes: the surround is transparent. The packaged one is sheer2:
-#   tools/make_icon.py out/icon/own sheer2
-#   cp out/icon/own/sheer2.ico packaging/windows/ng2.ico
-#   cp out/icon/own/sheer2-256.png packaging/appimage/ng2.png
+# bevel drawn round the cut; and the banner's red brush-stroke II. The
+# surround is transparent, but in sheer2-black, the packaged one, where a
+# black square fills the whole icon:
+#   tools/make_icon.py out/icon/own sheer2-black
+#   cp out/icon/own/sheer2-black.ico packaging/windows/ng2.ico
+#   cp out/icon/own/sheer2-black-256.png packaging/appimage/ng2.png
 #
 # Each size is drawn on its own from a 1024 px canvas and brought down, not
 # scaled from the master: the small sizes make the N larger in the square,
@@ -35,11 +36,13 @@
 #   sheer2      a longer II (the plate about 1.15x, between match and large),
 #               full red everywhere but over the N itself, face and rim,
 #               where it is let through at 83%
+#   sheer2-black  sheer2 on a black square, its corners not rounded, the
+#               plate (without its tip) in the middle
 #
 # usage: tools/make_icon.py <out dir> [variant ...]
 # writes <variant>-512.png (the master), -256, -128, -64, -48, -32, -16 and
 # <variant>.ico (256 to 16) for each variant, and sheet.png (the II behind),
-# sheet2.png (the II in front) and sheet3.png (over-sheer and sheer2): their variants at 256, 64, 48, 32 and 16
+# sheet2.png (the II in front) and sheet3.png (over-sheer, sheer2 and sheer2-black): their variants at 256, 64, 48, 32 and 16
 # on a dark and a light background.
 import os
 import sys
@@ -119,12 +122,14 @@ VARIANTS = {
     "over-left": dict(sizes=LARGE, plate=True, stain=False, over=True, ii_dx=-48),
     "over-sheer": dict(sizes=LARGE, plate=True, stain=False, over=True, sheer=0.62),
     "sheer2": dict(sizes=LONG, plate=True, stain=False, over=True, sheer=0.83, sheer_n=True),
+    "sheer2-black": dict(sizes=LONG, plate=True, stain=False, over=True, sheer=0.83, sheer_n=True,
+                         back=(0, 0, 0)),
 }
 # The sheets: which variants each one shows.
 SHEETS = {
     "sheet.png": ["match", "large", "clean", "bare"],
     "sheet2.png": ["over", "over-left", "over-sheer"],
-    "sheet3.png": ["over-sheer", "sheer2"],
+    "sheet3.png": ["over-sheer", "sheer2", "sheer2-black"],
 }
 
 
@@ -325,11 +330,21 @@ def draw(banner, variant, size):
             a[..., 3] = (a[..., 3] * (1 - cover * (1 - v["sheer"]))).astype(np.uint8)
             splash = Image.fromarray(a, "RGBA")
         out.alpha_composite(splash)
+    if v.get("back"):
+        # On a square the eye takes the plate's middle, not that of the whole
+        # with its tip: moved there, the tip left of it.
+        middle = Image.new("RGBA", out.size, 0)
+        middle.paste(out, (int(round((CENTRE[0] - (PLATE_L + PLATE_R) / 2) * s)), 0))
+        out = middle
     small = out.resize((size, size), Image.LANCZOS)
     if p["sharpen"]:
         rgb = small.convert("RGB").filter(ImageFilter.UnsharpMask(0.6, p["sharpen"], 0))
         rgb.putalpha(small.getchannel("A"))
         small = rgb
+    if v.get("back"):
+        square = Image.new("RGBA", small.size, v["back"] + (255,))
+        square.alpha_composite(small)
+        small = square
     return small
 
 
