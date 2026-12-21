@@ -1105,12 +1105,15 @@ constexpr uint32_t kEntryStoragePrompt = 0x12C;
 constexpr uint32_t kTitleEntryCapacity = 12;
 constexpr uint32_t kTitleCursor = 0x853A4A64;
 constexpr uint32_t kPadPressed = 0x83C07FF8;  // + pad * 0x44: newly pressed buttons
-constexpr uint32_t kConfirmButtons = 0x150;
+constexpr uint32_t kConfirmButtons = 0x150, kBackButtons = 0x220;  // (the title menu's)
+
+std::atomic<bool> g_exitQuestionUp{false};  // EXIT GAME's question (RunExitQuestion)
 
 REX_EXTERN(__imp__sub_8366F4D0);
 void CheatsTitleMenu(PPCContext& ctx, uint8_t* base, void (*build)(PPCContext&, uint8_t*));
 REX_HOOK_RAW(sub_8366F4D0) {
   PutBackGame();
+  g_exitQuestionUp.store(false, std::memory_order_relaxed);
   CheatsTitleMenu(ctx, base, __imp__sub_8366F4D0);  // (Unlock Difficulties' paths)
   using ng2::guest::Load32;
   uint32_t count = Load32(kTitleEntryCount);
@@ -1217,12 +1220,53 @@ REX_HOOK_RAW(sub_823E4758) {
   __imp__sub_823E4758(ctx, base);
 }
 
-// The title menu's input: Confirm on the exit entry quits. (Each frame the
-// menu is up: perf_overlay.cpp shows the version then.)
+// EXIT GAME asks first (#212): while its question is up the title menu's
+// entries aren't drawn and its input isn't run; ours is, in their place.
+void OpenExitQuestion();
+void RunExitQuestion(PPCContext& ctx, uint8_t* base);
+
+// The title menu's entries' draw: (the menu, 0x10 before its entries).
+REX_EXTERN(__imp__sub_836FE9F8);
+REX_HOOK_RAW(sub_836FE9F8) {
+  if (ctx.r3.u32 + 0x10 == kTitleEntries && g_exitQuestionUp.load(std::memory_order_relaxed)) {
+    return;
+  }
+  __imp__sub_836FE9F8(ctx, base);
+}
+
+// As the window's close button: the runtime ends the title and exits (a
+// plain quit runs a teardown that can wait on the game's threads).
+void ExitGame() {
+  if (!g_appContext) {
+    return;
+  }
+  REXLOG_INFO("title menu: exit");
+  g_appContext->CallInUIThread([] {
+    int count = 0;
+    SDL_Window** windows = SDL_GetWindows(&count);
+    SDL_Window* window = (windows && count > 0) ? windows[0] : nullptr;
+    SDL_free(windows);
+    if (window) {
+      SDL_Event event{};
+      event.type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
+      event.window.windowID = SDL_GetWindowID(window);
+      SDL_PushEvent(&event);
+    }
+  });
+}
+
+// The title menu's input: Confirm on the exit entry asks whether to quit.
+// (Each frame the menu is up: perf_overlay.cpp shows the version then.)
 void TitleMenuFrame();
 REX_EXTERN(__imp__sub_8366FBC0);
 REX_HOOK_RAW(sub_8366FBC0) {
   ng2::menu_mouse::NoteStage(false);  // (the title's: no stage)
+  if (g_exitQuestionUp.load(std::memory_order_relaxed)) {
+    RunExitQuestion(ctx, base);
+    TitleMenuFrame();
+    ng2::menu_mouse::NoteMenuInput();
+    return;
+  }
   // The pointer on an entry: the cursor there (before the menu's update,
   // which lights it); a click on none confirms nothing (its A taken out of
   // the pads' presses for this update).
@@ -1252,23 +1296,8 @@ REX_HOOK_RAW(sub_8366FBC0) {
   uint32_t player = *ng2::guest::Virtual(kPlayerPad);
   uint32_t cursor = Load32(kTitleCursor);
   if ((Load32(kPadPressed + player * 0x44) & kConfirmButtons) && cursor < Load32(kTitleEntryCount) &&
-      Load32(kTitleEntries + cursor * kTitleEntrySize + kEntryAction) == kExitAction &&
-      g_appContext) {
-    REXLOG_INFO("title menu: exit");
-    // As the window's close button: the runtime ends the title and exits
-    // (a plain quit runs a teardown that can wait on the game's threads).
-    g_appContext->CallInUIThread([] {
-      int count = 0;
-      SDL_Window** windows = SDL_GetWindows(&count);
-      SDL_Window* window = (windows && count > 0) ? windows[0] : nullptr;
-      SDL_free(windows);
-      if (window) {
-        SDL_Event event{};
-        event.type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
-        event.window.windowID = SDL_GetWindowID(window);
-        SDL_PushEvent(&event);
-      }
-    });
+      Load32(kTitleEntries + cursor * kTitleEntrySize + kEntryAction) == kExitAction) {
+    OpenExitQuestion();
   }
 }
 
@@ -1823,21 +1852,28 @@ void ShowPanel(const Page& page, bool focused, uint32_t layer = 0) {
            layer ? kInGameLayout : kTitleLayout);
 }
 
-// A frame's input for our panel.
-ng2::panel::Input PanelInput(PPCContext& ctx, uint8_t* base) {
-  using ng2::guest::Load32;
+// A frame's directions and pointer for our panel.
+ng2::panel::Input PanelMoves(PPCContext& ctx, uint8_t* base) {
   ng2::panel::Input input;
-  input.back = CallGuest(ctx, base, __imp__sub_823E42B0, {kPadState, 0, 0xFF, 0}) != 0;
-  uint32_t pad = Load32(kPadState);
+  uint32_t pad = ng2::guest::Load32(kPadState);
   uint32_t player = *ng2::guest::Virtual(kPlayerPad);
   auto direction = [&](uint32_t which) {
     return CallGuest(ctx, base, __imp__sub_823E3828, {pad, player, 1, 0, which}) != 0;
   };
   input.up = direction(0), input.down = direction(1), input.right = direction(2), input.left = direction(3);
-  input.confirm = CallGuest(ctx, base, __imp__sub_823E4158, {kPadState, 0, 0, 0}) != 0;
-  input.reset = CallGuest(ctx, base, __imp__sub_823E43B0, {kPadState}) != 0;
   input.pointer = ng2::menu_mouse::PointerActive() && ng2::menu_mouse::Pointer(&input.x, &input.y);
   input.click = ng2::menu_mouse::ClickedThisFrame() && ng2::menu_mouse::Pointer(&input.x, &input.y);
+  return input;
+}
+
+// A frame's input for our panel (the game's Back and Confirm checks play the
+// Options screen's sounds for them).
+ng2::panel::Input PanelInput(PPCContext& ctx, uint8_t* base) {
+  bool back = CallGuest(ctx, base, __imp__sub_823E42B0, {kPadState, 0, 0xFF, 0}) != 0;
+  ng2::panel::Input input = PanelMoves(ctx, base);
+  input.back = back;
+  input.confirm = CallGuest(ctx, base, __imp__sub_823E4158, {kPadState, 0, 0, 0}) != 0;
+  input.reset = CallGuest(ctx, base, __imp__sub_823E43B0, {kPadState}) != 0;
   return input;
 }
 
@@ -1861,6 +1897,63 @@ bool RunCheatsQuestion(PPCContext& ctx, uint8_t* base) {
   }
   return false;
 }
+
+}  // namespace
+
+// EXIT GAME's question, where the title menu's lower entries were (over the
+// dark grass: the mist above it is too bright for the font): Yes and No (No
+// picked first), with the title menu's sounds.
+ng2::panel::State g_exitQuestion{1};
+constexpr ng2::panel::Layout kExitLayout = [] {
+  ng2::panel::Layout layout;
+  layout.left = 560.0f, layout.right = 720.0f;  // (the pointer's; the texts are centered)
+  layout.top = 612.0f, layout.pitch = 38.0f, layout.size = 0x20;
+  return layout;
+}();
+void ShowExitQuestion() {
+  std::vector<ng2::overlay::Text> texts;
+  auto put = [&](float y, std::u16string text, float shade) {
+    float x = 640.0f - 0.5f * ng2::panel::TextWidth(text, kExitLayout.size);
+    texts.push_back({x, y, std::move(text), shade, kExitLayout.size});
+  };
+  put(kExitLayout.top - 1.4f * kExitLayout.pitch, u"Exit the game?", 1.0f);
+  std::vector<ng2::panel::Row> rows = QuestionRows();
+  for (int i = 0; i < int(rows.size()); i++) {
+    bool lit = i == g_exitQuestion.row;
+    const std::u16string& label = rows[size_t(i)].label;
+    // (the other one lighter than elsewhere: 0.5 is the grass's own shade)
+    put(kExitLayout.top + kExitLayout.pitch * float(i), lit ? u"‹  " + label + u"  ›" : label, lit ? 1.0f : 0.75f);
+  }
+  ng2::overlay::SetPanel(std::move(texts));
+}
+void OpenExitQuestion() {
+  g_exitQuestion = {1};
+  g_exitQuestionUp.store(true, std::memory_order_relaxed);
+  ShowExitQuestion();
+}
+void RunExitQuestion(PPCContext& ctx, uint8_t* base) {
+  using ng2::panel::Action;
+  // (the buttons as the title menu reads them, with no sound of their own)
+  ng2::panel::Input input = PanelMoves(ctx, base);
+  uint32_t pressed = ng2::guest::Load32(kPadPressed + *ng2::guest::Virtual(kPlayerPad) * 0x44);
+  input.back = (pressed & kBackButtons) != 0;
+  input.confirm = (pressed & kConfirmButtons) != 0;
+  Action action = ng2::panel::Run(g_exitQuestion, QuestionRows(), input, kExitLayout);
+  if (action == Action::kMoved) {
+    PlaySound(ctx, base, 17);
+  } else if (action == Action::kConfirm && g_exitQuestion.row == 0) {
+    PlaySound(ctx, base, 15);
+    ExitGame();
+  } else if (action == Action::kConfirm || action == Action::kLeave) {
+    PlaySound(ctx, base, 16);
+    g_exitQuestionUp.store(false, std::memory_order_relaxed);
+    ng2::overlay::SetPanel({});
+    return;
+  }
+  ShowExitQuestion();
+}
+
+namespace {
 
 // The page's input for a frame; true when Back leaves it.
 bool RunPanel(PPCContext& ctx, uint8_t* base, const Page& page, const ng2::panel::Layout& layout) {

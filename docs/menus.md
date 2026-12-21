@@ -127,7 +127,9 @@ opening pages of ours in the game's own Options menu (as the NGB recomp does).
   +0x124, place +0x128, Xbox LIVE flag +0x130): LEADERBOARDS removed, our
   entry not greyed (and sub_8364CA08 reports it signed out), EXIT GAME
   added as action 7 (pictures by language * 8 + action from the table at
-  0x83A93700; action 7 is the atlas's EXIT DEMO band).
+  0x83A93700; action 7 is the atlas's EXIT DEMO band). It asks first
+  (Yes / No, #212): our panel in the entries' place, their draw
+  (sub_836FE9F8 in TU3) and the menu's input left out meanwhile.
 - The Options header ("OPTIONS", a 172x58 8-bit picture, hash
   3e4f94c916758ea1) is a quad of inline vertices (positions 150..322 x
   41..99) over a full-screen one. While ours is open the renderer makes it
