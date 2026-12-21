@@ -1,5 +1,5 @@
 # game data and everything derived from it
-game_files/
+game_files
 generated/default/
 *.iso
 *.xex
