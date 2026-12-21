@@ -54,6 +54,7 @@
 #include "menu_mouse.h"
 
 #include "aspect.h"
+#include "fov_math.h"
 
 REXCVAR_DEFINE_INT32(windowed_width, 0, "UI/Window",
                      "The window's width when not fullscreen (0: the default size)");
@@ -120,10 +121,12 @@ constexpr uint32_t kSlotCount = 0x380;
 
 enum class Kind {
   kScale, kFiltering, kLevel, kOnOff, kPresent, kWindowMode, kWindowSize, kSamples, kAspect,
-  kSensitivity, kVfrLimit
+  kSensitivity, kVfrLimit, kFov
 };
 // Mouse Sensitivity's choices (mnk_sensitivity).
 constexpr double kSensitivities[] = {0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0};
+// Field of View's choices (fov; 0 = game default, otherwise vertical degrees).
+constexpr int32_t kFovPresets[] = {0, 45, 55, 60, 65, 70, 75, 80, 85, 90};
 // Render Scale's choices (render_scale).
 constexpr double kScales[] = {1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0};
 // VFR FPS Limit's choices (vfr_fps_limit; -2 = match the display's refresh
@@ -232,6 +235,9 @@ constexpr Setting kSettings[] = {
     {u"Infinite Ammo", {u"On", u"Off"}, 2, "cheat_infinite_ammo", Kind::kOnOff},
     {u"Auto Guard", {u"On", u"Off"}, 2, "cheat_auto_guard", Kind::kOnOff},
     {u"Ultimate Techniques", {u"Original", u"No Essence", u"Off"}, 3, "ut_mode", Kind::kLevel},
+    {u"Field of View",
+     {u"Default", u"45", u"55", u"60", u"65", u"70", u"75", u"80", u"85", u"90"},
+     10, "fov", Kind::kFov},
 };
 // The window sizes for the chosen aspect ratio.
 const WindowSize* WindowSizes() {
@@ -299,7 +305,7 @@ constexpr Page kPages[] = {
     {u"Graphics", 1, 0x2BB0,
      {{Row(0), Row(36), Row(3), Row(1), Row(21), Row(32), Row(29), Row(2), Row(20), Row(40)}},
      10},
-    {u"Display", 2, 0x1CC0, {{Row(4), Row(5), Row(14), Row(6), Row(28), Row(38), Row(39)}}, 7},
+    {u"Display", 2, 0x1CC0, {{Row(4), Row(5), Row(14), Row(44), Row(6), Row(28), Row(38), Row(39)}}, 8},
     {u"Interface", 4, 0x26A0,
      {{Row(19), Row(23), Row(22), Row(7), Row(15), Row(16), Row(37)}},
      7},
@@ -622,6 +628,23 @@ uint32_t ValueOf(const Setting& setting) {
     }
     case Kind::kAspect:
       return ng2::aspect::AspectIndex();
+    case Kind::kFov: {
+      int32_t value = GetInt(setting.name);
+      if (value <= 0) {
+        return 0;
+      }
+      // (Default counts as the game's own 50 degrees)
+      auto distance = [value](uint32_t i) {
+        return std::abs((i ? kFovPresets[i] : int32_t(ng2::fov::kDefaultFovDeg)) - value);
+      };
+      uint32_t nearest = 0;
+      for (uint32_t i = 1; i < std::size(kFovPresets); i++) {
+        if (distance(i) < distance(nearest)) {
+          nearest = i;
+        }
+      }
+      return nearest;
+    }
     case Kind::kOnOff:
       return GetSetting(setting.name) == "true" ? 0 : 1;
     case Kind::kPresent:
@@ -823,6 +846,10 @@ void SetValue(const Setting& setting, uint32_t value) {
       break;
     case Kind::kSensitivity:
       SetSetting(setting.name, fmt::format("{}", kSensitivities[std::min<size_t>(value, std::size(kSensitivities) - 1)]));
+      break;
+    case Kind::kFov:
+      SetSetting(setting.name,
+                 std::to_string(kFovPresets[std::min<size_t>(value, std::size(kFovPresets) - 1)]));
       break;
     case Kind::kAspect: {
       // The window keeps its place in Window Size's list, at the new shape.
@@ -1651,6 +1678,7 @@ std::u16string_view NoteOf(std::string_view name) {
       {"shadows", u"Hi-Res: the larger shadow map in fights too."},
       {"bloom", u"The glow around bright lights."},
       {"aspect_ratio", u"The picture's shape. Window Size follows it."},
+      {"fov", u"Vertical field of view in degrees. Default uses the game's own."},
       {"windowed_width", u"The window's size when windowed."},
       {"present_mode", u"Off can tear. FIFO waits for each refresh."},
       {"input_latency_level", u"Low: frames shown as soon as drawn. Lowest: also none queued for the screen."},

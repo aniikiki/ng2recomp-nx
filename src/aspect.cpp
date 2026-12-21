@@ -19,6 +19,8 @@
 // in clip space: four vertices 16 bytes apart).
 
 #include "aspect.h"
+#include "fov_math.h"
+#include "gameplay.h"
 #include "menu_mouse.h"
 
 #include <cmath>
@@ -45,6 +47,8 @@
 #include "overlay.h"
 
 REXCVAR_DEFINE_INT32(aspect_ratio, 0, "Display", "0: 16:9, 1: 16:10, 2: 21:9, 3: 32:9, 4: 4:3");
+REXCVAR_DEFINE_INT32(fov, 0, "Display",
+                     "Vertical field of view in degrees (0: Default, 30-100)");
 
 namespace {
 
@@ -550,9 +554,10 @@ float Aspect() {
 // (sub_822FDE08), so it has to be the value they left. The aspect constant is
 // set first.
 namespace {
-// The vertical field of view that keeps 16:9's sides at a narrower aspect.
-float TallerFov(float fov, float aspect) {
-  return 2.0f * std::atan(std::tan(fov * 0.5f) * kNative / aspect);
+// Effective vertical field of view after applying the user FOV (skipped in
+// cutscenes) and narrow-aspect Vert+ scaling.
+float EffectiveFov(float fov, float aspect) {
+  return ng2::fov::ComputeEffectiveFov(fov, aspect, REXCVAR_GET(fov), ng2::gameplay::InCutscene());
 }
 
 struct Taller {
@@ -582,12 +587,14 @@ REX_HOOK_RAW(sub_822FA8C8) {
 REX_EXTERN(__imp__sub_822FB378);
 REX_HOOK_RAW(sub_822FB378) {
   float aspect = ng2::aspect::Aspect();
-  if (aspect < kNative && ctx.r3.u32) {
+  if (ctx.r3.u32) {
     uint32_t address = ctx.r3.u32 + kCameraFov;
     float fov = LoadFloat(address);
-    float taller = TallerFov(fov, aspect);
-    StoreFloat(address, taller);
-    g_taller = {address, fov, taller};
+    float effective = EffectiveFov(fov, aspect);
+    if (std::isfinite(fov) && std::isfinite(effective) && effective != fov) {
+      StoreFloat(address, effective);
+      g_taller = {address, fov, effective};
+    }
   }
   __imp__sub_822FB378(ctx, base);
 }
@@ -596,22 +603,50 @@ REX_HOOK_RAW(sub_822FB378) {
 // the manager, r4 the camera's index): it keeps the field of view at +176
 // next to the projection and frustums (manager +240, with its half angle's
 // sines and tangents), and a visibility test (sub_822F9718) uses it, so it
-// gets the same taller one as the projection.
+// gets the same effective FOV as the projection.
+namespace {
+// What the manager's field of view (+240) was made from, while it isn't the
+// game's own (main thread).
+struct ManagerFov {
+  float shown = 0.0f, game = 0.0f;
+};
+ManagerFov g_managerFov;
+}  // namespace
+
 REX_EXTERN(__imp__sub_822F8850);
 REX_HOOK_RAW(sub_822F8850) {
+  g_managerFov = {};
   float aspect = ng2::aspect::Aspect();
   uint32_t cameras = ctx.r3.u32 ? Load32(ctx.r3.u32 + 1604) : 0;
-  if (aspect >= kNative || !cameras || ctx.r4.u32 >= 8) {
+  if (!cameras || ctx.r4.u32 >= 8) {
     __imp__sub_822F8850(ctx, base);
     return;
   }
   uint32_t address = cameras + ctx.r4.u32 * 5024 + kCameraFov;
   float fov = LoadFloat(address);
-  float taller = TallerFov(fov, aspect);
-  StoreFloat(address, taller);
+  float effective = EffectiveFov(fov, aspect);
+  if (!std::isfinite(fov) || !std::isfinite(effective) || effective == fov) {
+    __imp__sub_822F8850(ctx, base);
+    return;
+  }
+  StoreFloat(address, effective);
   __imp__sub_822F8850(ctx, base);
-  if (LoadFloat(address) == taller) {
+  if (LoadFloat(address) == effective) {
     StoreFloat(address, fov);
+  }
+  g_managerFov = {effective, fov};
+}
+
+// An attack's camera starting (a finisher): it keeps the manager's field of
+// view (+240) to start its own from, which the camera's update then changes
+// again, so it gets the game's own instead of the one shown (else the view
+// jumped wide at each start, 90 degrees to 120).
+constexpr uint32_t kAttackCameraFov = 0x84C6AE54 + 12;
+REX_EXTERN(__imp__sub_823038A8);
+REX_HOOK_RAW(sub_823038A8) {
+  __imp__sub_823038A8(ctx, base);
+  if (g_managerFov.shown > 0.0f && LoadFloat(kAttackCameraFov) == g_managerFov.shown) {
+    StoreFloat(kAttackCameraFov, g_managerFov.game);
   }
 }
 

@@ -644,10 +644,10 @@ void WriteSubFrameToGuest(const CameraSnapshot& base, const Vec3& eye, const Vec
       FwdToYawPitch(at - eye, &ry, &rp);
       const input::CameraInputSample subIn = input::LatestCameraInput();
       REXLOG_INFO("cam120: frame={} {} mode={} free={} cut={} yaw={:.5f} pitch={:.5f} "
-                  "eye=({:.2f},{:.2f},{:.2f}) vel=({:.5f},{:.5f}) rx={} ry={} mouse={}",
+                  "eye=({:.2f},{:.2f},{:.2f}) fov={:.2f} vel=({:.5f},{:.5f}) rx={} ry={} mouse={}",
                   base.logicFrameId, ng2::high_fps::SubFrameIndex(), base.mode,
                   IsFreeFollowEligible(base) ? 1 : 0, IsCameraCut(g_prev, base) ? 1 : 0, ry, rp,
-                  eye.x, eye.y, eye.z, g_velYaw, g_velPitch, subIn.rx, subIn.ry,
+                  eye.x, eye.y, eye.z, fov * 57.29578f, g_velYaw, g_velPitch, subIn.rx, subIn.ry,
                   subIn.isMouse ? 1 : 0);
     }
   }

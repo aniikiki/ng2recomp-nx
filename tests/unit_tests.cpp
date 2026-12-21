@@ -3,12 +3,15 @@
 // Asset-free unit tests for pure host logic (env helpers, VFR pacing math,
 // guest address constants). Runs without game files or GPU.
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <string>
 
 #include "env.h"
+#include "fov_math.h"
 #include "guest_addrs.h"
 #include "high_fps/vfr_math.h"
 
@@ -98,12 +101,51 @@ void TestGuestAddrs() {
   CHECK(ng2::addrs::options::kPage == 0x83D017B0u);
 }
 
+void TestFovMath() {
+  using namespace ng2::fov;
+  auto near = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+  constexpr float kNative = 16.0f / 9.0f;
+  constexpr float k4by3 = 4.0f / 3.0f;
+  const float base50 = 50.0f * kPi / 180.0f;
+  const float zoom25 = 25.0f * kPi / 180.0f;
+
+  // 0 degrees = untouched at 16:9, Vert+ only at 4:3
+  CHECK(ComputeEffectiveFov(base50, kNative, 0, false) == base50);
+  const float expected4by3 = 2.0f * std::atan(std::tan(base50 * 0.5f) * kNative / k4by3);
+  CHECK(near(ComputeEffectiveFov(base50, k4by3, 0, false), expected4by3));
+
+  // 50 degrees matches default at 16:9
+  CHECK(near(ComputeEffectiveFov(base50, kNative, 50, false), base50));
+
+  // Proportional scaling preserves bow zoom ratio (50 -> 75, 25 -> 37.5)
+  CHECK(near(ComputeEffectiveFov(base50, kNative, 75, false), 75.0f * kPi / 180.0f));
+  CHECK(near(ComputeEffectiveFov(zoom25, kNative, 75, false), 37.5f * kPi / 180.0f));
+
+  // Cutscenes ignore user FOV but keep Vert+ for narrow aspect
+  CHECK(ComputeEffectiveFov(base50, kNative, 85, true) == base50);
+  CHECK(near(ComputeEffectiveFov(base50, k4by3, 85, true), expected4by3));
+
+  // Clamping: below 30 -> 30, above 100 -> 100, extreme 4:3 + 100 <= kMaxEffectiveFovRad
+  CHECK(near(ApplyUserFov(base50, 10), 30.0f * kPi / 180.0f));
+  CHECK(near(ApplyUserFov(base50, 150), 100.0f * kPi / 180.0f));
+  CHECK(ComputeEffectiveFov(base50, k4by3, 100, false) <= kMaxEffectiveFovRad);
+
+  // Non-finite / non-positive game FOV returned untouched
+  CHECK(ComputeEffectiveFov(0.0f, k4by3, 75, false) == 0.0f);
+  CHECK(ComputeEffectiveFov(-1.0f, k4by3, 75, false) == -1.0f);
+  const float nan = std::nanf("");
+  CHECK(std::isnan(ComputeEffectiveFov(nan, k4by3, 75, false)));
+  const float inf = std::numeric_limits<float>::infinity();
+  CHECK(ComputeEffectiveFov(inf, k4by3, 75, false) == inf);
+}
+
 }  // namespace
 
 int main() {
   TestEnvHelpers();
   TestSlotSubdivisions();
   TestGuestAddrs();
+  TestFovMath();
   if (g_failures > 0) {
     std::fprintf(stderr, "%d test(s) failed\n", g_failures);
     return 1;

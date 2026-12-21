@@ -14,7 +14,9 @@ each defaults to the game's own behaviour.
   too, where the game drops to 512x512); Bloom (on, reduced, off); Post-Effects (off: no blur, no white
   flashes); Screen Shake (off: the camera doesn't shake on hits, finishers and explosions)
 - **Display**: Window Mode (windowed, borderless, fullscreen) and Window Size; Aspect Ratio (16:9,
-  16:10, 21:9, 32:9, 4:3); V-Sync (Off, FIFO, Mailbox, Adaptive; a mode the driver lacks falls back
+  16:10, 21:9, 32:9, 4:3); Field of View (Default, or 45 to 90 vertical degrees; custom values 30 to
+  100 can also be set via `fov` in `ng2.toml`; cutscenes that can be skipped keep the
+  game's own FOV; one that can't may be drawn with yours); V-Sync (Off, FIFO, Mailbox, Adaptive; a mode the driver lacks falls back
   to FIFO); Frame Pacing (Timer, the game's own 60 Hz clock, or Auto: the game's frames on the
   display's own refreshes, measured from the frames reaching the screen, so no frame is shown
   twice for the drift on a screen a little off 60 Hz, as 59.94; it needs VK_KHR_present_wait, or on

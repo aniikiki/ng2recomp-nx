@@ -25,6 +25,8 @@ is supported and optional: it can be added on the first start or later.
   filtering, texture LOD bias, the game's bloom on, reduced or off
 - 16:9, 16:10, 21:9, 32:9 and 4:3: the 3D fills the screen, the HUD goes to the screen's corners,
   the menus and movies keep their own frame
+- Field of View from 45 to 90 degrees (30 to 100 in `ng2.toml`); cutscenes that can be skipped keep
+  the game's own
 - Keyboard and mouse, with the keys' own pictures in the game's button prompts; Xbox,
   PlayStation and Nintendo prompts, following the controller in use. The PlayStation, Nintendo
   and keyboard buttons are made from the game's own (its discs, plates and ovals, relettered)
@@ -167,8 +169,8 @@ Settings** in the in-game menu (Back, under Save Method). Changes apply at once 
 each defaults to the game's own behaviour.
 
 Categories include **Graphics** (render scale, MSAA, anisotropic filtering, hi-res shadows, bloom,
-post-effects), **Display** (window mode, aspect ratio, V-Sync, frame pacing, experimental 120 FPS /
-VFR), **Cheats**, **Interface** (HUD, hi-res font, FPS counter, button prompts, mouse sensitivity),
+post-effects), **Display** (window mode, aspect ratio, field of view, V-Sync, frame pacing, experimental
+120 FPS / VFR), **Cheats**, **Interface** (HUD, hi-res font, FPS counter, button prompts, mouse sensitivity),
 **Extras**, **Gameplay** (input latency, unlock difficulties, Modern Camera, OT/UT Free Camera), and
 **Controls** (full keyboard/mouse and controller rebinding).
 
