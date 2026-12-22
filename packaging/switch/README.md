@@ -30,8 +30,8 @@ The linked ELF and NRO are in `out/nx/switch/`. Keep the ELF that matches a test
 
 The Switch version lives in [VERSION](VERSION). The NRO metadata, startup log
 and Linux test executable use the same value. Homebrew Menu uses [ng2.jpg](ng2.jpg),
-the [Xbox 360 cover](../../THIRD_PARTY.md#artwork-and-credits)
-centered at its original aspect ratio in a 256×256 baseline JPEG.
+the Microsoft Store's 256×256 JPEG of the [square Xbox 360 cover](../../THIRD_PARTY.md#artwork-and-credits).
+It includes the full left-hand Xbox 360 strip without cropping or padding.
 `verify.py` checks that the NRO embeds this exact file.
 
 For a release, take only

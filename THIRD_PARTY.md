@@ -85,7 +85,7 @@ at each label. Its notice:
 
 ## Artwork and credits
 
-The [Switch icon](packaging/switch/ng2.jpg) uses the original [Xbox 360 cover](https://store-images.s-microsoft.com/image/apps.37696.70257484970681862.43fe1483-3f1b-4ce0-af17-d7c6408af1b4.efd7ad04-4266-4654-8392-24e8c479f684)
+The [Switch icon](packaging/switch/ng2.jpg) uses the [square Xbox 360 cover](https://store-images.s-microsoft.com/image/apps.23816.70257484970681862.43fe1483-3f1b-4ce0-af17-d7c6408af1b4.d89f7cfc-5260-4d55-a3a9-d0624d1e683f)
 for Ninja Gaiden II. The cover and trademarks belong to their respective owners.
 The project banner uses Cinzel by Natanael Gama (SIL Open Font License) for the
 RECOMPILED lettering. See the [upstream credits](https://github.com/gamboozino/ng2recomp/blob/v0.9.13/README.md#credits)
