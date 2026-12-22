@@ -7,16 +7,16 @@ generated code in `generated/default/`, or shaders and textures captured from th
 
 ## Reporting a bug
 
-Check the [known issues](README.md#known-issues) first, then open an issue with the **Bug report**
-template. Include:
+Check the [upstream known issues](https://github.com/gamboozino/ng2recomp/blob/v0.9.13/README.md#known-issues)
+before opening a **Bug report**. The following details help us reproduce the problem.
 
 - the version (or the commit, if you built it), your system (Linux distribution, Windows, or
   Proton), GPU and driver, and your RECOMP SETTINGS (render scale, anti-aliasing, V-Sync, Frame
   Pacing, Input Latency);
 - where in the game it happens (chapter and place, or the menu) and what you did just before;
 - a screenshot or a short video of a graphics glitch;
-- for a **crash, freeze or a problem starting**: the log, `ng2.log` (where it is kept is in the
-  [README](README.md#where-things-are-kept));
+- For a crash, freeze or startup problem, attach the latest [Switch log](packaging/switch/README.md#reading-frame-timing)
+  or [desktop log](https://github.com/gamboozino/ng2recomp/blob/v0.9.13/README.md#where-things-are-kept).
 - for **stutter**: set `log_hitches = true` in the settings file, `ng2.toml` (same place), play the part that
   stutters, and attach the log;
 - if it only happens in one place: a save from just before it.
@@ -39,7 +39,8 @@ same spot before and after helps most.
 
 Pull requests are welcome. A patch attached to an issue works too.
 
-- Build from source as described in the [README](README.md#building-from-source).
+- Follow the [Switch build instructions](packaging/switch/README.md#build) or the
+  [upstream desktop instructions](https://github.com/gamboozino/ng2recomp/blob/v0.9.13/README.md#building-from-source).
   [AGENTS.md](AGENTS.md) has the project layout, the debugging tools, and the rules for test runs.
 - Keep a pull request to one fix or feature, and say in it how you tested it (GPU, settings, where in
   the game).
