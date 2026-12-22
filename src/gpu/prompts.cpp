@@ -482,8 +482,15 @@ bool Apply(uint32_t width, uint32_t height, Kind kind, uint8_t* data, uint64_t b
     if (!d.cells[c]) {
       continue;
     }
+    size_t destination = c;
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+    // The Nintendo artwork is positional. Our libnx profile maps by letter,
+    // so exchange the destinations of X/Y and B/A (four equal-sized cells).
+    if (set == Set::kNintendo && c < 4) destination = c ^ 1;
+#endif
     const PromptCell& cell = kPromptCells[c];
-    int x0 = int(cell.x) - kPictureMargin, y0 = int(cell.y) - kPictureMargin;
+    const PromptCell& target = kPromptCells[destination];
+    int x0 = int(target.x) - kPictureMargin, y0 = int(target.y) - kPictureMargin;
     paint(d.cells[c], kSetStream[size_t(set)] * 16 + c, int(cell.w) + 2 * kPictureMargin,
           int(cell.h) + 2 * kPictureMargin, x0, y0);
   }

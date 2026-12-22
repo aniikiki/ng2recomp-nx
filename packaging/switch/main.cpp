@@ -1,0 +1,134 @@
+// NG2 on Horizon. Keep asset and log paths relative to the launched NRO.
+#include "generated/default/ng2_init.h"
+#include <rex/cvar.h>
+#include <rex/filesystem.h>
+#include <rex/rex_app.h>
+#include <rex/system.h>
+#include <rex/system/xmemory.h>
+#ifdef NG2_NX_SMOKE
+#include <rex/input/device_assignment.h>
+#include <rex/input/input_system.h>
+#include "null_audio.h"
+#include "script_input.h"
+#else
+#include <algorithm>
+#include <plume_deko3d.h>
+
+// The alpha variants in ng2_cache.S are sorted by plume's source hash.
+struct AlphaShader {
+  uint64_t key;
+  uint32_t offset, size;
+};
+static_assert(sizeof(AlphaShader) == 16);
+extern const AlphaShader g_ng2AlphaTable[];
+extern const uint8_t g_ng2AlphaCode[];
+extern const size_t g_ng2AlphaCount;
+
+static bool LookupAlpha(uint64_t key, std::vector<uint8_t>& code) {
+  const auto* end = g_ng2AlphaTable + g_ng2AlphaCount;
+  const auto* it = std::lower_bound(g_ng2AlphaTable, end, key,
+                                   [](const AlphaShader& a, uint64_t b) { return a.key < b; });
+  if (it == end || it->key != key) return false;
+  const auto* first = g_ng2AlphaCode + it->offset;
+  code.assign(first, first + it->size);
+  return true;
+}
+#endif
+#include "aspect.h"
+#include "camera.h"
+#include "gpu/native_gpu.h"
+#include "gpu/video.h"
+#include "guest_addrs.h"
+
+namespace {
+class Ng2Switch final : public rex::ReXApp {
+ public:
+  using rex::ReXApp::ReXApp;
+
+  static std::unique_ptr<rex::ui::WindowedApp> Create(rex::ui::WindowedAppContext& ctx) {
+    return std::unique_ptr<Ng2Switch>(new Ng2Switch(ctx, "ng2", PPCImageConfig));
+  }
+
+  void OnConfigurePaths(rex::PathConfig& paths) override {
+#ifdef NG2_NX_SMOKE
+    // Keep test settings, pipeline cache and saves in the disposable test directory.
+    if (const char* config = std::getenv("NG2_CONFIG")) paths.config_path = config;
+#endif
+    auto root = paths.config_path.parent_path();
+    if (paths.game_data_root.empty()) paths.game_data_root = root / "disc";
+    paths.user_data_root = root / "userdata";
+    paths.cache_root = paths.user_data_root / "cache";
+    std::error_code ec;
+    std::filesystem::create_directories(paths.cache_root, ec);
+    ng2::video::SetPipelineListPath(paths.cache_root / "ng2-pipelines.bin");
+    ng2::video::SetAppContext(&app_context());
+  }
+
+  void OnPostInitLogging() override {
+    for (auto [key, value] : {std::pair{"protect_zero", "false"}, {"net_bind_loopback", "true"},
+                              {"input_xbox_layout", "false"}, {"frame_rate_mode", "0"}, {"render_scale", "1"},
+                              {"antialiasing", "1"}, {"anisotropic_filtering", "0"},
+                              {"vsync", "true"}, {"present_mode", "1"}, {"frame_pacing", "1"}}) {
+      rex::cvar::SetFlagByName(key, value);
+    }
+#ifdef NG2_NX_SMOKE
+    REXLOG_INFO("NG2 NX M4 - Linux smoke test, TU3, Vulkan, 960x540, 60 Hz, v" NG2_VERSION);
+#else
+    REXLOG_INFO("NG2 NX M4 - TU3, deko3d, 960x540, 60 Hz, v" NG2_VERSION);
+    plume::SetDeko3DLogCallback([](const char* line) { REXLOG_INFO("deko3d: {}", line); });
+#endif
+  }
+
+  void OnPreSetup(rex::RuntimeConfig& config) override {
+    config.gpu_plugin.clear();
+    config.graphics = ng2::gpu::CreateNativeGraphicsSystem();
+#ifdef NG2_NX_SMOKE
+    config.audio_factory = REX_AUDIO_BACKEND(ng2::NullAudioSystem);
+    config.input_factory = [](bool tool_mode) -> std::unique_ptr<rex::system::IInputSystem> {
+      auto input = rex::input::CreateDefaultInputSystem(tool_mode);
+      if (auto script = ng2::ScriptInputDriver::FromEnvironment()) input->AddDriver(std::move(script));
+      input->SetDeviceAssignment(std::make_unique<rex::input::SharedAssignment>());
+      return input;
+    };
+#endif
+  }
+
+  void OnPostLoadXexImage() override {
+    auto* heap = runtime()->memory()->LookupHeap(ng2::aspect::kConstantAddress);
+    if (heap && heap->Protect(ng2::aspect::kConstantAddress, 4,
+                              rex::memory::kMemoryProtectRead | rex::memory::kMemoryProtectWrite))
+      ng2::aspect::SetConstantWritable(true);
+    ng2::camera::WriteCameraCode(runtime()->memory());
+    REXLOG_INFO("NG2 NX: loaded XEX from {}", game_data_root().string());
+  }
+
+  void OnPostSetup() override {
+    std::error_code ec;
+    if (std::filesystem::file_size(game_data_root() / "default.xexp", ec) != ng2::addrs::kTitleUpdate3Size) {
+      REXLOG_ERROR("NG2 NX: missing World TU3 default.xexp");
+      rex::FlushLogging();
+      std::_Exit(1);
+    }
+#ifndef NG2_NX_SMOKE
+    plume::Deko3DSetSwapChainSize(1280, 720);
+    plume::SetDeko3DShaderCache(LookupAlpha, {});
+    REXLOG_INFO("NG2 NX: {} precompiled alpha variants", g_ng2AlphaCount);
+#endif
+    if (!ng2::video::CreateHostDevice()) {
+      REXLOG_ERROR("NG2 NX: renderer initialization failed");
+      rex::FlushLogging();
+      std::_Exit(1);
+    }
+    REXLOG_INFO("NG2 NX: renderer ready");
+  }
+
+  void OnPostLaunchModule(rex::system::XThread*) override {
+    REXLOG_INFO("NG2 NX: starting guest");
+    rex::FlushLogging();
+  }
+
+  void OnShutdown() override { ng2::video::DestroyHostDevice(); }
+};
+}  // namespace
+
+REX_DEFINE_APP(ng2, Ng2Switch::Create)

@@ -744,6 +744,7 @@ REX_HOOK_RAW(sub_8368EFF8) {
 // A string's transform.
 REX_EXTERN(__imp__sub_8370DD70);
 REX_HOOK_RAW(sub_8370DD70) {
+#if !defined(__SWITCH__) && !defined(NG2_NX_SMOKE)
   // The achievements' toast: its box (a UI image under the 2D) before its
   // first string is drawn, so its texts are over it (the 2D lists draw
   // copies of the items, a word each: the toast's are known by their place).
@@ -751,6 +752,7 @@ REX_HOOK_RAW(sub_8370DD70) {
     g_toastBoxDrawn = true;
     ng2::video::UiImagesUnderNow();
   }
+#endif
   Squeeze s = CurrentSqueeze();
   float tx = High(ctx.r10.u64), ty = Low(ctx.r10.u64);
   NotePoint(tx, ty);

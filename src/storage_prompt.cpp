@@ -148,6 +148,7 @@ REX_HOOK_RAW(sub_837578C8) {
     }
   }
   uint32_t id = ctx.r4.u32;
+#if !defined(__SWITCH__) && !defined(NG2_NX_SMOKE)
   // RECOMP SETTINGS' texts, in every language, without the game's lookup:
   // some of their ids are past the end of the game's table.
   if (uint32_t ours = ng2::recomp_settings::RecompText(id)) {
@@ -159,6 +160,7 @@ REX_HOOK_RAW(sub_837578C8) {
   if (id >= 0x20300 && id < 0x20380) {
     ctx.r4.u64 = id = 0x20034;
   }
+#endif
   // The English text first (once per id, once it's loaded), for the prompt's
   // tag. (Map nodes stay put: the pointer outlives the lock.)
   const std::u16string* tag = nullptr;

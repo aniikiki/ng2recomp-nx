@@ -119,6 +119,7 @@ struct SwapArgs {
   uint32_t frontBuffer;
   uint8_t isFirstPass;
   uint8_t advanceLogicFrame;
+  uint8_t keepAlive;
   uint8_t format[4];
   uint8_t gamma[kGammaBytes];
   uint8_t frontHeader[kTextureBytes];
@@ -844,7 +845,7 @@ void Replay(const uint8_t* p) {
       std::memcpy(mirror + kMirrorTexture, a.frontHeader, sizeof(a.frontHeader));
       g_swapBoneSpans = w.replayBoneSpans.empty() ? nullptr : &w.replayBoneSpans;
       RunSwap(device, a.frontBuffer ? w.mirror + kMirrorTexture : 0, a.isFirstPass != 0,
-              a.advanceLogicFrame != 0, true);
+              a.advanceLogicFrame != 0, true, a.keepAlive != 0);
       g_swapBoneSpans = nullptr;
       w.swapsDone.fetch_add(1, std::memory_order_release);
       const int64_t doneNs = SteadyNs();
@@ -1102,7 +1103,7 @@ VfrPresentTelemetry GetVfrPresentTelemetry() {
   return copy;
 }
 
-void OnSwap(uint32_t device, uint32_t frontBuffer) {
+void OnSwap(uint32_t device, uint32_t frontBuffer, bool keepAlive) {
   const bool activeHighFps = ng2::high_fps::IsActive();
   const bool inSubFramePass =
       activeHighFps && ng2::high_fps::CurrentPhase() != ng2::high_fps::Phase::kDisabled;
@@ -1119,7 +1120,7 @@ void OnSwap(uint32_t device, uint32_t frontBuffer) {
     std::unique_lock lock(g_worker.producer);
     if (!Recording()) {
       lock.unlock();
-      RunSwap(device, frontBuffer, isFirstPass, advanceLogicFrame, false);
+      RunSwap(device, frontBuffer, isFirstPass, advanceLogicFrame, false, keepAlive);
       if (activeHighFps) {
         if (vfrFrame) {
           ng2::high_fps::LatchVfrContinueAfterSwap(mightLoop, 0, fifoPresent);
@@ -1134,6 +1135,7 @@ void OnSwap(uint32_t device, uint32_t frontBuffer) {
     a.frontBuffer = frontBuffer;
     a.isFirstPass = isFirstPass ? 1u : 0u;
     a.advanceLogicFrame = advanceLogicFrame ? 1u : 0u;
+    a.keepAlive = keepAlive;
     std::memcpy(a.format, guest::Virtual(device + kFrontFormat), sizeof(a.format));
     std::memcpy(a.gamma, guest::Virtual(device + kGamma), sizeof(a.gamma));
     if (frontBuffer) {

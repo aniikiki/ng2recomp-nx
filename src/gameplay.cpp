@@ -19,6 +19,11 @@
 // opened by the host movie player (src/movie), so it ends at once.
 
 #include "gameplay.h"
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+#include "menu_mouse.h"
+#include "aspect.h"
+#include "packaging/switch/diagnostics.h"
+#endif
 
 #include <cstdint>
 #include <iterator>
@@ -113,9 +118,23 @@ void ApplyPad();  // rebind.cpp
 REX_EXTERN(__imp__sub_822F2E38);
 REX_HOOK_RAW(sub_822F2E38) {
   PutBack();
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  // Pad mapping is handled by the libnx input driver.
+  ng2::menu_mouse::FrameStart();
+  const bool playing = ng2::aspect::HudShown();
+  if (playing) ng2::menu_mouse::NoteStage(true);
+  const bool menu = ng2::aspect::MenuShown();
+  ng2::menu_mouse::SetMenu(!playing || menu);
+#else
   ng2::rebind::ApplyPad();
+#endif
   __imp__sub_822F2E38(ctx, base);
   ng2::video::NoteInputRead();
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  const uint32_t pad = *Virtual(kPadIndex);
+  ng2::nx::ObserveFrame(playing, menu, ng2::gameplay::InCutscene(), EventId(),
+                        pad < 4 ? Load32(kPadPressed + pad * 0x44) : 0);
+#endif
   if (!REXCVAR_GET(skip_cutscenes) || !SkipPressed()) {
     return;
   }

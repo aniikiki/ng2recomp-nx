@@ -56,7 +56,16 @@ bool Base720p();  // base_resolution.cpp
 #include <unordered_map>
 #include <vector>
 
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+#include "switch_shadow.h"
+#include "packaging/switch/diagnostics.h"
+#endif
+#if defined(__SWITCH__)
+#include <plume_deko3d.h>
+#include <switch/display/native_window.h>
+#else
 #include <SDL3/SDL.h>
+#endif
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -84,7 +93,9 @@ bool Base720p();  // base_resolution.cpp
 #include <zstd.h>
 
 #include <plume_render_interface.h>
+#ifndef __SWITCH__
 #include <smolv.h>
+#endif
 
 #include "guest.h"
 #include "menu_label.h"
@@ -735,7 +746,9 @@ void ReportProfile() {
   ReportHitch();
   if (g_profile.enabled) {
     ReportThreads();
+#ifndef __SWITCH__
     kernel_waits::Report();
+#endif
   }
   // (the game's own waits, ms each second: where a thread that isn't busy is)
   static auto lastWaits = std::chrono::steady_clock::now();
@@ -836,7 +849,21 @@ uint64_t g_guestMemoryAddress = 0;
 // with it rather than with their own last contents: draws with different
 // ranges over the same memory (a ring buffer reused with other sizes)
 // overwrite each other's uploads.
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+SwitchShadow g_guestMemoryShadow;
+const uint8_t* ShadowRead(uint32_t address, uint32_t size) {
+  return g_guestMemoryShadow.Read(address, size);
+}
+void ShadowWrite(uint32_t address, const uint8_t* src, uint32_t size) {
+  g_guestMemoryShadow.Write(address, src, size);
+}
+#else
 uint8_t* g_guestMemoryShadow = nullptr;
+const uint8_t* ShadowRead(uint32_t address, uint32_t) { return g_guestMemoryShadow + address; }
+void ShadowWrite(uint32_t address, const uint8_t* src, uint32_t size) {
+  std::memcpy(g_guestMemoryShadow + address, src, size);
+}
+#endif
 
 // Ranges synced: the frame they were last checked in and the frame they last
 // changed in. A range that hasn't changed for a frame is checked once a
@@ -911,7 +938,7 @@ bool MatchesRangeHash(GuestMemoryRange& range, uint32_t address, uint32_t size, 
 // The range's hash taken, if it has been unchanged for over a second.
 void NoteRangeHash(GuestMemoryRange& range, uint32_t address, uint32_t size, uint64_t frame) {
   if (!range.dynamic && !range.late && frame - range.changedFrame > 60 && frame >= range.hashAgainFrame) {
-    range.hash = XXH3_64bits(g_guestMemoryShadow + address, size) | 1;
+    range.hash = XXH3_64bits(ShadowRead(address, size), size) | 1;
     range.hashStamp = g_shadowStamp;
   }
 }
@@ -1183,6 +1210,7 @@ bool TraceAllConstants() {
 }
 thread_local std::string g_drawStack;  // NG2_TRACE_STACKS: the last draw's guest call chain
 
+#if !defined(__SWITCH__) && !defined(NG2_NX_SMOKE)
 bool SDLCALL WatchTraceKey(void*, SDL_Event* event) {
   if (event->type == SDL_EVENT_KEY_DOWN && event->key.key == SDLK_F7 && !event->key.repeat) {
     g_traceRequest = true;
@@ -1198,6 +1226,7 @@ bool SDLCALL WatchTraceKey(void*, SDL_Event* event) {
   return true;
 }
 
+#endif
 // A line of a trace: into F7's file while it records, else the log.
 template <typename... Args>
 void TraceLog(fmt::format_string<Args...> format, Args&&... args) {
@@ -2902,6 +2931,9 @@ Upload AllocateFrom(UploadAllocator& allocator, uint64_t size, uint64_t alignmen
     // Also under 8 GB/s, should system memory's rate come out of the CPU's
     // cache. Not timed when NG2_UPLOAD_HOST decides.
     static const bool kSlowVram = [] {
+#ifdef __SWITCH__
+      return false;  // Unified memory, no PCIe transfer.
+#endif
       if (kUploadHost >= 0) return false;
       UploadWriteRates rates = MeasureUploadWrites();
       bool slow = rates.vram > 0 && rates.vram < 8 && rates.vram * 4 < rates.host;
@@ -3097,7 +3129,6 @@ void SyncGuestMemory(uint32_t address, uint32_t size, bool always = false, bool 
   }
   range.checkedFrame = g_logicFrameCount;
   const uint8_t* source = guest::Physical(address);
-  uint8_t* shadow = g_guestMemoryShadow + address;
   g_profile.comparedBytes += size;
   if (!first && g_logicFrameCount - range.changedFrame > 60) {
     g_profile.quietBytes += size;
@@ -3109,6 +3140,7 @@ void SyncGuestMemory(uint32_t address, uint32_t size, bool always = false, bool 
     if (MatchesRangeHash(range, address, size, g_logicFrameCount)) {
       return;
     }
+    const uint8_t* shadow = ShadowRead(address, size);
     if (std::memcmp(source, shadow, size) == 0) {
       NoteRangeHash(range, address, size, g_logicFrameCount);
       return;
@@ -3135,7 +3167,7 @@ void SyncGuestMemory(uint32_t address, uint32_t size, bool always = false, bool 
   range.changedFrame = g_logicFrameCount;
   range.hash = 0;
   g_profile.uploadedBytes += length;
-  std::memcpy(shadow + begin, source + begin, length);
+  ShadowWrite(address + begin, source + begin, length);
   NoteShadowWrite(address + begin, length);
   Upload upload = AllocateCopySource(length, 16);
   std::memcpy(upload.data, source + begin, length);
@@ -3167,7 +3199,7 @@ void FinishGuestMemory() {
     }
     if (frameRange.lateCopy || MatchesRangeHash(range, frameRange.address, frameRange.size, g_logicFrameCount) ||
         std::memcmp(guest::Physical(frameRange.address),
-                    g_guestMemoryShadow + frameRange.address, frameRange.size) == 0) {
+                    ShadowRead(frameRange.address, frameRange.size), frameRange.size) == 0) {
       continue;
     }
     range.hash = 0;
@@ -3200,7 +3232,7 @@ void FinishGuestMemory() {
         source = guest::Physical(frameRange.address);
       }
       std::memcpy(frameRange.lateCopy, source, frameRange.size);
-      std::memcpy(g_guestMemoryShadow + frameRange.address, source, frameRange.size);
+      ShadowWrite(frameRange.address, source, frameRange.size);
       NoteShadowWrite(frameRange.address, frameRange.size);
       g_profile.uploadedBytes += frameRange.size;
     }
@@ -3290,6 +3322,10 @@ RenderShader* HostShader(const ShaderCacheEntry* entry) {
     const uint8_t* encoded =
         g_spirvCache.get() + (variant ? entry->barycentricSpirvOffset : entry->spirvOffset);
     uint32_t encodedSize = variant ? entry->barycentricSpirvSize : entry->spirvSize;
+#ifdef __SWITCH__
+    MakeTimer made(g_frameStats.shaders, g_frameStats.shaderNs);
+    host = g_device->createShader(encoded, encodedSize, "main", RenderShaderFormat::DEKO3D);
+#else
     size_t size = smolv::GetDecodedBufferSize(encoded, encodedSize);
     std::vector<uint8_t> spirv(size);
     if (smolv::Decode(encoded, encodedSize, spirv.data(), size)) {
@@ -3299,6 +3335,7 @@ RenderShader* HostShader(const ShaderCacheEntry* entry) {
       }
       host = g_device->createShader(spirv.data(), spirv.size(), "main", RenderShaderFormat::SPIRV);
     }
+#endif
   }
   return host.get();
 }
@@ -3743,6 +3780,8 @@ std::unique_ptr<HostTexture> CreateTexture(const xenos::xe_gpu_texture_fetch_t& 
                      : info.format == RenderFormat::R8G8B8A8_UNORM ? prompts::Kind::kRGBA8
                                                                     : prompts::Kind::kOther,
                      upload.data, bytes);
+#if !defined(__SWITCH__) && !defined(NG2_NX_SMOKE)
+      // The console keeps the original menu actions and labels.
       // Another language's title atlas: the English one (loaded with it, one
       // package for every language) found in memory by its first 4 KB as
       // stored, and decoded alike, for its letters (menu_label.cpp).
@@ -3788,6 +3827,7 @@ std::unique_ptr<HostTexture> CreateTexture(const xenos::xe_gpu_texture_fetch_t& 
           g_menuLabelBase = uint32_t(fetch.base_address) << 12;  // the label alone, ours
         }
       }
+#endif
     } else {
       CopyLevel(fetch, info, level, mips.data(), mips.size(), upload.data);
       // The rewritten rows' mips: 2x2 averages of the level above.
@@ -5380,7 +5420,14 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
     copyConstants(psConstants.data, psSource, ps->entry->floatConstantMask, 224);
   }
 
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  // deko3d binds the whole uniform range in 256-byte units. Reserve the
+  // trailing 32 bytes even when an index upload follows in the same chunk.
+  static_assert(sizeof(shared) == 1760);
+  Upload sharedUpload = Allocate(1792);
+#else
   Upload sharedUpload = Allocate(sizeof(shared));
+#endif
   std::memcpy(sharedUpload.data, &shared, sizeof(shared));
 
 
@@ -6194,7 +6241,7 @@ void RunUiImagesUnder(uint32_t device) {
 }
 
 void Present(HostTexture* frontBuffer, bool isFirstPass, bool advanceLogicFrame,
-             bool fromWorker = false) {
+             bool fromWorker, [[maybe_unused]] bool keepAlive) {
   StageTimer timer(Stage::kPresent);
   const bool trackVfr = ng2::high_fps::IsVfrActive();
   if (isFirstPass) {
@@ -6609,6 +6656,15 @@ void Present(HostTexture* frontBuffer, bool isFirstPass, bool advanceLogicFrame,
       g_swapChainValid = g_swapChain->present(frameIndex, signals, 1);
       const int64_t presentEnd = SteadyNs();
       const int64_t presentCallNs = std::max<int64_t>(0, presentEnd - presentStart);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+      ng2::nx::ObservePresent(presentEnd, g_swapChainValid, keepAlive, frameAcquireNs, presentCallNs);
+      static bool firstPresent = true;
+      if (firstPresent && g_swapChainValid) {
+        REXLOG_INFO("NG2 NX: first present, {}x{}", g_swapChain->getWidth(), g_swapChain->getHeight());
+        rex::FlushLogging();
+        firstPresent = false;
+      }
+#endif
       if (vfrFifoBypassed) {
         g_vfrBypassLastNs = presentEnd;
       }
@@ -6689,6 +6745,9 @@ void Present(HostTexture* frontBuffer, bool isFirstPass, bool advanceLogicFrame,
         }
       }
     } else {
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+      ng2::nx::ObservePresent(SteadyNs(), false, keepAlive, frameAcquireNs, 0);
+#endif
       submit(list, nullptr, 0, nullptr, 0);
       FrameSubmitted();
     }
@@ -6738,6 +6797,14 @@ void Present(HostTexture* frontBuffer, bool isFirstPass, bool advanceLogicFrame,
 // when the window goes to another display or its mode changes (the Steam
 // Deck's refresh slider): the pictures were paced by the first one's for the
 // whole run wherever the display's own clock isn't measured steady.
+#ifdef __SWITCH__
+bool GetRenderWindow(RenderWindow& renderWindow) {
+  g_displayModeHz.store(60.0);
+  g_modeRefreshNs = 16'666'667;
+  renderWindow = nwindowGetDefault();
+  return renderWindow != nullptr;
+}
+#else
 void ReadModeRefresh(SDL_Window* window) {
   int64_t refresh = 0;
   if (const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window))) {
@@ -6820,8 +6887,13 @@ bool GetRenderWindow(RenderWindow& renderWindow) {
 #endif
 }
 
+#endif
 std::unique_ptr<RenderShader> CreateShader(const uint8_t* data, size_t size) {
+#ifdef __SWITCH__
+  return g_device->createShader(data, size, "main", RenderShaderFormat::DEKO3D);
+#else
   return g_device->createShader(data, size, "main", RenderShaderFormat::SPIRV);
+#endif
 }
 
 void CreatePipelines() {
@@ -6928,12 +7000,14 @@ void CreatePipelines() {
 
   g_guestMemory = g_device->createBuffer(RenderBufferDesc::DefaultBuffer(
       GUEST_MEMORY_SIZE, RenderBufferFlag::CONSTANT | RenderBufferFlag::STORAGE));
-  if (!g_guestMemory) {
+  if (!g_guestMemory || !g_guestMemory->getDeviceAddress()) {
     REXLOG_ERROR("video: no room on the GPU for the game's memory ({} MB)", GUEST_MEMORY_SIZE >> 20);
     std::_Exit(1);
   }
   g_guestMemoryAddress = g_guestMemory->getDeviceAddress();
+#if !defined(__SWITCH__) && !defined(NG2_NX_SMOKE)
   g_guestMemoryShadow = static_cast<uint8_t*>(std::calloc(GUEST_MEMORY_SIZE, 1));
+#endif
 }
 
 }  // namespace
@@ -7276,6 +7350,9 @@ void SetAppContext(rex::ui::WindowedAppContext* context) {
 }
 
 void RequestDisplayRate() {
+#ifdef __SWITCH__
+  g_displayModeHz.store(60.0);
+#else
   if (!g_appContext || g_displayModeQueued.exchange(true)) {
     return;
   }
@@ -7289,6 +7366,7 @@ void RequestDisplayRate() {
     g_displayModeHz.store(mode ? double(mode->refresh_rate) : 0.0);
     g_displayModeQueued.store(false);
   });
+#endif
 }
 
 bool PresentQueueDrained() {
@@ -7380,17 +7458,21 @@ bool CreateHostDevice() {
     return false;
   }
 
+#ifdef __SWITCH__
+  g_interface = CreateDeko3DInterface();
+#else
   g_interface = CreateVulkanInterface();
+#endif
   if (!g_interface) {
-    REXLOG_ERROR("video: Vulkan is not available");
+    REXLOG_ERROR("video: render interface unavailable");
     return false;
   }
   g_device = g_interface->createDevice();
   if (!g_device) {
-    REXLOG_ERROR("video: no usable Vulkan device");
+    REXLOG_ERROR("video: no usable render device");
     return false;
   }
-  REXLOG_INFO("video: Vulkan device '{}'", g_device->getDescription().name);
+  REXLOG_INFO("video: render device '{}'", g_device->getDescription().name);
   {
     const char* v = std::getenv("NG2_PROLOGUE");
     g_prologueMode = v ? std::clamp(std::atoi(v), 0, 2) : 0;
@@ -7409,7 +7491,12 @@ bool CreateHostDevice() {
     g_acquireSemaphores[i] = g_device->createCommandSemaphore();
   }
 
+#ifdef __SWITCH__
+  g_swapChain = g_queue->createSwapChain(RenderSwapChainDesc(renderWindow, BACKBUFFER_FORMAT, 3));
+  if (!g_swapChain) return false;
+#else
   g_swapChain = g_queue->createSwapChain(renderWindow, SwapChainImages(), BACKBUFFER_FORMAT, 1);
+#endif
   g_swapChain->setAcquireInShortWaits(false);
   const bool modeChanged =
       g_swapChain->setPresentMode(RenderPresentMode(DesiredPresentMode(ConfiguredPresentMode()))) &&
@@ -7464,8 +7551,10 @@ bool CreateHostDevice() {
     }
   }
 #endif
+#if !defined(__SWITCH__) && !defined(NG2_NX_SMOKE)
   SDL_AddEventWatch(WatchTraceKey, nullptr);
   SDL_AddEventWatch(WatchDisplayMode, nullptr);
+#endif
   // (whether the GPU can do Input Latency Lowest, not the setting: logged as both, #78)
   REXLOG_INFO("video: Input Latency Lowest supported (waits for the screen): {}; set to {}",
               presentWait ? "yes" : "no (the GPU can't wait for presents)",
@@ -7952,8 +8041,12 @@ void DestroyHostDevice() {
   }
   g_guestMemory.reset();
   g_frameRanges.clear();
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  g_guestMemoryShadow = {};
+#else
   std::free(g_guestMemoryShadow);
   g_guestMemoryShadow = nullptr;
+#endif
   g_guestMemoryRanges.clear();
   g_resolveTemps.clear();
   g_copyPipelines.clear();
@@ -8482,7 +8575,7 @@ void ApplyRenderScale() {
 }
 
 void RunSwap(uint32_t device, uint32_t frontBuffer, bool isFirstPass, bool advanceLogicFrame,
-             bool fromWorker = false) {
+             bool fromWorker, bool keepAlive) {
   std::lock_guard lock(g_mutex);
   if (!g_device) {
     if (fromWorker) {
@@ -8513,7 +8606,7 @@ void RunSwap(uint32_t device, uint32_t frontBuffer, bool isFirstPass, bool advan
                   front ? "found" : "not resolved");
     }
   }
-  Present(front, isFirstPass, advanceLogicFrame, fromWorker);
+  Present(front, isFirstPass, advanceLogicFrame, fromWorker, keepAlive);
   ApplyRenderScale();
   ReportProfile();
 }
@@ -8556,8 +8649,8 @@ void RunBeginIndexedVertices(uint32_t device, uint32_t primitive, uint32_t baseV
                                       wideIndices, stride, indexData, vertexData);
 }
 void RunSwap(uint32_t device, uint32_t frontBuffer, bool isFirstPass, bool advanceLogicFrame,
-             bool fromWorker) {
-  ng2::video::RunSwap(device, frontBuffer, isFirstPass, advanceLogicFrame, fromWorker);
+             bool fromWorker, bool keepAlive) {
+  ng2::video::RunSwap(device, frontBuffer, isFirstPass, advanceLogicFrame, fromWorker, keepAlive);
 }
 }  // namespace detail
 

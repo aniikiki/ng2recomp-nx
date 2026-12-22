@@ -58,6 +58,9 @@ std::chrono::steady_clock::time_point g_lastReport = std::chrono::steady_clock::
 
 // NG2_D3D_STATS=1: log D3D call counts once a second.
 bool StatsEnabled() {
+#ifdef __SWITCH__
+  return true;  // Diagnostic NRO logs draw and swap progress once per second.
+#endif
   static const bool enabled = [] {
     const char* v = std::getenv("NG2_D3D_STATS");
     return v && v[0] == '1';
@@ -386,9 +389,10 @@ REX_HOOK_RAW(sub_8376AA48) {
   int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now().time_since_epoch())
                     .count();
-  bool repeat = uint32_t(ctx.lr) == kKeepAlive &&
+  const bool keepAlive = uint32_t(ctx.lr) == kKeepAlive;
+  bool repeat = keepAlive &&
                 now - lastGameSwapNs.load(std::memory_order_relaxed) < 100'000'000;
-  if (uint32_t(ctx.lr) != kKeepAlive) {
+  if (!keepAlive) {
     lastGameSwapNs.store(now, std::memory_order_relaxed);
   }
   // Input Latency Low and Lowest: the frame goes to the screen before the D3D
@@ -398,11 +402,11 @@ REX_HOOK_RAW(sub_8376AA48) {
   const bool late = !ng2::video::PresentsBeforeSwapWait();
   const bool present = ng2::video::IsNativeRenderer() && !repeat;
   if (present && !late) {
-    ng2::video::OnSwap(device, frontBuffer);
+    ng2::video::OnSwap(device, frontBuffer, keepAlive);
   }
   __imp__sub_8376AA48(ctx, base);
   if (present && late) {
-    ng2::video::OnSwap(device, frontBuffer);
+    ng2::video::OnSwap(device, frontBuffer, keepAlive);
   }
   if (StatsEnabled()) {
     ReportStats();
@@ -688,7 +692,11 @@ REX_HOOK_RAW(sub_83774800) {
 #elif defined(__aarch64__) || defined(_M_ARM64)
       // ISB SY: yield is close to a no-op on most ARM cores; this waits for
       // the pipeline to drain (Rust's core::hint::spin_loop on aarch64).
+#if defined(__SWITCH__)
+      __asm__ volatile("isb sy" ::: "memory");
+#else
       __builtin_arm_isb(15);
+#endif
 #endif
     }
   }

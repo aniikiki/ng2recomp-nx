@@ -32,17 +32,29 @@ bool Base720p() {
   return on;
 }
 
+static bool OverrideSceneSize() {
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  return true;
+#else
+  return Base720p();
+#endif
+}
+
 }  // namespace ng2
 
 namespace {
 constexpr uint32_t kSceneSurfaceCall = 0x83648A80;  // return address of the 1120x584 one
 constexpr uint32_t kSceneSizeCall = 0x837EBA4C;     // after the size is stored
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+constexpr uint32_t kWidth = 960, kHeight = 540;
+#else
 constexpr uint32_t kWidth = 1280, kHeight = 720;
+#endif
 }  // namespace
 
 REX_EXTERN(__imp__sub_83882778);
 REX_HOOK_RAW(sub_83882778) {
-  if (ng2::Base720p() && uint32_t(ctx.lr) == kSceneSurfaceCall && ctx.r3.u32 == 1120 &&
+  if (ng2::OverrideSceneSize() && uint32_t(ctx.lr) == kSceneSurfaceCall && ctx.r3.u32 == 1120 &&
       ctx.r4.u32 == 584) {
     ctx.r3.u64 = kWidth;
     ctx.r4.u64 = kHeight;
@@ -53,7 +65,7 @@ REX_HOOK_RAW(sub_83882778) {
 
 REX_EXTERN(__imp__sub_837EBBD0);
 REX_HOOK_RAW(sub_837EBBD0) {
-  if (ng2::Base720p() && uint32_t(ctx.lr) == kSceneSizeCall) {
+  if (ng2::OverrideSceneSize() && uint32_t(ctx.lr) == kSceneSizeCall) {
     uint32_t manager = ctx.r3.u32;
     if (ng2::guest::Load32(manager + 64) == 1120 && ng2::guest::Load32(manager + 68) == 584) {
       uint32_t size[2] = {rex::byte_swap(kWidth), rex::byte_swap(kHeight)};

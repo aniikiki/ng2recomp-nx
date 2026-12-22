@@ -101,6 +101,17 @@ constexpr uint32_t kRecordSize = 24;
 constexpr uint32_t kSegments = 0x5930, kSegmentCount = 8, kPlayerIndex = 0x59D3;
 uint32_t g_oneHitTarget = 0;  // the character a hit by the player is on, in sub_82412508
 
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+static uint32_t RemainingSegments(uint32_t actor) {
+  uint32_t sum = 0;
+  for (uint32_t i = 0; i < kSegmentCount; ++i) {
+    uint16_t hp = ng2::guest::Load16(actor + kSegments + i * 2);
+    if (hp != 0xFFFF) sum += hp;
+  }
+  return sum;
+}
+#endif
+
 REX_EXTERN(__imp__sub_82412508);
 REX_HOOK_RAW(sub_82412508) {
   uint32_t player = ng2::guest::Load32(kPlayerRecord);
@@ -111,9 +122,23 @@ REX_HOOK_RAW(sub_82412508) {
   bool byPlayer = attacker == player || ctx.r4.u32 == kPlayerRecord + kRecordSize;
   bool oneHit = REXCVAR_GET(cheat_one_hit_kill) && player && byPlayer && target &&
                 target != player && ng2::guest::Virtual(target)[kPlayerIndex] == 0xFF;
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  // Compare the victim's live segments around the original damage routine.
+  // An attack animation or a blocked blow alone cannot satisfy the combat test.
+  const bool measure = player && byPlayer && !oneHit && target && target != player &&
+                       ng2::guest::Virtual(target)[kPlayerIndex] == 0xFF;
+  const uint32_t before = measure ? RemainingSegments(target) : 0;
+#endif
   g_oneHitTarget = oneHit ? target : 0;
   WithoutPlayerDamage(ctx, base, __imp__sub_82412508);
   g_oneHitTarget = 0;
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  if (before) {
+    const uint32_t after = RemainingSegments(target);
+    if (after < before)
+      REXLOG_INFO("NG2 NX: player hit target={:08X} segments={}->{}", target, before, after);
+  }
+#endif
 }
 REX_EXTERN(__imp__sub_82413B08);
 REX_HOOK_RAW(sub_82413B08) {

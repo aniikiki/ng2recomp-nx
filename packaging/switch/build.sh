@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Docker gets only the Dockerfile during image construction. Player files
+# remain local and are read from the bind mount at build time.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+mkdir -p out/nx/logs
+bash packaging/switch/prepare.sh
+jobs=${JOBS:-4}
+for target in host switch; do
+    docker build --target "$target" -t "ng2-nx:$target" - <packaging/switch/Dockerfile
+done
+run_ng2_build() {
+    local target=$1
+    shift
+    docker run --rm --network none -v "$PWD:/work" -w /work -e JOBS="$jobs" \
+        -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory \
+        -e GIT_CONFIG_VALUE_0=/work/thirdparty/rexglue-sdk "ng2-nx:$target" "$@"
+}
+run_ng2_build host bash -ec '
+    echo "6505f2f4171461ef596f1bf8b77c8feb04ad4e3a  game_files/default.xex
+e9df578781355d9a25e1c0adba8fbb859333456a  game_files/default.xexp" | sha1sum --check
+    bash packaging/switch/host.sh
+    bash packaging/switch/translate.sh
+' 2>&1 | tee out/nx/logs/host-build.log
+run_ng2_build switch bash -ec '
+    python3 packaging/switch/shaders.py
+    python3 packaging/switch/cache.py
+    bash packaging/switch/target.sh ng2-startup
+    g++ -std=c++17 -O2 -I. packaging/switch/shadow_test.cpp -o out/nx/shadow_test
+    out/nx/shadow_test
+    g++ -std=c++17 -O2 packaging/switch/frame_stats_test.cpp -o out/nx/frame_stats_test
+    out/nx/frame_stats_test
+    python3 packaging/switch/verify.py
+' 2>&1 | tee out/nx/logs/target-build.log
+bash packaging/switch/stage.sh

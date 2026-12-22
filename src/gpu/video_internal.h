@@ -63,7 +63,7 @@ void RunBeginIndexedVertices(uint32_t device, uint32_t primitive, uint32_t baseV
                              uint32_t vertexCount, uint32_t indexCount, bool wideIndices,
                              uint32_t stride, uint32_t indexData, uint32_t vertexData);
 void RunSwap(uint32_t device, uint32_t frontBuffer, bool isFirstPass, bool advanceLogicFrame,
-             bool fromWorker);
+             bool fromWorker, bool keepAlive);
 int32_t ConfiguredPresentMode();
 bool VfrWantsMailbox(int32_t configuredMode);
 
