@@ -512,6 +512,8 @@ bool g_lastInvInit = false;
 // branches or logic ticks is C0 continuous.
 enum class ResidualBranch : uint8_t { kNone, kActiveTurn, kDecay, kAuto };
 ResidualBranch g_residualBranch = ResidualBranch::kNone;
+bool g_residualActiveYaw = false;
+bool g_residualActivePitch = false;
 uint64_t g_residualBaseLogicId = 0;
 // Sub-frame look input already injected into g_visYaw that the 60 Hz logic
 // camera has not consumed yet: accumulated per active pass, reset to zero at
@@ -967,6 +969,8 @@ void ApplySubFrameCamera(bool isFirstPass, float alpha, float dtSec) {
         g_inFlightYaw = 0.0f;
         g_inFlightPitch = 0.0f;
         g_residualBranch = ResidualBranch::kNone;
+        g_residualActiveYaw = false;
+        g_residualActivePitch = false;
         g_residualBaseLogicId = 0;
         g_visInit = true;
       }
@@ -985,9 +989,19 @@ void ApplySubFrameCamera(bool isFirstPass, float alpha, float dtSec) {
 
     const float sx = ShapeAxisInput(subIn.rx, subIn.isMouse, false);
     const float sy = ShapeAxisInput(subIn.ry, subIn.isMouse, false);
+    const float logicLy = ShapeAxisInput(logIn.isMouse ? logIn.unclampedRy : logIn.ry,
+                                         logIn.isMouse, false);
+    // Once pitch input is gone on both the logic tick and this sub-frame, drop
+    // predicted pitch velocity so vanilla Y-axis auto-recentering follows the
+    // game's 60 Hz curve directly instead of lagging behind a clamped residual
+    // and snapping when the turn branch ends (#232).
+    if (std::abs(sy) <= 1e-4f && std::abs(logicLy) <= 1e-4f) {
+      g_velPitch = 0.0f;
+    }
 
-    const bool activeTurn = (std::abs(sx) > 1e-4f || std::abs(sy) > 1e-4f ||
-                             std::abs(g_velYaw) > 2e-4f || std::abs(g_velPitch) > 2e-4f);
+    const bool activeYaw = (std::abs(sx) > 1e-4f || std::abs(g_velYaw) > 2e-4f);
+    const bool activePitch = (std::abs(sy) > 1e-4f || std::abs(g_velPitch) > 2e-4f);
+    const bool activeTurn = activeYaw || activePitch;
 
     // Step 5: define the residual base per branch, and redefine it whenever the
     // base changes (new logic tick or a branch switch) using THIS pass's alpha.
@@ -1010,20 +1024,30 @@ void ApplySubFrameCamera(bool isFirstPass, float alpha, float dtSec) {
         activeTurn ? ResidualBranch::kActiveTurn
                    : (hasResidual ? ResidualBranch::kDecay : ResidualBranch::kAuto);
     const float baseYaw =
-        (branch == ResidualBranch::kActiveTurn)
+        (branch == ResidualBranch::kActiveTurn && activeYaw)
             ? WrapPi(curr.yaw + g_inFlightYaw)
             : followYaw;
     const float basePitch =
-        (branch == ResidualBranch::kActiveTurn)
+        (branch == ResidualBranch::kActiveTurn && activePitch)
             ? std::clamp(curr.pitch + g_inFlightPitch, -1.45f, 1.45f)
             : followPitch;
     const bool baseChanged = (branch != g_residualBranch) ||
                              (curr.logicFrameId != g_residualBaseLogicId) || cut;
-    if (baseChanged && g_visInit) {
-      g_residualYaw = RedefineResidual(g_visYaw, baseYaw, 0.10f, true);
-      g_residualPitch = RedefineResidual(g_visPitch, basePitch, 0.07f, false);
-      g_residualBranch = branch;
-      g_residualBaseLogicId = curr.logicFrameId;
+    const bool yawActiveInTurn = (branch == ResidualBranch::kActiveTurn && activeYaw);
+    const bool pitchActiveInTurn = (branch == ResidualBranch::kActiveTurn && activePitch);
+    if (g_visInit) {
+      if (baseChanged || yawActiveInTurn != g_residualActiveYaw) {
+        g_residualYaw = RedefineResidual(g_visYaw, baseYaw, 0.10f, true);
+        g_residualActiveYaw = yawActiveInTurn;
+      }
+      if (baseChanged || pitchActiveInTurn != g_residualActivePitch) {
+        g_residualPitch = RedefineResidual(g_visPitch, basePitch, 0.07f, false);
+        g_residualActivePitch = pitchActiveInTurn;
+      }
+      if (baseChanged) {
+        g_residualBranch = branch;
+        g_residualBaseLogicId = curr.logicFrameId;
+      }
     }
 
     if (activeTurn) {
@@ -1043,8 +1067,8 @@ void ApplySubFrameCamera(bool isFirstPass, float alpha, float dtSec) {
       } else {
         const float targetVelYaw = sx * g_signedGainYaw;
         const float targetVelPitch = sy * g_signedGainPitch;
-        g_velYaw = (1.0f - k) * g_velYaw + k * targetVelYaw;
-        g_velPitch = (1.0f - k) * g_velPitch + k * targetVelPitch;
+        g_velYaw = activeYaw ? ((1.0f - k) * g_velYaw + k * targetVelYaw) : 0.0f;
+        g_velPitch = activePitch ? ((1.0f - k) * g_velPitch + k * targetVelPitch) : 0.0f;
         stepYaw = g_velYaw * dt60;
         stepPitch = g_velPitch * dt60;
       }
@@ -1052,17 +1076,35 @@ void ApplySubFrameCamera(bool isFirstPass, float alpha, float dtSec) {
       // Gradually absorb residual directly into g_visYaw/g_visPitch over continuous dt60
       // so pass-to-pass and logic-window transitions stay monotonic with zero bounce.
       const float kRecon = 1.0f - std::pow(1.0f - 0.39f, dt60);
-      const float corrYaw = g_residualYaw * kRecon;
-      const float corrPitch = g_residualPitch * kRecon;
-      g_residualYaw -= corrYaw;
-      g_residualPitch -= corrPitch;
+      const float bleed = std::pow(0.30f, dt60);
 
-      g_visYaw = WrapPi(g_visYaw - corrYaw + stepYaw);
-      g_visPitch = std::clamp(g_visPitch - corrPitch + stepPitch, -1.45f, 1.45f);
-      // Track the look input this pass injected. Only the step counts: the
-      // correction term is residual absorption, not input the logic owes us.
-      g_inFlightYaw = std::clamp(WrapPi(g_inFlightYaw + stepYaw), -0.15f, 0.15f);
-      g_inFlightPitch = std::clamp(g_inFlightPitch + stepPitch, -0.10f, 0.10f);
+      if (activeYaw) {
+        const float corrYaw = g_residualYaw * kRecon;
+        g_residualYaw -= corrYaw;
+        g_visYaw = WrapPi(g_visYaw - corrYaw + stepYaw);
+        // Track the look input this pass injected. Only the step counts: the
+        // correction term is residual absorption, not input the logic owes us.
+        g_inFlightYaw = std::clamp(WrapPi(g_inFlightYaw + stepYaw), -0.15f, 0.15f);
+      } else {
+        g_residualYaw *= bleed;
+        g_inFlightYaw *= bleed;
+        if (std::abs(g_residualYaw) < 1e-4f) g_residualYaw = 0.0f;
+        g_visYaw = WrapPi(followYaw + g_residualYaw);
+      }
+
+      if (activePitch) {
+        const float corrPitch = g_residualPitch * kRecon;
+        g_residualPitch -= corrPitch;
+        g_visPitch = std::clamp(g_visPitch - corrPitch + stepPitch, -1.45f, 1.45f);
+        g_inFlightPitch = std::clamp(g_inFlightPitch + stepPitch, -0.10f, 0.10f);
+      } else {
+        // Yaw is still turning while pitch has no input: bleed pitch residual
+        // onto followPitch so Y-axis auto-recentering stays smooth (#232).
+        g_residualPitch *= bleed;
+        g_inFlightPitch *= bleed;
+        if (std::abs(g_residualPitch) < 1e-4f) g_residualPitch = 0.0f;
+        g_visPitch = std::clamp(followPitch + g_residualPitch, -1.45f, 1.45f);
+      }
     } else if (hasResidual && !cut) {
       // Smoothly bleed remaining look residual into auto-follow target on stick
       // release instead of snapping abruptly back to Cam[n].
@@ -1149,6 +1191,8 @@ void ApplySubFrameCamera(bool isFirstPass, float alpha, float dtSec) {
   g_inFlightYaw = 0.0f;
   g_inFlightPitch = 0.0f;
   g_residualBranch = ResidualBranch::kNone;
+  g_residualActiveYaw = false;
+  g_residualActivePitch = false;
   g_residualBaseLogicId = 0;
   // (where this picture's camera points: a turn started on a later pass of the
   // tick goes on from there, not from the tick's own)
