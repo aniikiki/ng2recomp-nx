@@ -25,6 +25,4 @@ SD 卡/
 
 **更新时只需替换 NRO**，保留 `disc/` 和 `userdata/`。发布包不含游戏原盘或更新文件。
 
-Docker 回归已覆盖第一章开场战斗。Switch 真机的画面、音频和持续帧率仍待验证。
-
 项目代码采用 [GPL-3.0-or-later](LICENSE)，第三方组件遵循[各自的许可](THIRD_PARTY.md)。本项目与 Koei Tecmo 及 Team NINJA 无关联。
