@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Isolated Linux run of the Switch game hooks. All frames here use plume Vulkan.
+set -euo pipefail
+cd "$(dirname "$0")/../../.."
+seconds=${1:-100}
+out=$(realpath -m "${2:?supply a new test output directory}")
+mkdir -p "$(dirname "$out")"
+mkdir "$out"
+mkdir -p "$out"/{home,userdata,xdg/{data,config,cache,runtime}}
+chmod 700 "$out/xdg/runtime"
+# Mirror the SD layout in the isolated test directory. Exercise the default
+# disc path in OnConfigurePaths without a game_data_root override.
+disc="$PWD/out/nx/sd/switch/ng2-runtime/disc"
+test -s "$disc/default.xex" && test -s "$disc/default.xexp" || {
+    echo "Missing staged disc. Run packaging/switch/stage.sh first." >&2
+    exit 1
+}
+ln -sr "$disc" "$out/disc"
+touch "$out/pad"
+export HOME="$out/home" NG2_CONFIG="$out/ng2.toml" NG2_PAD_LIVE="$out/pad"
+export XDG_DATA_HOME="$out/xdg/data" XDG_CONFIG_HOME="$out/xdg/config"
+export XDG_CACHE_HOME="$out/xdg/cache" XDG_RUNTIME_DIR="$out/xdg/runtime"
+export SDL_VIDEODRIVER=x11 SDL_VIDEO_DRIVER=x11 SDL_AUDIO_DRIVER=dummy SDL_AUDIODRIVER=dummy
+export NG2_AUDIO=0 NG2_FPS_LOG=1 NG2_D3D_STATS=1 LP_NUM_THREADS=${LP_NUM_THREADS:-4}
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json
+unset WAYLAND_DISPLAY DISPLAY
+unset NG2_CHAPTER NG2_SCENARIO NG2_TEST_POS NG2_TEST_INVINCIBLE
+if [[ ${NG2_NX_TEST:-menu} == chapter ]]; then
+    unset NG2_PAD_SCRIPT
+    export NG2_SKIP_CUTSCENES=${NG2_SKIP_CUTSCENES:-0}
+fi
+for key in ${!REX_@}; do unset "$key"; done
+# Capture the real X11 screen, including stalls or blank frames. Keep the
+# live pad file alongside the screenshots for interactive diagnosis.
+xvfb-run -a -s "-screen 0 1280x720x24 -nolisten tcp -noreset" bash -eu -c '
+    out=$1
+    seconds=$2
+    options=()
+    if [[ ${NG2_SKIP_CUTSCENES:-0} == 1 ]]; then options+=(--skip_cutscenes=true); fi
+    timeout --kill-after=6 "$seconds" "$PWD/out/nx/host/ng2_smoke" \
+        --user_data_root="$out/userdata" \
+        "${options[@]}" \
+        --input_backend=none --log_file="$out/ng2.log" >"$out/console.log" 2>&1 &
+    game=$!
+    trap "kill $game 2>/dev/null || true" EXIT
+    if [[ ${NG2_NX_TEST:-menu} == chapter ]]; then
+        python3 packaging/switch/host/chapter-smoke.py "$out" "$game"
+        kill -TERM "$game"
+        rc=0
+        wait "$game" || rc=$?
+        trap - EXIT
+        echo "stopped after chapter test, exit $rc" >"$out/result"
+        if (( rc != 0 && rc != 143 )); then exit "$rc"; fi
+        cat "$out/chapter-result"
+        exit 0
+    fi
+    menu=
+    if [[ -z ${NG2_PAD_SCRIPT:-} ]]; then
+        bash packaging/switch/host/menu-smoke.sh "$out" "$game" &
+        menu=$!
+    fi
+    start=$SECONDS
+    for shot in ${NG2_SHOTS:-5 10 15 20 25 30 35 40 45 50 55 60 65 70 75 80 85 90 95}; do
+        if (( shot >= seconds )); then break; fi
+        while (( SECONDS - start < shot )); do
+            if ! kill -0 "$game" 2>/dev/null; then break 2; fi
+            sleep 0.25
+        done
+        scrot -z "$out/shot-$(printf "%03d" "$shot").png"
+    done
+    rc=0
+    wait "$game" || rc=$?
+    trap - EXIT
+    if [[ -n $menu ]]; then
+        wait "$menu"
+        cat "$out/menu-result"
+    fi
+    echo "game exit $rc" >"$out/result"
+    if (( rc != 0 && rc != 124 )); then exit "$rc"; fi
+    grep -F "NG2 NX: first present" "$out"/ng2*.log
+' inner "$out" "$seconds"
