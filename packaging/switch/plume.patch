@@ -1,0 +1,227 @@
+diff --git a/app/thirdparty/plume/plume_deko3d.cpp b/app/thirdparty/plume/plume_deko3d.cpp
+index 8bf5c8c..f85ac27 100644
+--- a/app/thirdparty/plume/plume_deko3d.cpp
++++ b/app/thirdparty/plume/plume_deko3d.cpp
+@@ -280,6 +280,8 @@ namespace plume {
+         case RenderFormat::R32G32_FLOAT: return DkImageFormat_RG32_Float;
+         case RenderFormat::R32G32_UINT: return DkImageFormat_RG32_Uint;
+         case RenderFormat::R32G32_SINT: return DkImageFormat_RG32_Sint;
++        case RenderFormat::B5G6R5_UNORM: return DkImageFormat_BGR565_Unorm;
++        case RenderFormat::R10G10B10A2_UNORM: return DkImageFormat_RGB10A2_Unorm;
+         case RenderFormat::R8G8B8A8_TYPELESS:
+         case RenderFormat::R8G8B8A8_UNORM: return DkImageFormat_RGBA8_Unorm;
+         case RenderFormat::R8G8B8A8_UINT: return DkImageFormat_RGBA8_Uint;
+@@ -466,6 +468,8 @@ namespace plume {
+         case RenderBlend::DEST_COLOR: return DkBlendFactor_DstColor;
+         case RenderBlend::INV_DEST_COLOR: return DkBlendFactor_InvDstColor;
+         case RenderBlend::SRC_ALPHA_SAT: return DkBlendFactor_SrcAlphaSaturate;
++        case RenderBlend::BLEND_FACTOR_ALPHA: return DkBlendFactor_ConstAlpha;
++        case RenderBlend::INV_BLEND_FACTOR_ALPHA: return DkBlendFactor_InvConstAlpha;
+         case RenderBlend::BLEND_FACTOR: return DkBlendFactor_ConstColor;
+         case RenderBlend::INV_BLEND_FACTOR: return DkBlendFactor_InvConstColor;
+         case RenderBlend::SRC1_COLOR: return DkBlendFactor_Src1Color;
+@@ -2240,7 +2244,7 @@ namespace plume {
+                 s.srcAlphaBlendFactor = toDkAlpha(b.srcBlendAlpha);
+                 s.dstAlphaBlendFactor = toDkAlpha(b.dstBlendAlpha);
+                 for (RenderBlend f : {b.srcBlend, b.dstBlend, b.srcBlendAlpha, b.dstBlendAlpha})
+-                    p->usesBlendConstant = p->usesBlendConstant || f == RenderBlend::BLEND_FACTOR || f == RenderBlend::INV_BLEND_FACTOR;
++                    p->usesBlendConstant = p->usesBlendConstant || f == RenderBlend::BLEND_FACTOR || f == RenderBlend::INV_BLEND_FACTOR || f == RenderBlend::BLEND_FACTOR_ALPHA || f == RenderBlend::INV_BLEND_FACTOR_ALPHA;
+             }
+             blendWords(p->blendWords[i], i, s);
+         }
+diff --git a/app/thirdparty/plume/plume_deko3d.h b/app/thirdparty/plume/plume_deko3d.h
+index 4a965cc..76ffba6 100644
+--- a/app/thirdparty/plume/plume_deko3d.h
++++ b/app/thirdparty/plume/plume_deko3d.h
+@@ -461,6 +461,8 @@ namespace plume {
+ 
+         // banjo-nx: the blend constant (BLEND_FACTOR), which plume has no call for.
+         void setBlendConstant(const float rgba[4]);
++        void setBlendConstants(const float rgba[4]) override { setBlendConstant(rgba); }
++        uint32_t ng2InternalWords[4] = {};
+ 
+         // internal
+         void addMemory(size_t minimum);
+diff --git a/app/thirdparty/plume/plume_deko3d_commands.cpp b/app/thirdparty/plume/plume_deko3d_commands.cpp
+index 6313085..9958606 100644
+--- a/app/thirdparty/plume/plume_deko3d_commands.cpp
++++ b/app/thirdparty/plume/plume_deko3d_commands.cpp
+@@ -679,7 +679,7 @@ namespace plume {
+                     memcpy(&sampler, words + b.samplerWord, 4);
+                     readEnd = std::max<uint32_t>(readEnd, b.samplerWord + 4u);
+                 }
+-                handles[k] = (texture & 0xFFFFFu) | (sampler & 0xFFF00000u);
++                handles[k] = (texture & 0xFFFFFu) | ((sampler & 0xFFFu) << 20);
+                 same = same && handles[k] == boundTex[st][k];
+             }
+             // banjo-nx (2026-10-19, GPU, txq): the sizes of the bindings the shader reads from the texture size
+@@ -945,6 +945,38 @@ namespace plume {
+         const uint32_t at = r.offset + offset;
+         if (at + size > Deko3DDevice::PushSize)
+             return;
++        // The NG2 draw ABI passes three GPU addresses. Bind the register files
++        // and read the guest storage address from the shared upload. This runs
++        // on the real command list, including draws replayed by the worker.
++        if (at == 0 && size == 24) {
++            uint64_t addresses[3];
++            memcpy(addresses, data, sizeof(addresses));
++            Deko3DBindUniform(this, 0, addresses[0], 4096);
++            Deko3DBindUniform(this, 1, addresses[1], 3584);
++            Deko3DBindUniform(this, 2, addresses[2], 1792);
++            DkGpuAddr base;
++            uint32_t length;
++            const uint8_t *cpu = nullptr;
++            if (!device->findBuffer(addresses[2], base, length, cpu) ||
++                !cpu || addresses[2] - base + 1792 > length) {
++                logf("NG2 shared constants outside the upload buffer");
++                return;
++            }
++            cpu += addresses[2] - base;
++            uint64_t guest;
++            memcpy(&guest, cpu + 688, sizeof(guest));
++            Deko3DBindFetchData(this, guest, 512u << 20);
++            Deko3DSetSharedWords(this, cpu, 1760);
++            texturesDirty = true;
++            return;
++        }
++        // Copy, resolve and presentation constants hold descriptor indices.
++        if (at == 0 && size <= sizeof(ng2InternalWords)) {
++            memcpy(ng2InternalWords, data, size);
++            Deko3DBindUniform(this, 2, device->pushAddr, Deko3DDevice::PushSize);
++            Deko3DSetSharedWords(this, ng2InternalWords, size);
++            texturesDirty = true;
++        }
+         // Pipelined: draws before this one keep the old values (deko3d's push constants).
+         dkCmdBufPushConstants(cmd, device->pushAddr, Deko3DDevice::PushSize, at, alignUp(size, 4), data);
+     }
+diff --git a/app/thirdparty/plume/plume_render_interface.h b/app/thirdparty/plume/plume_render_interface.h
+index d309aad..6cc4e02 100644
+--- a/app/thirdparty/plume/plume_render_interface.h
++++ b/app/thirdparty/plume/plume_render_interface.h
+@@ -111,6 +111,7 @@ namespace plume {
+     };
+ 
+     struct RenderPipeline {
++        virtual std::string getStatistics() const { return {}; }
+         virtual ~RenderPipeline() { }
+         virtual void setName(const std::string &name) = 0;
+         virtual RenderPipelineProgram getProgram(const std::string &name) const = 0;
+@@ -141,6 +142,24 @@ namespace plume {
+     };
+ 
+     struct RenderSwapChain {
++        // NG2 uses these when a desktop surface advertises present timing.
++        void setMaxFrameLatency(uint32_t) {}
++        uint64_t getPresentId() const { return 0; }
++        bool canWaitForPresent() const { return false; }
++        int pollPresent(uint64_t) { return -1; }
++        void setPresentTiming(bool) {}
++        bool hasPresentTiming() const { return false; }
++        int64_t getPresentTime(uint64_t) { return 0; }
++        uint64_t getRefreshDuration() { return 0; }
++        bool setPresentMode(RenderPresentMode mode) {
++            setVsyncEnabled(true);
++            return mode == RenderPresentMode::FIFO;
++        }
++        uint32_t getMinTextureCount() const { return 2; }
++        void setTextureCount(uint32_t) {}
++        void setFullScreenExclusive(int) {}
++        bool isFullScreenExclusive() const { return false; }
++        void setAcquireInShortWaits(bool) {}
+         virtual ~RenderSwapChain() { }
+         virtual bool present(uint32_t textureIndex, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount) = 0;
+         virtual void wait() = 0;
+@@ -167,6 +186,7 @@ namespace plume {
+     };
+ 
+     struct RenderCommandList {
++        virtual void setBlendConstants(const float[4]) {}
+         virtual ~RenderCommandList() { }
+         virtual void begin() = 0;
+         virtual void end() = 0;
+diff --git a/app/thirdparty/plume/plume_render_interface_types.h b/app/thirdparty/plume/plume_render_interface_types.h
+index 4202de3..f733228 100644
+--- a/app/thirdparty/plume/plume_render_interface_types.h
++++ b/app/thirdparty/plume/plume_render_interface_types.h
+@@ -89,6 +89,7 @@ namespace plume {
+         APPLE = 0x106B,
+     };
+     
++    enum class RenderPresentMode { IMMEDIATE, FIFO, MAILBOX, FIFO_RELAXED };
+     enum class RenderFormat {
+         UNKNOWN,
+         R32G32B32A32_TYPELESS,
+@@ -110,6 +111,7 @@ namespace plume {
+         R32G32_UINT,
+         R32G32_SINT,
+         R8G8B8A8_TYPELESS,
++        R10G10B10A2_UNORM, B5G6R5_UNORM,
+         R8G8B8A8_UNORM,
+         R8G8B8A8_UINT,
+         R8G8B8A8_SNORM,
+@@ -267,7 +269,7 @@ namespace plume {
+         SRC1_COLOR,
+         INV_SRC1_COLOR,
+         SRC1_ALPHA,
+-        INV_SRC1_ALPHA
++        INV_SRC1_ALPHA, BLEND_FACTOR_ALPHA, INV_BLEND_FACTOR_ALPHA
+     };
+ 
+     enum class RenderBlendOperation {
+@@ -556,6 +558,7 @@ namespace plume {
+         case RenderFormat::D32_FLOAT_S8_UINT: // Has 24 unused bits
+             return 8;
+         case RenderFormat::R8G8B8A8_TYPELESS:
++        case RenderFormat::R10G10B10A2_UNORM:
+         case RenderFormat::R8G8B8A8_UNORM:
+         case RenderFormat::R8G8B8A8_UINT:
+         case RenderFormat::R8G8B8A8_SNORM:
+@@ -583,6 +586,7 @@ namespace plume {
+         case RenderFormat::R16_TYPELESS:
+         case RenderFormat::R16_FLOAT:
+         case RenderFormat::D16_UNORM:
++        case RenderFormat::B5G6R5_UNORM:
+         case RenderFormat::R16_UNORM:
+         case RenderFormat::R16_UINT:
+         case RenderFormat::R16_SNORM:
+@@ -642,6 +646,7 @@ namespace plume {
+         case RenderFormat::R32G32_UINT:
+         case RenderFormat::R32G32_SINT:
+         case RenderFormat::R8G8B8A8_TYPELESS:
++        case RenderFormat::R10G10B10A2_UNORM:
+         case RenderFormat::R8G8B8A8_UNORM:
+         case RenderFormat::R8G8B8A8_UINT:
+         case RenderFormat::R8G8B8A8_SNORM:
+@@ -669,6 +674,7 @@ namespace plume {
+         case RenderFormat::R16_TYPELESS:
+         case RenderFormat::R16_FLOAT:
+         case RenderFormat::D16_UNORM:
++        case RenderFormat::B5G6R5_UNORM:
+         case RenderFormat::R16_UNORM:
+         case RenderFormat::R16_UINT:
+         case RenderFormat::R16_SNORM:
+@@ -904,6 +910,7 @@ namespace plume {
+     };
+ 
+     struct RenderBufferDesc {
++        bool preferHost = false;
+         uint64_t size = 0;
+         RenderHeapType heapType = RenderHeapType::UNKNOWN;
+         RenderBufferFlags flags = RenderBufferFlag::NONE;
+@@ -1297,6 +1304,7 @@ namespace plume {
+     };
+ 
+     struct RenderGraphicsPipelineDesc {
++        bool sampleShadingEnabled = false, dynamicBlendConstantsEnabled = false, captureStatistics = false;
+         static const uint32_t MaxRenderTargets = 8;
+ 
+         const RenderPipelineLayout *pipelineLayout = nullptr;
+@@ -1793,6 +1801,8 @@ namespace plume {
+     };
+ 
+     struct RenderDeviceCapabilities {
++        bool presentTiming = false, roundingModeRTZ = false, fragmentShaderBarycentric = false;
++        bool pipelineExecutableInfo = false, sampleRateShading = false;
+         // Geometry shaders.
+         bool geometryShader = false;
+ 
