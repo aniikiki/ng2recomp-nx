@@ -143,6 +143,7 @@ uint32_t TranslateLogicVblank(uint32_t devVblankCount);
 // in-engine 30 fps cutscenes that throttle via device+13580 >= 2 instead of
 // 0x84C5342C keep 30 Hz logic pacing when the high-FPS pacing overrides r28.
 void NoteD3dPresentInterval(uint32_t interval);
+bool ShouldUseR4For30Fps();
 
 // True when dynamic overload protection has temporarily degraded R -> 1 (60 Hz)
 // to protect 60 Hz game logic pacing.

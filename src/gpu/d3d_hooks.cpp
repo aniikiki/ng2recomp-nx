@@ -300,12 +300,17 @@ REX_HOOK_RAW(sub_8375FD30) {
         // half its time. (The game's interval doubled: the pass count may not be raised for a 30 fps tick yet.)
         const uint64_t passes = std::min<uint32_t>(std::max(interval * 2u, ng2::high_fps::SubFrameCount()), 15u);
         ctx.r7.u64 = (ctx.r7.u64 & ~0xF00ull) | (passes << 8);
-      } else if (ng2::high_fps::IsVfrActive() ||
-          (interval >= 2u && ng2::high_fps::SubFrameIndex() + 1u < 4u)) {
+      } else if (ng2::high_fps::IsVfrActive()) {
         // Force r28 = 0 (D3DPRESENT_INTERVAL_IMMEDIATE) in sub_8376A380 without
-        // mutating guest device+13580 across threads. In Fixed-120 R=4 30fps
-        // sections, keep the interval on Pass 3 so sub_8376A380 paces 30 Hz.
+        // mutating guest device+13580 across threads.
         ctx.r7.u64 &= ~0xF00ull;
+      } else if (interval >= 2u && ng2::high_fps::Vblank120Active() &&
+                 ng2::high_fps::ShouldUseR4For30Fps()) {
+        // In Fixed-120 R=4 30fps sections (interval 2), pace each of the 4
+        // sub-frame passes to 1 guest vblank at 120 Hz (4 * 8.33 ms = 33.33 ms
+        // = 30 Hz). Forcing 0 on Pass 0..2 let Pass 0..2 run unpaced at 133 Hz
+        // and Pass 3's interval=2 elapsed immediately, speeding up cutscenes (#226).
+        ctx.r7.u64 = (ctx.r7.u64 & ~0xF00ull) | (1ull << 8);
       }
     }
     ng2::gpu::OnCallbackHandshake(ctx.r3.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32);
