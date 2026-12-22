@@ -1104,6 +1104,7 @@ constexpr uint32_t kExitAction = 7;
 constexpr uint32_t kEntryStoragePrompt = 0x12C;
 constexpr uint32_t kTitleEntryCapacity = 12;
 constexpr uint32_t kTitleCursor = 0x853A4A64;
+constexpr uint32_t kPadHeld = 0x83C07FF0;     // + pad * 0x44: held buttons
 constexpr uint32_t kPadPressed = 0x83C07FF8;  // + pad * 0x44: newly pressed buttons
 constexpr uint32_t kConfirmButtons = 0x150, kBackButtons = 0x220;  // (the title menu's)
 
@@ -1933,9 +1934,24 @@ void OpenExitQuestion() {
 }
 void RunExitQuestion(PPCContext& ctx, uint8_t* base) {
   using ng2::panel::Action;
-  // (the buttons as the title menu reads them, with no sound of their own)
-  ng2::panel::Input input = PanelMoves(ctx, base);
-  uint32_t pressed = ng2::guest::Load32(kPadPressed + *ng2::guest::Virtual(kPlayerPad) * 0x44);
+  // Read the pad directly as the title menu (sub_8366FBC0) does: Options'
+  // kPadState is a stack local of its loop and dangles once Options closes.
+  ng2::panel::Input input;
+  uint32_t player = *ng2::guest::Virtual(kPlayerPad);
+  uint32_t padOffset = (player < 5u ? player : 4u) * 0x44;
+  uint32_t held = ng2::guest::Load32(kPadHeld + padOffset);
+  uint32_t pressed = ng2::guest::Load32(kPadPressed + padOffset);
+  if (held & 0xF0000) {
+    if (!(held & 0xC0000)) {
+      input.up = (pressed & 0x10000) != 0;
+      input.down = (pressed & 0x20000) != 0;
+    }
+  } else if (!(held & 0xC)) {
+    input.up = (pressed & 0x1) != 0;
+    input.down = (pressed & 0x2) != 0;
+  }
+  input.pointer = ng2::menu_mouse::PointerActive() && ng2::menu_mouse::Pointer(&input.x, &input.y);
+  input.click = ng2::menu_mouse::ClickedThisFrame() && ng2::menu_mouse::Pointer(&input.x, &input.y);
   input.back = (pressed & kBackButtons) != 0;
   input.confirm = (pressed & kConfirmButtons) != 0;
   Action action = ng2::panel::Run(g_exitQuestion, QuestionRows(), input, kExitLayout);
