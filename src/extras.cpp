@@ -11,7 +11,7 @@
 //
 // Auto Chapter Screen: the chapter card (0x8532D850, state +0x480: 1-3 its
 // intro, 4 waiting, 5 pressed, then 6 and 7) skips the wait for its intro and
-// is pressed on, as the mission briefing (state 3 of 0x85022DA8 +0x54) is.
+// is pressed on, as the mission briefing (MissionScreenState 3) is.
 // Both press Start in the pad state (sub_822F2E38, just before the four
 // pads are merged).
 //
@@ -116,7 +116,9 @@ constexpr uint32_t kStart = 0x10;  // the pad's Start bit
 constexpr uint32_t kGameOverState = 0x85366694;  // 2: its menu is up
 constexpr uint32_t kChapterCardState = 0x8532DCD0;
 constexpr uint32_t kChapterCardIntro = 0x84C3F060;  // 1 while its intro must play
-constexpr uint32_t kBriefingState = 0x85022DFC;     // 3: waiting
+// The mission screens' (briefing, results) states: a ring of 4 words, then the
+// index of the one being run, which moves on at every change.
+constexpr uint32_t kMissionScreen = 0x85022DA8 + 0x44;
 
 // HUD.
 constexpr uint32_t kHudAlpha = 0x853264AC;
@@ -331,6 +333,10 @@ bool HudInPlay() {
   return now - g_hudCalledMs.load(std::memory_order_relaxed) < 100;
 }
 
+uint32_t MissionScreenState() {
+  return Load32(kMissionScreen + 4 * (Load32(kMissionScreen + 16) & 3));
+}
+
 // The pad state, before the four pads are merged: r5 the first pad's words.
 void Ng2ExtrasPad(PPCRegister& r5) {
   bool press = false;
@@ -343,7 +349,7 @@ void Ng2ExtrasPad(PPCRegister& r5) {
       if (Load32(kChapterCardIntro) != 1) {
         Store32(kChapterCardState, 4);
       }
-    } else if (card == 5 || Load32(kBriefingState) == 3) {
+    } else if (card == 5 || MissionScreenState() == 3) {
       press = true;
     }
   }

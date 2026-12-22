@@ -93,6 +93,8 @@ REXCVAR_DEFINE_STRING(key_inventory, "Escape", "Controls", "START's keys (the in
 REXCVAR_DEFINE_STRING(key_menu, "Tab", "Controls", "BACK's keys (the in-game menu)");
 
 bool HudInPlay();  // extras.cpp
+// extras.cpp: 0 none, 1-5 a mission's briefing (3: waiting for a press), 6-21 its results.
+uint32_t MissionScreenState();
 
 namespace ng2::rebind {
 
@@ -686,22 +688,35 @@ void ResetRemap(RemapState& s) {
 // play has the bindings, until InMenu has gone too, play has ended (Quit
 // Game: the title's menus follow with no gap) or 2 s.
 constexpr uint32_t kGamePaused = 0x84C53A48;
+// A chapter's card and a mission's briefing go the same way: still drawn,
+// fading, for about 0.4 s after play has begun, most noticed on a restart
+// after a death with Skip Death Screen and Auto Chapter Screen on (#183).
+// Play that begins right after one has the bindings too. (Not before it
+// begins: a cutscene there is skipped with the controller as it is.)
+// (A menu opened in that time, the Quick Menu too, pauses: it has the
+// controller as it is a frame later.)
+constexpr uint32_t kChapterCardState = 0x8532DCD0;  // 0: none
 
 bool InMenuForRemap() {
-  static bool wasPaused = false, closing = false;
-  static int64_t closedAt = 0;
+  static bool wasPaused = false, wasPlay = false, closing = false;
+  static int64_t closedAt = 0, cardAt = -10000;
   bool menu = ng2::menu_mouse::InMenu();
   bool paused = int32_t(ng2::guest::Load32(kGamePaused)) > 0 && menu;
   int64_t now = NowMs();
-  if (wasPaused && !paused) {
+  bool play = ng2::aspect::HudShown() || ::HudInPlay();
+  const uint32_t mission = ::MissionScreenState();
+  if (ng2::guest::Load32(kChapterCardState) != 0 || (mission >= 1 && mission <= 5)) {
+    cardAt = now;
+  }
+  if ((wasPaused && !paused) || (play && !wasPlay && now - cardAt < 1000)) {
     closing = true;
     closedAt = now;
   }
   wasPaused = paused;
+  wasPlay = play;
   if (paused) {
     return true;
   }
-  bool play = ng2::aspect::HudShown() || ::HudInPlay();
   if (closing && (!menu || !play || now - closedAt > 2000)) {
     closing = false;
   }
