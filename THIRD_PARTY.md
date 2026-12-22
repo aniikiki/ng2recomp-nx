@@ -83,6 +83,14 @@ at each label. Its notice:
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
 
+## Artwork and credits
+
+The [Switch icon](packaging/switch/ng2.jpg) uses the original [Xbox 360 cover](https://store-images.s-microsoft.com/image/apps.37696.70257484970681862.43fe1483-3f1b-4ce0-af17-d7c6408af1b4.efd7ad04-4266-4654-8392-24e8c479f684)
+for Ninja Gaiden II. The cover and trademarks belong to their respective owners.
+The project banner uses Cinzel by Natanael Gama (SIL Open Font License) for the
+RECOMPILED lettering. See the [upstream credits](https://github.com/gamboozino/ng2recomp/blob/v0.9.13/README.md#credits)
+and [Switch component sources](packaging/switch/README.md#source-provenance).
+
 ## From the system
 
 These come from the system, except FFmpeg, which the AppImage, the Windows build and the 64-bit ARM Linux build carry:

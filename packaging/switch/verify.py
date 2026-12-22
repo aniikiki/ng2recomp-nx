@@ -34,6 +34,9 @@ segments = struct.unpack_from('<6I', nro, 32)
 assert all(x % 4096 == 0 for x in segments)
 assert segments[0] == 0 and segments[1] == segments[2]
 assert sum(segments[2:4]) == segments[4] and sum(segments[4:6]) == end
+off, length = struct.unpack_from('<QQ', nro, end+8)
+icon = Path(__file__).with_name('ng2.jpg').read_bytes()
+assert length == len(icon) and nro[end+off:end+off+length] == icon, 'missing or incorrect NG2 icon'
 off, length = struct.unpack_from('<QQ', nro, end+24)
 assert length == 16384 and nro[end+off:end+off+length] == elf.with_suffix('.nacp').read_bytes()
 assert b'NG2 Recompiled' in nro[end+off:end+off+length]
@@ -115,7 +118,7 @@ for f in internal:
     if f.stem == 'fullscreen_vs':
         text = blob[16:16+struct.unpack_from('<I', blob, 8)[0]].decode()
         assert re.search(r'(\w+)\.y = -\w+\.y;\s+gl_Position = \1;', text), 'fullscreen Y'
-print(f'OK: {len(nro)} byte NRO, entry points, NACP, deko3d, {len(entries)} game + {len(internal)} internal shaders, {count} alpha variants')
+print(f'OK: {len(nro)} byte NRO, entry points, NG2 icon, NACP, deko3d, {len(entries)} game + {len(internal)} internal shaders, {count} alpha variants')
 
 for run in sys.argv[1:]:
     # PipelineKey in src/gpu/video.cpp. The synthetic pad test uses a fresh

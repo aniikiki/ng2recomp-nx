@@ -29,7 +29,12 @@ python3 packaging/switch/verify.py
 The linked ELF and NRO are in `out/nx/switch/`. Keep the ELF that matches a test package for symbolizing crashes. The full build runs `bash packaging/switch/stage.sh` on the host. Run that command again after a code-only build to update the staged NRO. The script copies the repository's `game_files/` into `out/nx/sd/switch/ng2-runtime/disc/` on first use and checks the XEX and TU3 patch on subsequent runs. Refresh the staged disc if the input dump changes.
 
 The Switch version lives in [VERSION](VERSION). The NRO metadata, startup log
-and Linux test executable use the same value. For a release, take only
+and Linux test executable use the same value. Homebrew Menu uses [ng2.jpg](ng2.jpg),
+the [Xbox 360 cover](../../THIRD_PARTY.md#artwork-and-credits)
+centered at its original aspect ratio in a 256×256 baseline JPEG.
+`verify.py` checks that the NRO embeds this exact file.
+
+For a release, take only
 `out/nx/switch/ng2-startup.nro` from the build and provide the license notices.
 Keep the staged SD tree, extracted game, title update, generated sources,
 shader intermediates, debug files, saves, logs and screenshots local.

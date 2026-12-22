@@ -38,5 +38,7 @@ if(TARGET ng2_ppc)
     target_compile_options(ng2-startup PRIVATE -ffp-contract=off -fno-strict-aliasing -fmax-errors=24)
     target_compile_definitions(ng2-startup PRIVATE NG2_VERSION="${PROJECT_VERSION}")
     rexglue_switch_configure_target(ng2-startup)
-    rexglue_switch_add_nro(ng2-startup NAME "NG2 Recompiled" AUTHOR "aniikiki" VERSION "${PROJECT_VERSION}")
+    rexglue_switch_add_nro(ng2-startup
+        NAME "NG2 Recompiled" AUTHOR "aniikiki" VERSION "${PROJECT_VERSION}"
+        ICON "${CMAKE_CURRENT_SOURCE_DIR}/ng2.jpg")
 endif()
