@@ -1,6 +1,29 @@
 ![Ninja Gaiden II Recompiled](docs/images/banner.png)
 
-# Ninja Gaiden II Recompiled
+# Ninja Gaiden II Recompiled · Nintendo Switch 版
+
+这是基于 [ng2recomp](https://github.com/gamboozino/ng2recomp) 的非官方 Switch 移植版。使用 plume 的 deko3d 后端，内部渲染分辨率为 **960×540**，输出为 **1280×720**，战斗目标为 **60 FPS**。当前版本用于第一章测试。Docker 已验证共享游戏逻辑，Switch 真机上的画面、声音和持续帧率仍待验证。
+
+## Switch 安装
+
+1. 从 [GitHub Releases](https://github.com/aniikiki/ng2recomp-nx/releases/latest) 下载 `ng2-startup.nro`，放到 SD 卡的 `/switch/ng2-runtime/` 下。
+2. 将自己持有的 Xbox 360 **World 版**（标题 ID `544307D5`）完整解包到 `/switch/ng2-runtime/disc/`。将对应的 **Title Update 3** 补丁 `default.xexp` 与原版 `default.xex` 放在该目录下。发布包不含原盘或更新文件。
+3. 通过应用接管模式进入 Homebrew Menu，启动 **NG2 Recompiled**。更新时只需替换 NRO，保留 `disc/` 和 `userdata/`。
+
+```text
+SD 卡/
+└── switch/
+    └── ng2-runtime/
+        ├── ng2-startup.nro
+        └── disc/
+            ├── default.xex
+            ├── default.xexp
+            └── …其余原盘文件
+```
+
+战斗帧率记录在 `/switch/ng2-runtime/logs/ng2_001.log` 等日志的 `NG2 NX FPS scene=gameplay` 行。详见 [Switch 构建、测试与日志说明](packaging/switch/README.md)。下方为上游 PC 版文档，桌面版的安装向导与 Recomp Settings 菜单尚未移植。
+
+## Upstream PC version
 
 **A PC port of Ninja Gaiden II by static recompilation.**
 
