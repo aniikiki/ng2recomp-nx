@@ -181,7 +181,8 @@ devices, and none of the player's settings or saves.
   `NG2_VFR_CAP=<fps>`: override `vfr_fps_limit`. In 120 FPS (Fixed) a tick whose pass 0 overran skips its pass 1 to hold 60
   ticks a second (the first 10 logged); `NG2_HIGH_FPS_NO_GUARD=1` turns that off. `NG2_VFR_ALPHA_LOG=1`: VFR alpha and pass logs.
   Pass 1 keeps the draw node pool (sub_837DFE38) that pass 0 filled (#202).
-  `NG2_CAMERA_120HZ_LOG=1`: log high-FPS sub-frame camera state.
+  `NG2_CAMERA_120HZ_LOG=1`: log high-FPS sub-frame camera state, every other picture (`2`: each one), with the
+  game's own camera at that tick next to it.
 - `NG2_DRAW_WORKER=1`/`0`: override the draw-recording worker (`src/gpu/video.cpp`; on by default
   when `frame_rate_mode` is active). `NG2_FULL_RECORD_SCAN=1`: force full device register/constant
   scans while recording. `NG2_KEEP_MM_PROTECT=1`: keep the game's RW/guard `sub_83834818`
