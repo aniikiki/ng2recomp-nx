@@ -692,3 +692,18 @@ REX_HOOK_RAW(sub_83721678) {
   ctx.r3.u64 = ctx.r3.u32 == 0 ? 1 : 0;
 }
 
+// The achievement writer (sub_83721420) puts every achievement earned but not
+// sent into the list for the next write (count +44, entries of 8 bytes from
+// +48, in the state of 124 bytes per user at 0x852C8E40), which holds 8. A full
+// list is sent at once, but only while the state (+32) is idle (2), and the
+// send takes it out of that: from the 17th on they went past the list's end,
+// and the 17th's id is the word at +116 the game keeps the number of listed
+// achievements in. That achievement was never sent, and stayed "pending" for
+// the rest of the session: the mission clear and chapter end screens waited on
+// it forever (#234: a save with 26 earned while cheats were unlocked, all sent
+// again at every start). Now one is left for a later call while the list is
+// full or on its way: not marked as sent, so the writer comes back to it.
+bool Ng2AchievementListFull(PPCRegister& r23, PPCRegister& r24) {
+  const uint32_t state = r23.u32 + r24.u32 * 124;
+  return ng2::guest::Load32(state + 32) != 2 || ng2::guest::Load32(state + 44) >= 8;
+}

@@ -112,6 +112,14 @@ address = 0x83695D1C
 name = "Ng2DeathCaption"
 jump_address_on_true = 0x83695D20
 
+# The game's achievement writer, about to put one into its list for the next write:
+# passed over while the list is full or being sent (src/achievements.cpp, #234).
+[[midasm_hook]]
+address = 0x83721520
+name = "Ng2AchievementListFull"
+registers = ["r23", "r24"]
+jump_address_on_true = 0x8372164C
+
 # No Post-Effects: a blur pass asked for inline, the passes' mask as read, the
 # white flash.
 [[midasm_hook]]
