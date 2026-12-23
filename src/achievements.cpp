@@ -40,10 +40,6 @@ REXCVAR_DEFINE_BOOL(achievement_notifications, true, "Achievements",
 
 namespace {
 
-// Achievements the unlock filter refused this session (cheats unlocked): the
-// game keeps them queued until it restarts, see the sub_83721678 hook.
-std::array<std::atomic<bool>, 256> g_refused{};
-
 using rex::system::AchievementInfo;
 
 // XACH flags: 0x8, shown while locked (else a secret one).
@@ -327,12 +323,6 @@ void SetUp() {
     }
   }).detach();
   auto& manager = kernel->achievements();
-  // None while cheats are unlocked (the cheats' question says so).
-  manager.SetUnlockFilter([](uint32_t id) {
-    const bool allowed = !ng2::recomp_settings::CheatsUnlocked();
-    if (!allowed && id < g_refused.size()) g_refused[id] = true;
-    return allowed;
-  });
   manager.RegisterNotificationCallback([](const rex::system::AchievementEvent& event) {
     if (!REXCVAR_GET(achievement_notifications)) {
       return;
@@ -596,16 +586,36 @@ bool Frame() {
 
 }  // namespace ng2::achievements
 
+// No achievements while a cheat is on. The game's achievement thread asks a
+// condition per achievement (70 functions at 0x83AA6A08, each reading the run's
+// or the profile's progress) and marks those that hold as earned, which the
+// profile keeps; the "Way of the ..." and weapon master ones are asked only at a
+// results screen (sub_83721740, sub_837218A0). With a cheat on none are asked,
+// so none becomes earned: the thread asks again once the cheats are off, and what
+// the progress still shows is earned then (those two kinds at a later results
+// screen). Refusing the unlock itself instead
+// (0.9.0 to 0.9.15) left them earned but never unlocked, which the game doesn't
+// expect: it asked for them forever and its results screens waited on them
+// (#169, #173, #234).
+REX_EXTERN(__imp__sub_83721338);
+REX_HOOK_RAW(sub_83721338) {
+  if (!ng2::recomp_settings::CheatOn()) __imp__sub_83721338(ctx, base);
+}
+REX_EXTERN(__imp__sub_83721740);
+REX_HOOK_RAW(sub_83721740) {
+  if (!ng2::recomp_settings::CheatOn()) __imp__sub_83721740(ctx, base);
+}
+REX_EXTERN(__imp__sub_837218A0);
+REX_HOOK_RAW(sub_837218A0) {
+  if (!ng2::recomp_settings::CheatOn()) __imp__sub_837218A0(ctx, base);
+}
+
 // The game's achievement check (sub_837211E8, on its achievement thread):
 // for each achievement it earned but hasn't seen unlocked, it asks the
-// unlocked list again, and again, until the achievement shows up. On the
-// Xbox a write always unlocks it, so that ends at once. While cheats are
-// unlocked the write is refused and it never shows up, so the game kept the
-// list request going every few frames for the rest of the session; the
-// stuck mission clear screens and chapter loading screens (#169, #173) came
-// with that loop, and 0.8.1 (no refusal) had neither. Now the check runs only when one of those
-// achievements really is unlocked here; refused ones keep their earned mark
-// (the profile's) and are written again later.
+// unlocked list again, and again, until the achievement shows up. One earned
+// before (by 0.9.0 to 0.9.15, with cheats unlocked) isn't sent while a cheat is on
+// (Ng2AchievementListFull) and wouldn't show up, so the check runs only when one
+// of those achievements really is unlocked here.
 REX_EXTERN(__imp__sub_837211E8);
 REX_HOOK_RAW(sub_837211E8) {
   using ng2::guest::Load32;
@@ -626,16 +636,15 @@ REX_HOOK_RAW(sub_837211E8) {
   // sends a seen achievement again. With the unlock file lost or not written
   // (a new install folder, a copied save) those stayed locked for good (#184):
   // unlock them here, quietly, whenever the marks change (a save loaded) or
-  // the cheats are locked again.
-  // Seen comes only from our unlocked list, so a refused one is never seen.
+  // the last cheat is turned off.
   {
     static std::string lastMarks;
     std::string marks;
     for (uint32_t i = 0; i < 70; ++i) marks += char('0' + (seen(i) == 1));
-    marks += ng2::recomp_settings::CheatsUnlocked() ? 'C' : '-';  // refused ones again once locked
+    marks += ng2::recomp_settings::CheatOn() ? 'C' : '-';
     if (marks != lastMarks) {
       lastMarks = marks;
-      const bool cheats = marks.back() == 'C';  // (refused: nothing to try)
+      const bool cheats = marks.back() == 'C';
       auto& manager = kernel->achievements();
       for (uint32_t i = 0; i < 70; ++i) {
         const uint8_t id = *Virtual(kIds + i);
@@ -654,44 +663,6 @@ REX_HOOK_RAW(sub_837211E8) {
   }
 }
 
-// The game's "achievement writes pending" check (sub_83721678): true while an
-// achievement it sent (queued, task+24+i) hasn't come back unlocked (seen).
-// The mission clear and chapter end screens wait on it, giving up only after
-// two failed writes; a refused write reports success, so with cheats unlocked
-// they waited forever (#169, #173). Refused achievements don't count here, also
-// after cheats are locked again (the game never sends a refused one again
-// before it restarts, so it would stay pending): a
-// "pending" answer becomes "not pending" when only refused ones made it, and
-// neither of the check's other reasons (the sign-in state, sub_8368A8B0, and
-// the flag at 0x84A6962C) holds. Nothing in guest memory is changed: the
-// achievement thread clears and sets those queued marks itself.
-REX_EXTERN(__imp__sub_83721678);
-REX_EXTERN(__imp__sub_8368A8B0);
-REX_HOOK_RAW(sub_83721678) {
-  using ng2::guest::Load32;
-  using ng2::guest::Virtual;
-  constexpr uint32_t kProfile = 0x84C559E0;  // -> profile: seen +720 (achievements 0-59)
-  constexpr uint32_t kIds = 0x83AA6B20;      // u8 id per achievement, 70
-  constexpr uint32_t kBusyFlag = 0x84A6962C;
-  const uint32_t task = ctx.r3.u32;
-  __imp__sub_83721678(ctx, base);
-  if (ctx.r3.u32 != 1 || task < 0x80000000u) return;
-  const uint32_t profile = Load32(kProfile);
-  auto* kernel = Kernel();
-  if (!profile || !kernel || Load32(task) == 0 || Load32(kBusyFlag) != 0) return;
-  bool refused = false;
-  for (uint32_t i = 0; i < 70; ++i) {
-    const uint8_t seen = *Virtual(i < 60 ? profile + 720 + i : task + 34 + i);
-    if (seen || !*Virtual(task + 24 + i)) continue;
-    const uint8_t id = *Virtual(kIds + i);
-    if (!g_refused[id] || kernel->achievements().IsUnlocked(id)) return;  // a real write in flight
-    refused = true;
-  }
-  if (!refused) return;
-  __imp__sub_8368A8B0(ctx, base);  // reads only; 0 = the check's own early "pending"
-  ctx.r3.u64 = ctx.r3.u32 == 0 ? 1 : 0;
-}
-
 // The achievement writer (sub_83721420) puts every achievement earned but not
 // sent into the list for the next write (count +44, entries of 8 bytes from
 // +48, in the state of 124 bytes per user at 0x852C8E40), which holds 8. A full
@@ -702,8 +673,11 @@ REX_HOOK_RAW(sub_83721678) {
 // the rest of the session: the mission clear and chapter end screens waited on
 // it forever (#234: a save with 26 earned while cheats were unlocked, all sent
 // again at every start). Now one is left for a later call while the list is
-// full or on its way: not marked as sent, so the writer comes back to it.
+// full or on its way: not marked as sent, so the writer comes back to it. The
+// same while a cheat is on: one earned before waits, and as it isn't marked as
+// sent no results screen waits for it.
 bool Ng2AchievementListFull(PPCRegister& r23, PPCRegister& r24) {
+  if (ng2::recomp_settings::CheatOn()) return true;
   const uint32_t state = r23.u32 + r24.u32 * 124;
   return ng2::guest::Load32(state + 32) != 2 || ng2::guest::Load32(state + 44) >= 8;
 }

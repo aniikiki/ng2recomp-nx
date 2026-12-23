@@ -66,7 +66,7 @@ REXCVAR_DEFINE_INT32(windowed_x, -1000000, "UI/Window",
 REXCVAR_DEFINE_INT32(windowed_y, -1000000, "UI/Window",
                      "The window's top edge when not fullscreen (saved when it's moved)");
 REXCVAR_DEFINE_BOOL(cheats_unlocked, false, "Cheats",
-                    "The Cheats asked for once in RECOMP SETTINGS (achievements are off while they are)");
+                    "The Cheats asked for once in RECOMP SETTINGS (achievements are off while one is on)");
 REXCVAR_DEFINE_BOOL(exclusive_fullscreen, false, "UI/Window",
                     "Fullscreen in the desktop's display mode (exclusive) rather than as a "
                     "borderless window over the desktop");
@@ -586,9 +586,9 @@ bool AnyCheatOn() {
 bool Unlocked() {
   return GetSetting("cheats_unlocked") == "true" || AnyCheatOn();
 }
-// Unlocked() for other threads (the achievements' filter runs on the one
-// unlocking): kept by the menus' thread, each frame and on each change.
-std::atomic<bool> g_cheatsUnlocked{false};
+// AnyCheatOn() for other threads (the achievements' one): kept by the menus'
+// thread, each frame and on each change.
+std::atomic<bool> g_cheatOn{false};
 
 int32_t GetInt(std::string_view name) {
   return std::atoi(GetSetting(name).c_str());
@@ -830,7 +830,7 @@ void SetSetting(const char* name, const std::string& text) {
     return;
   }
   rex::cvar::SetFlagByName(name, text);
-  g_cheatsUnlocked.store(Unlocked(), std::memory_order_relaxed);
+  g_cheatOn.store(AnyCheatOn(), std::memory_order_relaxed);
 }
 
 void SetValue(const Setting& setting, uint32_t value) {
@@ -1787,7 +1787,7 @@ std::vector<ng2::panel::Row> PanelRows(const Page& page, bool inGame = false) {
                   u"Every setting on this page back to its default."});
   if (page.page == kCheatsPage && !inGame) {  // (locked again on the title only)
     rows.push_back({ng2::panel::RowKind::kButton, u"Lock Cheats", {},
-                    u"Every cheat off and locked again: achievements back on."});
+                    u"Every cheat off, and this page locked again."});
   }
   return rows;
 }
@@ -1836,7 +1836,7 @@ void ShowCheatsQuestion(bool focused) {
   float shade = focused ? 1.0f : 0.5f;
   texts.push_back({kTitleLayout.left, kTitleLayout.top, u"Do you want to use cheats?", shade});
   float y = kTitleLayout.top + kTitleLayout.pitch;
-  for (std::u16string& line : ng2::panel::Wrap(u"Achievements are turned off while cheats are unlocked.", 40)) {
+  for (std::u16string& line : ng2::panel::Wrap(u"Achievements are turned off while a cheat is on.", 40)) {
     texts.push_back({kTitleLayout.left, y, std::move(line), shade * 0.8f});
     y += 0.75f * kTitleLayout.pitch;
   }
@@ -2026,7 +2026,7 @@ constexpr float kValueLeft = 770.0f, kValueCenter = 916.0f;
 // The Achievements page (achievements.h), after Unleashed Recompiled's
 // list: each with its icon (greyed while locked), its name and unlock date,
 // its description under them; the unlocked first, the latest first. The
-// count under the list, and that cheats keep them off while unlocked.
+// count under the list, and that a cheat keeps them off while on.
 ng2::panel::State g_achievementsState;
 ng2::panel::Layout AchievementsLayout(bool inGame) {
   ng2::panel::Layout layout = inGame ? kInGameLayout : kTitleLayout;
@@ -2105,8 +2105,8 @@ void ShowAchievements(bool focused, uint32_t layer) {
     std::string total = fmt::format("{} / {} unlocked", ach::UnlockedCount(), ach::Total());
     float shade = focused ? 0.8f : 0.5f;
     texts.push_back({layout.left, layout.noteY - 12.0f, std::u16string(total.begin(), total.end()), shade, 0x18});
-    if (Unlocked()) {
-      texts.push_back({layout.left, layout.noteY + 12.0f, u"Off while cheats are unlocked.", shade, 0x18});
+    if (AnyCheatOn()) {
+      texts.push_back({layout.left, layout.noteY + 12.0f, u"Off while a cheat is on.", shade, 0x18});
     }
   }
   ng2::achievements::SetPageIcons(std::move(icons));
@@ -2605,14 +2605,14 @@ REX_HOOK_RAW(sub_836D0E90) {
   }
 }
 
-bool ng2::recomp_settings::CheatsUnlocked() {
-  return g_cheatsUnlocked.load(std::memory_order_relaxed);
+bool ng2::recomp_settings::CheatOn() {
+  return g_cheatOn.load(std::memory_order_relaxed);
 }
 
 // Each frame (perf_overlay.cpp): a key's fullscreen choice, and a window
 // position once it's been still for a second, written to the settings.
 void ng2::recomp_settings::WindowFrame() {
-  g_cheatsUnlocked.store(Unlocked(), std::memory_order_relaxed);
+  g_cheatOn.store(AnyCheatOn(), std::memory_order_relaxed);
   // The Controls' settings changed outside our menus (the game's own
   // Controller Settings): saved, once for all of them.
   if (g_controlsToSave && !g_open && !g_inGameOurs && !g_configPath.empty()) {

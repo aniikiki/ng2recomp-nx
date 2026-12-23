@@ -28,8 +28,8 @@ void ApplyWindowAtStart();
 // saved.
 void WindowFrame();
 
-// Cheats unlocked (RECOMP SETTINGS asked "Do you want to use cheats?" and
-// Yes was chosen, or a cheat is on): achievements are off while they are.
-bool CheatsUnlocked();
+// A cheat is on (not only the page unlocked): no achievements are earned
+// meanwhile (achievements.cpp). From any thread.
+bool CheatOn();
 
 }  // namespace ng2::recomp_settings
