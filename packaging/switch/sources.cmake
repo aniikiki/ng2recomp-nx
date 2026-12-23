@@ -14,5 +14,89 @@ set(NG2_FILES
     gpu/win_display.cpp gpu/menu_label.cpp gpu/prompts.cpp
     high_fps/high_fps.cpp high_fps/input_120hz.cpp high_fps/camera_120hz.cpp high_fps/state_bridge.cpp
     base_resolution.cpp aspect.cpp frame_wait.cpp storage_prompt.cpp game_fixes.cpp gameplay.cpp menu_mouse.cpp
-    extras.cpp mods.cpp camera.cpp cheats.cpp screen_shake.cpp)
+    extras.cpp mods.cpp camera.cpp cheats.cpp screen_shake.cpp dlc.cpp perf_overlay.cpp)
 list(TRANSFORM NG2_FILES PREPEND "${NG2}/src/")
+list(APPEND NG2_FILES "${NG2}/packaging/switch/settings.cpp")
+
+# A release number can span many local builds. Match the Switch capture to
+# the Docker baseline using their shared inputs, without rebuilding the PPC
+# partitions or embedding filenames from either build directory.
+set(probe "${NG2}/packaging/switch/calibration.cpp")
+list(APPEND NG2_FILES "${probe}")
+file(GLOB_RECURSE probe_headers CONFIGURE_DEPENDS "${NG2}/src/*.h" "${NG2}/src/*.hpp"
+     "${NG2}/src/gpu/shaders/*.hlsl" "${NG2}/packaging/switch/*.h")
+file(GLOB probe_scripts CONFIGURE_DEPENDS "${NG2}/packaging/switch/*.patch" "${NG2}/packaging/switch/*.cmake")
+set(probe_inputs ${NG2_FILES} ${probe_headers} ${probe_scripts} "${NG2}/packaging/switch/main.cpp"
+    "${NG2}/packaging/switch/platform.cpp" "${NG2}/packaging/switch/CMakeLists.txt"
+    "${NG2}/packaging/switch/host/smoke.cmake" "${NG2}/packaging/switch/visibility.py"
+    "${NG2}/packaging/switch/VERSION" "${NG2}/packaging/ng2-pipelines-seed.bin")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${probe_inputs})
+set(probe_hashes "")
+foreach(input IN LISTS probe_inputs)
+    file(SHA256 "${input}" digest)
+    string(APPEND probe_hashes "${digest}")
+endforeach()
+string(SHA256 probe_id "${probe_hashes}")
+string(SUBSTRING "${probe_id}" 0 16 probe_id)
+set_property(SOURCE "${probe}" APPEND PROPERTY COMPILE_DEFINITIONS NG2_PERF_ID="${probe_id}")
+
+# The desktop package installs this file next to its executable. Embed the
+# same key list in the NRO and the Docker executable for clean SD installs.
+set(seed "${NG2}/packaging/ng2-pipelines-seed.bin")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${seed}")
+file(READ "${seed}" seed_data HEX)
+string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," seed_data "${seed_data}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/pipeline_seed.cpp.in"
+    "#include <cstdint>\nextern const uint8_t kNxPipelineSeed[] = {${seed_data}};\n"
+    "extern const uint32_t kNxPipelineSeedSize = sizeof(kNxPipelineSeed);\n")
+configure_file("${CMAKE_CURRENT_BINARY_DIR}/pipeline_seed.cpp.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/pipeline_seed.cpp" COPYONLY)
+list(APPEND NG2_FILES "${CMAKE_CURRENT_BINARY_DIR}/pipeline_seed.cpp")
+
+# Keep strict PPC floating-point flags. Spend the extra optimization time
+# only on the renderer and partitions sampled frequently in the TU3 opening.
+set_property(SOURCE "${NG2}/src/gpu/video.cpp" "${NG2}/src/gpu/video_draw_worker.cpp"
+    "${NG2}/src/gpu/d3d_hooks.cpp" APPEND PROPERTY COMPILE_OPTIONS -O3)
+set(partition_map "${GUEST}/codegen.partition.json")
+if(EXISTS "${partition_map}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${partition_map}")
+    set(visibility_parts)
+    foreach(fn 837F11C8 837F1918)
+        file(STRINGS "${partition_map}" line REGEX "\"${fn}\" *: *[0-9]+")
+        string(REGEX REPLACE ".*: *([0-9]+).*" "\\1" part "${line}")
+        list(APPEND visibility_parts "${GUEST}/ng2_recomp.${part}.cpp")
+    endforeach()
+    set(visibility "${CMAKE_CURRENT_BINARY_DIR}/visibility.cpp")
+    add_custom_command(OUTPUT "${visibility}"
+        COMMAND python3 "${CMAKE_CURRENT_LIST_DIR}/visibility.py" "${visibility}" ${visibility_parts}
+        DEPENDS "${CMAKE_CURRENT_LIST_DIR}/visibility.py" ${visibility_parts} VERBATIM)
+    list(APPEND NG2_FILES "${visibility}")
+    set_property(SOURCE "${visibility}" APPEND PROPERTY COMPILE_OPTIONS -O3)
+    set(hot_routines
+        # Render thread, including stage visibility and D3D state updates.
+        837F11C8 837F1918 82346E38 837EC778 822F09D8 837DFD98 83762290 837F22B8
+        837687A8 83759978 837E3EC8 83760C60 837EC688 837E4278 822F07C8 837F1120
+        8232C2B8 823280B0 837E4618 8233F768 8233F5E0 837F3668 83761008 837EDC80
+        83760980 837548F0 822F6160
+        # Animation, mixing and common runtime routines on the other cores.
+        8377ACE0 8377C5E0 83978168 8380A9E8 8397A0A0 82346840 8380A4A8 83793FC0
+        83977FE8 8380B2F0 83793D48 8377A908 83809E98 83781F58 8377EAC8 8377DD58)
+    list(JOIN hot_routines "|" hot_pattern)
+    file(STRINGS "${partition_map}" hot_entries REGEX "\"(${hot_pattern})\" *: *[0-9]+")
+    set(hot_sources)
+    foreach(entry IN LISTS hot_entries)
+        string(REGEX REPLACE ".*: *([0-9]+).*" "\\1" partition "${entry}")
+        list(APPEND hot_sources "${GUEST}/ng2_recomp.${partition}.cpp")
+    endforeach()
+    if(hot_sources)
+        list(REMOVE_DUPLICATES hot_sources)
+        set_property(SOURCE ${hot_sources} APPEND PROPERTY COMPILE_OPTIONS -O3)
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            # GCC can't reuse the -O1 PCH at -O3 on AArch64. Still include
+            # the Switch definitions before the generated code.
+            set_property(SOURCE ${hot_sources} PROPERTY SKIP_PRECOMPILE_HEADERS ON)
+            set_property(SOURCE ${hot_sources} APPEND PROPERTY COMPILE_OPTIONS
+                "-include${NG2}/packaging/switch/ppc.h")
+        endif()
+    endif()
+endif()

@@ -62,6 +62,9 @@
 
 #include "aspect.h"
 #include "gpu/guest.h"
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+#include "packaging/switch/diagnostics.h"
+#endif
 
 REXCVAR_DEFINE_BOOL(cheat_infinite_health, false, "Cheats", "The player takes no damage");
 REXCVAR_DEFINE_BOOL(cheat_infinite_ninpo, false, "Cheats", "Casting ninpo doesn't spend it");
@@ -125,7 +128,7 @@ REX_HOOK_RAW(sub_82412508) {
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
   // Compare the victim's live segments around the original damage routine.
   // An attack animation or a blocked blow alone cannot satisfy the combat test.
-  const bool measure = player && byPlayer && !oneHit && target && target != player &&
+  const bool measure = ng2::nx::perfEnabled && player && byPlayer && !oneHit && target && target != player &&
                        ng2::guest::Virtual(target)[kPlayerIndex] == 0xFF;
   const uint32_t before = measure ? RemainingSegments(target) : 0;
 #endif

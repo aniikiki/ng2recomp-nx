@@ -44,6 +44,18 @@
 #include "video.h"
 #include "win_display.h"
 #include "../high_fps/high_fps.h"
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+#include "packaging/switch/diagnostics.h"
+
+// TU3 XGOffsetBaseTextureAddress. Keep the guest's relocation intact and
+// pass only the resulting descriptor to the renderer while loading.
+REX_EXTERN(__imp__sub_83882878);
+REX_HOOK_RAW(sub_83882878) {
+  const uint32_t tex = ctx.r3.u32;
+  __imp__sub_83882878(ctx, base);
+  if (ng2::nx::PreparingChapter()) ng2::video::OnTextureRelocated(tex);
+}
+#endif
 
 namespace {
 
@@ -58,14 +70,15 @@ std::chrono::steady_clock::time_point g_lastReport = std::chrono::steady_clock::
 
 // NG2_D3D_STATS=1: log D3D call counts once a second.
 bool StatsEnabled() {
-#ifdef __SWITCH__
-  return true;  // Diagnostic NRO logs draw and swap progress once per second.
-#endif
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  return ng2::nx::perfEnabled;
+#else
   static const bool enabled = [] {
     const char* v = std::getenv("NG2_D3D_STATS");
     return v && v[0] == '1';
   }();
   return enabled;
+#endif
 }
 
 void ReportStats() {
@@ -85,6 +98,10 @@ void ReportStats() {
 // back chain, where each function saves its LR 8 bytes below its caller's
 // frame). Finds what draws a picture the 2D pass doesn't.
 void LogDrawStack(PPCContext& ctx, const char* kind) {
+#ifdef __SWITCH__
+  // Desktop-only stack tracing should never poll environment settings on NX.
+  return;
+#endif
   static const bool on = std::getenv("NG2_DRAW_STACKS") != nullptr;
   // NG2_TRACE_STACKS=1: the chain goes on each draw's trace line too.
   static const bool traced = std::getenv("NG2_TRACE_STACKS") != nullptr;
@@ -127,7 +144,7 @@ void LogDrawStack(PPCContext& ctx, const char* kind) {
 // DrawVertices(dev, prim type, start vertex, vertex count)
 REX_EXTERN(__imp__sub_83761EA8);
 REX_HOOK_RAW(sub_83761EA8) {
-  g_counters.draws++;
+  if (StatsEnabled()) g_counters.draws++;
   LogDrawStack(ctx, "vertices");
   uint32_t device = ctx.r3.u32, primitive = ctx.r4.u32, start = ctx.r5.u32, count = ctx.r6.u32;
   __imp__sub_83761EA8(ctx, base);
@@ -139,7 +156,7 @@ REX_HOOK_RAW(sub_83761EA8) {
 // DrawIndexedVertices(dev, prim type, base vertex, start index, index count)
 REX_EXTERN(__imp__sub_83762290);
 REX_HOOK_RAW(sub_83762290) {
-  g_counters.draws++;
+  if (StatsEnabled()) g_counters.draws++;
   LogDrawStack(ctx, "indexed");
   uint32_t device = ctx.r3.u32, primitive = ctx.r4.u32, baseVertex = ctx.r5.u32;
   uint32_t startIndex = ctx.r6.u32, count = ctx.r7.u32;
@@ -152,7 +169,7 @@ REX_HOOK_RAW(sub_83762290) {
 // BeginVertices(dev, prim type, vertex count, stride) -> vertex data
 REX_EXTERN(__imp__sub_837614D8);
 REX_HOOK_RAW(sub_837614D8) {
-  g_counters.draws++;
+  if (StatsEnabled()) g_counters.draws++;
   LogDrawStack(ctx, "begin");
   uint32_t device = ctx.r3.u32, primitive = ctx.r4.u32, count = ctx.r5.u32, stride = ctx.r6.u32;
   __imp__sub_837614D8(ctx, base);
@@ -165,7 +182,7 @@ REX_HOOK_RAW(sub_837614D8) {
 // count, index format, stride, &indices, [stack] &vertices)
 REX_EXTERN(__imp__sub_83761978);
 REX_HOOK_RAW(sub_83761978) {
-  g_counters.draws++;
+  if (StatsEnabled()) g_counters.draws++;
   LogDrawStack(ctx, "begin-indexed");
   uint32_t device = ctx.r3.u32, primitive = ctx.r4.u32, baseVertex = ctx.r5.u32;
   uint32_t vertexCount = ctx.r6.u32, indexCount = ctx.r7.u32, indexFormat = ctx.r8.u32;
@@ -203,7 +220,7 @@ REX_HOOK_RAW(sub_83760B50) {
 // Clear(dev, count, rects, flags, color, f1 z, stencil)
 REX_EXTERN(__imp__sub_8375E2E0);
 REX_HOOK_RAW(sub_8375E2E0) {
-  g_counters.clears++;
+  if (StatsEnabled()) g_counters.clears++;
   // The float takes r8's slot, so stencil comes in r9.
   uint32_t device = ctx.r3.u32, count = ctx.r4.u32, rects = ctx.r5.u32, flags = ctx.r6.u32;
   uint32_t color = ctx.r7.u32, stencil = ctx.r9.u32;
@@ -244,7 +261,7 @@ REX_HOOK_RAW(sub_83762CF8) {
   if (ng2::video::ResolvesSkipped()) {
     return;
   }
-  g_counters.resolves++;
+  if (StatsEnabled()) g_counters.resolves++;
   uint32_t device = ctx.r3.u32, flags = ctx.r4.u32, rect = ctx.r5.u32, texture = ctx.r6.u32;
   uint32_t point = ctx.r7.u32, clearColor = ctx.r10.u32;
   float clearZ = float(ctx.f1.f64);
@@ -384,7 +401,7 @@ REX_EXTERN(__imp__sub_8376AA48);
 REX_HOOK_RAW(sub_8376AA48) {
   constexpr uint32_t kKeepAlive = 0x8376E0C4;
   static std::atomic<int64_t> lastGameSwapNs{0};
-  g_counters.swaps++;
+  if (StatsEnabled()) g_counters.swaps++;
   uint32_t device = ctx.r3.u32, frontBuffer = ctx.r4.u32;
   int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now().time_since_epoch())
@@ -503,11 +520,14 @@ static void NoteBarrierWait(std::chrono::steady_clock::duration waited) {
 // sound runs dry (#39). NG2_AUDIO_ONE_THREAD=1: one worker does the passes.
 REX_EXTERN(__imp__sub_83774040);
 REX_HOOK_RAW(sub_83774040) {
-  static const bool one = [] {
-    const char* v = std::getenv("NG2_AUDIO_ONE_THREAD");
-    return v && v[0] == '1';
-  }();
   uint8_t* mask = ng2::guest::Virtual(ctx.r4.u32 + 2);
+  const char* overrideWorkers = std::getenv("NG2_AUDIO_ONE_THREAD");
+  bool one = overrideWorkers && overrideWorkers[0] == '1';
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  // TU3's two workers spin against one another on every mix pass. Leave
+  // the other two application cores available for game and rendering work.
+  if (!overrideWorkers && *mask == 0x30) one = true;
+#endif
   REXLOG_INFO("audio: XAudio2 processor mask {:#04x}{}", *mask,
               one ? ", one worker instead (NG2_AUDIO_ONE_THREAD)" : "");
   if (one) {
@@ -636,11 +656,15 @@ REX_HOOK_RAW(sub_83774800) {
   const auto spin_start = std::chrono::steady_clock::now();
   std::chrono::steady_clock::time_point slow_since{};
   const auto slow = [&] { return slow_since != std::chrono::steady_clock::time_point{}; };
+  const auto reportSlow = [&] {
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+    if (!ng2::nx::perfEnabled) return;
+#endif
+    if (slow()) NoteBarrierWait(std::chrono::steady_clock::now() - slow_since);
+  };
   for (uint32_t spins = 0;; spins++) {
     if (load(cpu) == 0) {
-      if (slow()) {
-        NoteBarrierWait(std::chrono::steady_clock::now() - slow_since);
-      }
+      reportSlow();
       return;  // completed
     }
     // (for the clearer, an expected byte still clear: what it waits on)
@@ -661,9 +685,7 @@ REX_HOOK_RAW(sub_83774800) {
           }
         }
         store(cpu, 0);
-        if (slow()) {
-          NoteBarrierWait(std::chrono::steady_clock::now() - slow_since);
-        }
+        reportSlow();
         return;
       }
     }

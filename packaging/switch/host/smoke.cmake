@@ -44,7 +44,7 @@ target_include_directories(ng2_smoke PRIVATE "${NG2}" "${GUEST}" "${NG2}/src" "$
 target_link_libraries(ng2_smoke PRIVATE ng2_test_ppc rex::runtime plume zstd)
 target_compile_options(ng2_smoke PRIVATE -ffp-contract=off -fno-strict-aliasing)
 file(STRINGS "${CMAKE_CURRENT_LIST_DIR}/../VERSION" NG2_NX_VERSION LIMIT_COUNT 1)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/../VERSION")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${NG2}/packaging/switch/VERSION")
 target_compile_definitions(ng2_smoke PRIVATE NG2_NX_SMOKE=1 NG2_VERSION="${NG2_NX_VERSION}")
 rexglue_configure_target(ng2_smoke)
 set_source_files_properties(../main.cpp "${REXGLUE_SHARE_DIR}/rex_app.cpp" PROPERTIES

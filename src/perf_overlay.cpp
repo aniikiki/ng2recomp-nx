@@ -32,6 +32,9 @@
 #include "high_fps/high_fps.h"
 #include "overlay.h"
 #include "recomp_settings.h"
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+#include "packaging/switch/diagnostics.h"
+#endif
 
 REXCVAR_DEFINE_BOOL(show_fps, false, "Video",
                     "Show the frame rate and frame time in the top left corner");
@@ -370,6 +373,9 @@ void ng2::overlay::SetPanel(std::vector<Text> texts, uint32_t layer, bool queued
 REX_EXTERN(__imp__sub_822F0EF8);
 REX_HOOK_RAW(sub_822F0EF8) {
   __imp__sub_822F0EF8(ctx, base);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  if (ng2::nx::perfEnabled) ng2::nx::ObserveLogicFrame();
+#else
   ng2::video::MarkFrameStart();
   CheatsFrame();
   ng2::controls::Frame();
@@ -411,8 +417,10 @@ REX_HOOK_RAW(sub_822F0EF8) {
     }
   }
   g_last = now;
+#endif
   g_frameNumber.fetch_add(1, std::memory_order_relaxed);
   VersionFrame(ctx, base);
+#if !defined(__SWITCH__) && !defined(NG2_NX_SMOKE)
   if (ng2::achievements::Frame()) {
     // (a menu sound, as the game's menus play them: sub_8242AFC0(number),
     // f1 the float at 0x8206EE68)
@@ -426,12 +434,35 @@ REX_HOOK_RAW(sub_822F0EF8) {
     __imp__sub_8242AFC0(ctx, base);
     ctx = saved;
   }
+#endif
   PanelFrame(ctx, base, false);
+#if !defined(__SWITCH__) && !defined(NG2_NX_SMOKE)
   PanelFrame(ctx, base, false, g_toastPanel);
+#endif
   // Everywhere, over everything (NGB's counter).
+  static uint64_t lastPictures = 0;
   if (!REXCVAR_GET(show_fps) || (!g_item && !MakeItem(ctx, base))) {
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+    if (g_last != std::chrono::steady_clock::time_point()) {
+      g_last = {};
+      g_seconds = 0.0;
+      g_frames = 0;
+      g_shown.clear();
+    }
+#endif
     return;
   }
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  // The visible counter uses its own clock. No frame timer when it is hidden.
+  const auto now = std::chrono::steady_clock::now();
+  if (g_last == std::chrono::steady_clock::time_point()) {
+    lastPictures = ng2::nx::DisplayedFrames();
+  } else {
+    g_seconds += std::chrono::duration<double>(now - g_last).count();
+    ++g_frames;
+  }
+  g_last = now;
+#endif
   // Averaged over half a second, so it can be read.
   if (g_seconds >= 0.5 || g_shown.empty()) {
     double logicFps = (g_frames && g_seconds > 0.0) ? double(g_frames) / g_seconds : 0.0;
@@ -439,7 +470,12 @@ REX_HOOK_RAW(sub_822F0EF8) {
     // With the sub-frames of 120 FPS and Variable, the pictures shown, and
     // the game's own frame rate after them: "120 FPS (60)".
     bool pictureRate = false;
-    static uint64_t lastPictures = 0;
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+    // Count successful, non-keep-alive presents, just like the Switch log.
+    uint64_t pictures = ng2::nx::DisplayedFrames();
+    uint64_t delta = pictures - lastPictures;
+    frameTime = delta ? g_seconds / double(delta) : 0.0;
+#else
     uint64_t pictures = ng2::video::PicturesPresented();
     bool havePictures = lastPictures && pictures > lastPictures && g_seconds > 0.0;
     bool highFps = ng2::high_fps::IsActive();
@@ -447,6 +483,7 @@ REX_HOOK_RAW(sub_822F0EF8) {
       frameTime = g_seconds / double(pictures - lastPictures);
       pictureRate = true;
     }
+#endif
     lastPictures = pictures;
     std::string text = frameTime <= 0.0 ? std::string("-- FPS")
                        : pictureRate && logicFps > 0.0

@@ -36,9 +36,18 @@ static bool LookupAlpha(uint64_t key, std::vector<uint8_t>& code) {
 #endif
 #include "aspect.h"
 #include "camera.h"
+#include "dlc.h"
+#include "diagnostics.h"
+#include "settings.h"
 #include "gpu/native_gpu.h"
 #include "gpu/video.h"
 #include "guest_addrs.h"
+
+#ifdef __SWITCH__
+// Without a registered value, the SDK defaults to writing rex_profile.log.
+REXCVAR_DEFINE_BOOL(switch_profile_report, false, "Diagnostics",
+                    "Enable SDK reports when perf.flag is present at launch");
+#endif
 
 namespace {
 class Ng2Switch final : public rex::ReXApp {
@@ -59,24 +68,31 @@ class Ng2Switch final : public rex::ReXApp {
     paths.user_data_root = root / "userdata";
     paths.cache_root = paths.user_data_root / "cache";
     std::error_code ec;
+    ng2::nx::perfEnabled = std::filesystem::is_regular_file(root / "perf.flag", ec);
+    // Leave room for one whole Chapter 1 capture in the same sequential log.
+    if (ng2::nx::perfEnabled) rex::cvar::SetFlagByName("log_max_file_size_mb", "16");
     std::filesystem::create_directories(paths.cache_root, ec);
     ng2::video::SetPipelineListPath(paths.cache_root / "ng2-pipelines.bin");
     ng2::video::SetAppContext(&app_context());
   }
 
   void OnPostInitLogging() override {
+    ng2::nx::LoadSettings(user_data_root());
     for (auto [key, value] : {std::pair{"protect_zero", "false"}, {"net_bind_loopback", "true"},
                               {"input_xbox_layout", "false"}, {"frame_rate_mode", "0"}, {"render_scale", "1"},
-                              {"antialiasing", "1"}, {"anisotropic_filtering", "0"},
+                              {"antialiasing", "1"}, {"anisotropic_filtering", "0"}, {"async_pipelines", "false"},
                               {"vsync", "true"}, {"present_mode", "1"}, {"frame_pacing", "1"}}) {
       rex::cvar::SetFlagByName(key, value);
     }
 #ifdef NG2_NX_SMOKE
     REXLOG_INFO("NG2 NX M4 - Linux smoke test, TU3, Vulkan, 960x540, 60 Hz, v" NG2_VERSION);
 #else
+    rex::cvar::SetFlagByName("switch_profile_report", ng2::nx::perfEnabled ? "true" : "false");
     REXLOG_INFO("NG2 NX M4 - TU3, deko3d, 960x540, 60 Hz, v" NG2_VERSION);
     plume::SetDeko3DLogCallback([](const char* line) { REXLOG_INFO("deko3d: {}", line); });
 #endif
+    if (ng2::nx::perfEnabled)
+      REXLOG_INFO("NG2 NX perf.flag enabled format=2 budget_ns=33333333");
   }
 
   void OnPreSetup(rex::RuntimeConfig& config) override {
@@ -110,6 +126,11 @@ class Ng2Switch final : public rex::ReXApp {
       std::_Exit(1);
     }
 #ifndef NG2_NX_SMOKE
+    // Combine consecutive barriers only when there is no intervening GPU
+    // work. Plume retains the strongest wait and all cache invalidations.
+    auto options = plume::Deko3DGetOptions();
+    options.mergeBarriers = true;
+    plume::Deko3DSetOptions(options);
     plume::Deko3DSetSwapChainSize(1280, 720);
     plume::SetDeko3DShaderCache(LookupAlpha, {});
     REXLOG_INFO("NG2 NX: {} precompiled alpha variants", g_ng2AlphaCount);
@@ -119,7 +140,12 @@ class Ng2Switch final : public rex::ReXApp {
       rex::FlushLogging();
       std::_Exit(1);
     }
+    if (ng2::nx::perfEnabled) ng2::nx::LogCalibration();
     REXLOG_INFO("NG2 NX: renderer ready");
+  }
+
+  void OnPreLaunchModule() override {
+    ng2::dlc::InstallPackages(runtime()->kernel_state(), game_data_root(), user_data_root());
   }
 
   void OnPostLaunchModule(rex::system::XThread*) override {

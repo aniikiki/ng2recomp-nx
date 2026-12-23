@@ -24,6 +24,8 @@
 #endif
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
 #endif
 
 #include <rex/graphics/xenos.h>
@@ -33,6 +35,12 @@
 #include <rex/types.h>
 
 #include "gpu/guest.h"
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+#include "packaging/switch/diagnostics.h"
+#endif
+#ifdef NG2_NX_SMOKE
+#include "packaging/switch/host/cpu_trace.h"
+#endif
 #include "high_fps/high_fps.h"
 #include "high_fps/state_bridge.h"
 
@@ -143,7 +151,7 @@ struct DrawWorker {
 
   // The game's render thread's side.
   std::mutex producer;
-  std::vector<uint8_t> record;
+  size_t recordStart = 0;  // offset in localQueue, valid across reallocations
   std::vector<uint8_t> localQueue;  // batched records awaiting flush to queue
   uint64_t localCount = 0;          // number of records in localQueue
   // Dirty 64B-block masks (MSB-first, from sub_83767A10) for 0x780..0x2780.
@@ -187,6 +195,15 @@ struct DrawWorker {
 // on it.
 DrawWorker& g_worker = *new DrawWorker;
 
+// TU3 also reuses non-bone streams as soon as Swap returns. On Switch the
+// worker can run in parallel with the producer within a pass, but must
+// finish reading those streams before the next pass starts.
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+constexpr bool kFinishCurrentSwap = true;
+#else
+constexpr bool kFinishCurrentSwap = false;
+#endif
+
 bool DrawWorkerEnabled() {
   static const int overrideMode = [] {
     const char* v = std::getenv("NG2_DRAW_WORKER");
@@ -198,7 +215,7 @@ bool DrawWorkerEnabled() {
   if (overrideMode >= 0) {
     return overrideMode != 0;
   }
-  return ng2::high_fps::Enabled();
+  return kFinishCurrentSwap || ng2::high_fps::Enabled();
 }
 
 uint32_t AllocGuest(uint32_t size) {
@@ -235,11 +252,11 @@ void TrimExtraStagingHalf(std::vector<StagingChunk>& chunks) {
   }
 }
 
-void Put(const void* data, size_t bytes) {
-  auto& r = g_worker.record;
-  size_t at = r.size();
-  r.resize(at + bytes);
-  std::memcpy(r.data() + at, data, bytes);
+inline void Put(const void* data, size_t bytes) {
+  if (!bytes) return;
+  auto& r = g_worker.localQueue;
+  const auto* src = static_cast<const uint8_t*>(data);
+  r.insert(r.end(), src, src + bytes);
 }
 template <class T>
 void Put(const T& value) {
@@ -255,6 +272,11 @@ inline bool BlockEqual64(const uint8_t* a, const uint8_t* b) {
       _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + 32)),
       _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 32)));
   return _mm256_testz_si256(_mm256_or_si256(x0, x1), _mm256_or_si256(x0, x1)) != 0;
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+  auto diff = [&](size_t off) { return veorq_u8(vld1q_u8(a + off), vld1q_u8(b + off)); };
+  auto lo = vorrq_u8(diff(0), diff(16));
+  auto hi = vorrq_u8(diff(32), diff(48));
+  return vmaxvq_u32(vreinterpretq_u32_u8(vorrq_u8(lo, hi))) == 0;
 #else
   uint64_t diff = 0;
   for (uint32_t i = 0; i < 8; i++) {
@@ -270,7 +292,7 @@ inline bool BlockEqual64(const uint8_t* a, const uint8_t* b) {
 // Starts a record: its header, then the device's changed blocks.
 void BeginRecord(Rec type, uint32_t device) {
   auto& w = g_worker;
-  w.record.clear();
+  w.recordStart = w.localQueue.size();
   Put(RecHeader{type, 0});
   bool fullConsts = w.dirtyConstsFull.exchange(false, std::memory_order_relaxed);
   if (device != w.device) {
@@ -289,7 +311,7 @@ void BeginRecord(Rec type, uint32_t device) {
   if (forceFullScan) {
     fullConsts = true;
   }
-  size_t countAt = w.record.size();
+  size_t countAt = w.localQueue.size();
   Put(uint32_t(0));
   uint32_t count = 0;
   const uint8_t* dev = guest::Virtual(device);
@@ -299,7 +321,7 @@ void BeginRecord(Rec type, uint32_t device) {
     }
     std::memcpy(w.shadow + off, dev + off, kBlock);
     Put(off);
-    Put(dev + off, kBlock);
+    Put(w.shadow + off, kBlock);
     count++;
   };
 
@@ -338,7 +360,7 @@ void BeginRecord(Rec type, uint32_t device) {
     checkBlock(off);
   }
 
-  std::memcpy(w.record.data() + countAt, &count, 4);
+  std::memcpy(w.localQueue.data() + countAt, &count, 4);
 }
 
 // The surfaces' objects, after the delta of draws, clears and resolves.
@@ -472,9 +494,8 @@ void FlushLocalQueue() {
 // Hands the record to the worker (batched locally to avoid per-draw mutex traffic).
 void SendRecord(bool flushNow = false) {
   auto& w = g_worker;
-  uint32_t bytes = uint32_t(w.record.size());
-  std::memcpy(w.record.data() + offsetof(RecHeader, bytes), &bytes, 4);
-  w.localQueue.insert(w.localQueue.end(), w.record.begin(), w.record.end());
+  uint32_t bytes = uint32_t(w.localQueue.size() - w.recordStart);
+  std::memcpy(w.localQueue.data() + w.recordStart + offsetof(RecHeader, bytes), &bytes, 4);
   w.localCount++;
   if (flushNow || w.localCount >= 64 || w.localQueue.size() >= 65536) {
     FlushLocalQueue();
@@ -489,7 +510,8 @@ void FlushInline() {
     return;
   }
   w.inl.pending = false;
-  w.record.swap(w.inl.record);
+  w.recordStart = w.localQueue.size();
+  Put(w.inl.record.data(), w.inl.record.size());
   Put(guest::Virtual(w.inl.vertexData), w.inl.vertexBytes);
   if (w.inl.indexBytes) {
     Put(guest::Virtual(w.inl.indexData), w.inl.indexBytes);
@@ -549,6 +571,9 @@ void PutDrawCopies(uint32_t device, bool indexed) {
 // Records Vertex Fetch Slot 94's bound physical range on the producer thread
 // so OnSwap can snapshot bone palettes before concurrent sub-frame writes.
 void NoteBonePaletteFetch(uint32_t device) {
+  // With the producer waiting at Swap, FinishGuestMemory takes the
+  // snapshot directly. Avoid another copy into the record and queue.
+  if constexpr (kFinishCurrentSwap) return;
   auto& w = g_worker;
   uint32_t word0 = guest::Load32(device + 0x480 + 94 * 8);
   uint32_t word1 = guest::Load32(device + 0x480 + 94 * 8 + 4);
@@ -590,7 +615,10 @@ void BeginInline(uint32_t device, const InlineArgs& args, uint32_t vertexData,
   PutSurfaces(device);
   Put(args);
   PutDrawCopies(device, false);
-  w.inl.record.swap(w.record);
+  // Only inline records span calls. Keep their unfinished bytes out of any
+  // batch that a GPU step may flush while waiting for the vertices.
+  w.inl.record.assign(w.localQueue.begin() + w.recordStart, w.localQueue.end());
+  w.localQueue.resize(w.recordStart);
   w.inl.pending = true;
   w.inl.thread = std::this_thread::get_id();
   w.inl.vertexData = vertexData, w.inl.vertexBytes = args.vertexBytes;
@@ -827,6 +855,12 @@ void Replay(const uint8_t* p) {
       SwapArgs a;
       std::memcpy(&a, at, sizeof(a));
       at += sizeof(a);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+      if (nx::perfEnabled) {
+        std::memcpy(&nx::workerSwap, at, sizeof(nx::workerSwap));
+        at += sizeof(nx::workerSwap);
+      }
+#endif
       uint32_t spanCount = 0;
       std::memcpy(&spanCount, at, 4);
       at += 4;
@@ -1062,7 +1096,7 @@ void OnLogicFrameBegin() {
     return;
   }
   FlushInline();
-  g_worker.record.clear();
+  g_worker.recordStart = g_worker.localQueue.size();
   Put(RecHeader{Rec::kLogicFrame, 0});
   SendRecord();
 }
@@ -1104,6 +1138,10 @@ VfrPresentTelemetry GetVfrPresentTelemetry() {
 }
 
 void OnSwap(uint32_t device, uint32_t frontBuffer, bool keepAlive) {
+#ifdef NG2_NX_SMOKE
+  static ng2::nx::CpuTrace trace("producer.csv");
+  if (!keepAlive) trace.Swap();
+#endif
   const bool activeHighFps = ng2::high_fps::IsActive();
   const bool inSubFramePass =
       activeHighFps && ng2::high_fps::CurrentPhase() != ng2::high_fps::Phase::kDisabled;
@@ -1120,6 +1158,9 @@ void OnSwap(uint32_t device, uint32_t frontBuffer, bool keepAlive) {
     std::unique_lock lock(g_worker.producer);
     if (!Recording()) {
       lock.unlock();
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+      if (nx::perfEnabled) nx::workerSwap = nx::CaptureSwap(SteadyNs(), false);
+#endif
       RunSwap(device, frontBuffer, isFirstPass, advanceLogicFrame, false, keepAlive);
       if (activeHighFps) {
         if (vfrFrame) {
@@ -1143,6 +1184,9 @@ void OnSwap(uint32_t device, uint32_t frontBuffer, bool keepAlive) {
     }
     BeginRecord(Rec::kSwap, device);
     Put(a);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+    if (nx::perfEnabled) Put(nx::CaptureSwap(SteadyNs(), true));
+#endif
     // Snapshot every Vertex Fetch Slot 94 range touched during this pass into
     // Rec::kSwap while still under producer lock, before the next sub-frame
     // pass overwrites 0x83C105D8[slot] in place.
@@ -1164,9 +1208,7 @@ void OnSwap(uint32_t device, uint32_t frontBuffer, bool keepAlive) {
     g_worker.swapsQueued.fetch_add(1, std::memory_order_release);
     SendRecord(true);
     g_worker.lastSwapRecord = g_worker.queued.load(std::memory_order_relaxed);
-    // Slot 94 bones are safely isolated in Rec::kSwap, so WaitForWorker only
-    // bounds the queue to one pass ahead of DrawWorker.
-    swaps = previous;
+    swaps = kFinishCurrentSwap ? g_worker.lastSwapRecord : previous;
     estSwapNs = g_worker.avgSwapWorkNs.load(std::memory_order_acquire);
   }
   WaitForWorker(swaps);

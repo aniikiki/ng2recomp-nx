@@ -30,6 +30,9 @@ endif()
 
 if(TARGET ng2_ppc)
     include(sources.cmake)
+    # Allow GCC to vectorize variable-length index swaps with a scalar tail.
+    set_property(SOURCE "${NG2}/src/gpu/video.cpp" "${NG2}/src/gpu/video_draw_worker.cpp"
+        APPEND PROPERTY COMPILE_OPTIONS -fvect-cost-model=dynamic)
     add_executable(ng2-startup main.cpp platform.cpp "${CMAKE_CURRENT_BINARY_DIR}/camera_records.cpp" ${NG2_FILES}
         "${NX_ROOT}/shaders/ng2_cache.cpp" "${NX_ROOT}/shaders/ng2_cache.S")
     target_include_directories(ng2-startup PRIVATE "${NG2}" "${GUEST}" "${NG2}/src" "${NG2}/src/gpu"

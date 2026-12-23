@@ -131,7 +131,7 @@ REX_HOOK_RAW(sub_822F2E38) {
   __imp__sub_822F2E38(ctx, base);
   ng2::video::NoteInputRead();
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
-  const uint32_t pad = *Virtual(kPadIndex);
+  const uint32_t pad = ng2::nx::perfEnabled ? *Virtual(kPadIndex) : 4;
   ng2::nx::ObserveFrame(playing, menu, ng2::gameplay::InCutscene(), EventId(),
                         pad < 4 ? Load32(kPadPressed + pad * 0x44) : 0);
 #endif

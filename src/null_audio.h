@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <memory>
 #include <thread>
 
@@ -49,6 +50,11 @@ class NullAudioDriver : public rex::audio::AudioDriver {
 
   void Run() {
     auto next = std::chrono::steady_clock::now();
+#ifdef NG2_NX_SMOKE
+    const char* meter = std::getenv("NG2_NX_AUDIO_STATS");
+    const bool measure = meter && *meter == '1';
+    unsigned ticks = 0, consumed = 0;
+#endif
     while (running_) {
       next += kFramePeriod;
       std::this_thread::sleep_until(next);
@@ -58,6 +64,16 @@ class NullAudioDriver : public rex::audio::AudioDriver {
       if (queued > 0) {
         semaphore_->Release(1, nullptr);
       }
+#ifdef NG2_NX_SMOKE
+      if (measure) {
+        consumed += queued > 0;
+        if (++ticks == 938) {
+          REXLOG_INFO("NG2 NX audio blocks={} empty={} queued={}", consumed, ticks - consumed,
+                      queued_.load());
+          ticks = consumed = 0;
+        }
+      }
+#endif
     }
   }
 

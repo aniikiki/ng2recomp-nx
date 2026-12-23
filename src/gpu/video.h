@@ -59,6 +59,9 @@ void OnResolve(uint32_t device, uint32_t flags, uint32_t sourceRect, uint32_t de
 // A CPU-written guest texture unlocked (D3D generic resource unlock): checked on its next draw
 // instead of waiting for kTextureRecheckFrames (#218).
 void OnTextureUnlock(uint32_t address);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+void OnTextureRelocated(uint32_t object);
+#endif
 void OnSwap(uint32_t device, uint32_t frontBuffer, bool keepAlive);
 // Whether a frame is presented before the D3D library's Swap (Input Latency Low, Lowest) or after it.
 bool PresentsBeforeSwapWait();

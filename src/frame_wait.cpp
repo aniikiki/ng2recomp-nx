@@ -73,11 +73,22 @@
 #include "high_fps/camera_120hz.h"
 #include "high_fps/high_fps.h"
 #include "high_fps/state_bridge.h"
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+#include "packaging/switch/diagnostics.h"
+#endif
 
 namespace {
 
 // Time spent in each kind of wait (NG2_PROFILE: ng2::video::TakeWaitTimes).
 std::atomic<int64_t> g_waitNs[int(ng2::video::WaitKind::kCount)];
+
+inline bool CollectWaits() {
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  return ng2::nx::perfEnabled;
+#else
+  return true;
+#endif
+}
 
 // One step of a spin; a new wait (a gap since the last step) starts over.
 void Backoff(ng2::video::WaitKind kind) {
@@ -87,7 +98,7 @@ void Backoff(ng2::video::WaitKind kind) {
   auto now = clock::now();
   if (now - last > std::chrono::microseconds(500)) {
     spins = 0;
-  } else {
+  } else if (CollectWaits()) {
     g_waitNs[int(kind)].fetch_add(
         std::chrono::duration_cast<std::chrono::nanoseconds>(now - last).count(), std::memory_order_relaxed);
   }
@@ -118,7 +129,7 @@ void Backoff(ng2::video::WaitKind kind) {
 }  // namespace
 
 void ng2::video::NoteWait(WaitKind kind, int64_t ns) {
-  g_waitNs[int(kind)].fetch_add(ns, std::memory_order_relaxed);
+  if (CollectWaits()) g_waitNs[int(kind)].fetch_add(ns, std::memory_order_relaxed);
 }
 
 void ng2::video::TakeWaitTimes(int64_t* ns) {
@@ -648,6 +659,12 @@ REX_HOOK_RAW(sub_83834818) {
     const char* v = std::getenv("NG2_KEEP_MM_PROTECT");
     return v && v[0] == '1';
   }();
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  if (!keepAll && ng2::video::IsNativeRenderer() &&
+      ng2::nx::ReuseRenderRing(uint32_t(ctx.lr), ctx.r3.u32, ctx.r4.u32, ctx.r5.u32)) {
+    return;
+  }
+#else
   if (!keepAll && ng2::high_fps::IsActive() && ng2::video::IsNativeRenderer()) {
     const uint32_t lr = uint32_t(ctx.lr);
     const uint32_t prot = ctx.r5.u32;
@@ -681,6 +698,7 @@ REX_HOOK_RAW(sub_83834818) {
       }
     }
   }
+#endif
   __imp__sub_83834818(ctx, base);
 }
 
