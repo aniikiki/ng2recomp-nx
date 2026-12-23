@@ -20,9 +20,17 @@ SD 卡/
         └── disc/
             ├── default.xex
             ├── default.xexp
+            ├── dlc/           （可选，放原始 DLC 包）
             └── …其余原盘文件
 ```
 
 **更新时只需替换 NRO**，保留 `disc/` 和 `userdata/`。发布包不含游戏原盘或更新文件。
+
+## 帧率显示与 DLC
+
+- 主菜单选 **Recomp Settings**，按 **A** 切换 **Show FPS**，按 **B** 返回。游戏中按 **−** 打开暂停菜单，再按 **Y** 也能进入。开关保存在 `userdata/switch.toml`，左上角显示 FPS 和平均帧时间。
+- 详细性能日志默认关闭。排查卡顿时，在 `ng2-startup.nro` 旁新建空文件 `/switch/ng2-runtime/perf.flag`，重新启动游戏。日志写入同目录下的 `logs/`。删除该文件并重启即可关闭，不影响 **Show FPS**。
+- 采集一次可复用的第一章数据时，从新游戏开始，完整播放开场，首战打中敌人后继续约 30 秒再正常退出。保留这次的 `logs/ng2_*.log`，用于[后续 CPU 优化推算](packaging/switch/README.md#reusing-one-switch-capture)。
+- 把自备的任务模式和服装原包放进 `disc/dlc/`，也可以保留 `544307D5/00000002/` 子目录。首次启动会自动安装到 `userdata/`。安装后主菜单可选 **Missions**，新游戏选完难度后可选服装。
 
 项目代码采用 [GPL-3.0-or-later](LICENSE)，第三方组件遵循[各自的许可](THIRD_PARTY.md)。本项目与 Koei Tecmo 及 Team NINJA 无关联。
