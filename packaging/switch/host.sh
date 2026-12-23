@@ -4,6 +4,9 @@ cd "$(dirname "$0")/../.."
 export CC=clang-19 CXX=clang++-19
 export PATH=/usr/lib/llvm-19/bin:$PATH
 root=$PWD/out/nx
+mkdir -p "$root"
+"$CXX" -std=c++20 -O1 -I. packaging/switch/snapshot_test.cpp -Wl,--wrap=memcpy -o "$root/snapshot_test"
+"$root/snapshot_test"
 jobs=${JOBS:-4}
 smoke=OFF
 if [[ ${1:-} == smoke ]]; then smoke=ON; fi

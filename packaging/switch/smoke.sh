@@ -9,8 +9,8 @@ test -s out/nx/shaders/default.img && test -s generated/default/sources.cmake ||
 }
 out=out/nx/smoke/$(date +%Y%m%d-%H%M%S)
 seconds=${1:-100}
-if [[ $seconds == chapter ]]; then
-    export NG2_NX_TEST=chapter
+if [[ $seconds == chapter || $seconds == mission || $seconds == opening ]]; then
+    export NG2_NX_TEST=$seconds
     seconds=${2:-3600}
 fi
 mkdir -p out/nx/smoke
@@ -19,6 +19,8 @@ echo "Test directory: $PWD/$out"
 docker run --rm --network none -v "$PWD:/work" -w /work -e JOBS="${JOBS:-4}" \
     -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory \
     -e GIT_CONFIG_VALUE_0=/work/thirdparty/rexglue-sdk \
-    -e NG2_PAD_SCRIPT -e NG2_SHOTS -e LP_NUM_THREADS -e NG2_NX_TEST -e NG2_SKIP_CUTSCENES ng2-nx:smoke \
+    -e NG2_PAD_SCRIPT -e NG2_SHOTS -e LP_NUM_THREADS -e NG2_NX_TEST -e NG2_SKIP_CUTSCENES \
+    -e NG2_NX_CHECK_LATE -e NG2_KEEP_MM_PROTECT -e NG2_DRAW_WORKER -e NG2_PROFILE -e NG2_NX_PERF \
+    -e NG2_NX_VERIFY_STATIC -e NG2_NX_AUDIO_STATS -e NG2_AUDIO_ONE_THREAD ng2-nx:smoke \
     bash -ec 'bash packaging/switch/host.sh smoke
               bash packaging/switch/host/run-smoke.sh "$1" "$2"' inner "$seconds" "$out"

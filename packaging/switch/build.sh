@@ -28,8 +28,19 @@ run_ng2_build switch bash -ec '
     bash packaging/switch/target.sh ng2-startup
     g++ -std=c++17 -O2 -I. packaging/switch/shadow_test.cpp -o out/nx/shadow_test
     out/nx/shadow_test
-    g++ -std=c++17 -O2 packaging/switch/frame_stats_test.cpp -o out/nx/frame_stats_test
+    g++ -std=c++17 -O2 packaging/switch/resolve_read_test.cpp -o out/nx/resolve_read_test
+    out/nx/resolve_read_test
+    g++ -std=c++17 -O2 packaging/switch/render_rings_test.cpp -o out/nx/render_rings_test
+    out/nx/render_rings_test
+    g++ -std=c++17 -O2 packaging/switch/steady_use_test.cpp -o out/nx/steady_use_test
+    out/nx/steady_use_test
+    g++ -std=c++20 -O2 packaging/switch/texture_schedule_test.cpp -o out/nx/texture_schedule_test
+    out/nx/texture_schedule_test
+    g++ -std=c++20 -O2 packaging/switch/frame_stats_test.cpp -o out/nx/frame_stats_test
     out/nx/frame_stats_test
+    python3 packaging/switch/fps_test.py
+    python3 packaging/switch/calibrate_test.py
+    python3 packaging/switch/wait_test.py
     python3 packaging/switch/verify.py
 ' 2>&1 | tee out/nx/logs/target-build.log
 bash packaging/switch/stage.sh
