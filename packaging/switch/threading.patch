@@ -1,0 +1,230 @@
+diff --git a/sdk/src/core/threading_posix.cpp b/sdk/src/core/threading_posix.cpp
+index 81d8883..382ad1b 100644
+--- a/sdk/src/core/threading_posix.cpp
++++ b/sdk/src/core/threading_posix.cpp
+@@ -383,6 +383,30 @@ class PosixConditionBase {
+   virtual ~PosixConditionBase() = default;
+   virtual bool Signal() = 0;
+
++  // NG2 (ReXGlue f11370af): a semaphore permit belongs to an existing
++  // waiter before a worker finishing early can come back for another.
++  // The ticket lives on the waiter's stack, including across alertable slices.
++  struct Ticket {
++    PosixConditionBase* queue = nullptr;
++    Ticket() = default;
++    Ticket(const Ticket&) = delete;
++    Ticket& operator=(const Ticket&) = delete;
++    ~Ticket() { Cancel(); }
++
++    void Cancel() {
++      if (!queue) return;
++      auto* owner = queue;
++      std::unique_lock<std::mutex> lock(owner->mutex_);
++      owner->dequeue_locked(*this);
++      const auto waiters = owner->cond_waiters_;
++      lock.unlock();
++      // A timeout, failed signal or APC may have freed a reserved permit.
++      owner->WakeWaiters(waiters);
++      owner->NotifyMulti();
++    }
++  };
++  virtual void Reserve(Ticket&) {}
++
+   // Wake points of the WaitMultiple calls currently parked on this handle.
+   void RegisterMulti(WakePoint* wp) {
+     std::lock_guard<std::mutex> lock(multi_mutex_);
+@@ -420,10 +444,13 @@ class PosixConditionBase {
+   // `interrupt` (optional): an alertable wait passes the flag "a user callback is queued for me"; the wait
+   // then returns kTimeout early (the caller dispatches the callback and decides what to do next).
+   WaitResult Wait(std::chrono::milliseconds timeout,
+-                  const std::atomic<bool>* interrupt = nullptr) {
++                  const std::atomic<bool>* interrupt = nullptr, Ticket* pending = nullptr) {
++    // Construct before the lock so cancellation can safely reacquire it.
++    Ticket local;
++    Ticket& ticket = pending ? *pending : local;
+     bool executed;
+-    auto predicate = [this, interrupt] {
+-      return this->signaled() || (interrupt && interrupt->load(std::memory_order_acquire));
++    auto predicate = [this, interrupt, &ticket] {
++      return signaled_for(ticket) || (interrupt && interrupt->load(std::memory_order_acquire));
+     };
+ #if defined(__SWITCH__)
+     // The timeout includes acquiring the internal lock. lock() ignored it, and a
+@@ -459,7 +486,10 @@ class PosixConditionBase {
+ #endif
+     if (predicate()) {
+       executed = true;
++    } else if (timeout == std::chrono::milliseconds::zero()) {
++      return WaitResult::kTimeout;
+     } else {
++      if (!ticket.queue) enqueue_locked(ticket);
+       // thread_signal_skip_idle: counted while blocked (under mutex_, which the wait releases only once this thread
+       // is queued on the condition), so a signaller that changes the state under the same mutex sees every thread
+       // its notify could wake. A thread that arrives later finds the state already changed and does not block.
+@@ -478,9 +508,10 @@ class PosixConditionBase {
+       --cond_waiters_;
+     }
+     if (executed) {
+-      if (interrupt && !signaled()) {
++      if (interrupt && !signaled_for(ticket)) {
+         return WaitResult::kTimeout;  // interrupted by a queued user callback
+       }
++      if (ticket.queue) dequeue_locked(ticket);
+       post_execution();
+       return WaitResult::kSuccess;
+     } else {
+@@ -682,6 +713,9 @@ class PosixConditionBase {
+  protected:
+   inline virtual bool signaled() const = 0;
+   inline virtual void post_execution() = 0;
++  virtual void enqueue_locked(Ticket&) {}
++  virtual void dequeue_locked(Ticket&) {}
++  virtual bool signaled_for(const Ticket&) const { return signaled(); }
+   // thread_signal_skip_idle: the notify of a state change, given the waiter count read under mutex_ together with
+   // that change. Without a waiter there is nothing to wake and the syscall is skipped (counted for the profiler).
+   void WakeWaiters(uint32_t waiters) {
+@@ -752,6 +786,11 @@ class PosixCondition<Semaphore> : public PosixConditionBase {
+   PosixCondition(uint32_t initial_count, uint32_t maximum_count)
+       : count_(initial_count), maximum_count_(maximum_count) {}
+
++  void Reserve(Ticket& ticket) override {
++    std::lock_guard<std::mutex> lock(mutex_);
++    enqueue_locked(ticket);
++  }
++
+   bool Signal() override { return Release(1, nullptr); }
+
+   bool Release(uint32_t release_count, int* out_previous_count) {
+@@ -771,7 +810,21 @@ class PosixCondition<Semaphore> : public PosixConditionBase {
+   }
+
+  private:
+-  inline bool signaled() const override { return count_ > 0; }
++  // WaitMultiple and polls may only take permits not owed to queued waits.
++  inline bool signaled() const override { return count_ > tickets_.size(); }
++  bool signaled_for(const Ticket& ticket) const override {
++    if (!ticket.queue) return signaled();
++    const auto end = tickets_.begin() + std::min<size_t>(count_, tickets_.size());
++    return std::find(tickets_.begin(), end, &ticket) != end;
++  }
++  void enqueue_locked(Ticket& ticket) override {
++    tickets_.push_back(&ticket);
++    ticket.queue = this;
++  }
++  void dequeue_locked(Ticket& ticket) override {
++    tickets_.erase(std::find(tickets_.begin(), tickets_.end(), &ticket));
++    ticket.queue = nullptr;
++  }
+   inline void post_execution() override {
+     count_--;
+     // Called by the waiter under mutex_ (it has left the count already): other waiters re-check the count.
+@@ -779,6 +832,8 @@ class PosixCondition<Semaphore> : public PosixConditionBase {
+   }
+   uint32_t count_;
+   const uint32_t maximum_count_;
++  // Reuse capacity across frames instead of allocating one node per wait.
++  std::vector<const Ticket*> tickets_;
+ };
+
+ template <>
+@@ -2096,27 +2151,22 @@ PosixConditionHandle<Event>::PosixConditionHandle(bool manual_reset, bool initia
+ template <>
+ PosixConditionHandle<Thread>::PosixConditionHandle(pthread_t thread) : handle_(thread) {}
+
+-WaitResult Wait(WaitHandle* wait_handle, bool is_alertable, std::chrono::milliseconds timeout) {
+-  auto posix_wait_handle = dynamic_cast<PosixWaitHandle*>(wait_handle);
+-  if (posix_wait_handle == nullptr) {
+-    return WaitResult::kFailed;
+-  }
+-  if (!is_alertable) {
+-    return posix_wait_handle->condition().Wait(timeout);
+-  }
+-
+-  ScopedAlertableState alertable_state_guard(true);
++static WaitResult WaitAlertable(PosixConditionBase& condition, PosixConditionBase::Ticket& ticket,
++                                std::chrono::milliseconds timeout) {
+   auto deadline = ComputeAlertableDeadline(timeout);
+   // Event-driven: a queued callback interrupts the parked Wait() (flag + InterruptWaiters).
+-  ScopedAlertWake wake(&posix_wait_handle->condition(), nullptr);
++  ScopedAlertWake wake(&condition, nullptr);
+   const std::atomic<bool>* interrupt = wake.flag();
++  if (!current_thread_condition_) Thread::GetCurrentThread();
+
+   while (true) {
+-    if (DispatchCurrentThreadUserCallback()) {
+-      return WaitResult::kUserCallback;
++    if (current_thread_condition_ &&
++        current_thread_condition_->pending_user_callbacks_flag()->load(std::memory_order_acquire)) {
++      // An APC may itself wait on this semaphore.
++      ticket.Cancel();
++      if (current_thread_condition_->DispatchQueuedUserCallbacks()) return WaitResult::kUserCallback;
+     }
+-    auto result =
+-        posix_wait_handle->condition().Wait(ComputeAlertableWaitTimeout(deadline), interrupt);
++    auto result = condition.Wait(ComputeAlertableWaitTimeout(deadline), interrupt, &ticket);
+     if (result != WaitResult::kTimeout) {
+       return result;
+     }
+@@ -2130,44 +2180,44 @@ WaitResult Wait(WaitHandle* wait_handle, bool is_alertable, std::chrono::millise
+   }
+ }
+
++WaitResult Wait(WaitHandle* wait_handle, bool is_alertable, std::chrono::milliseconds timeout) {
++  auto posix_wait_handle = dynamic_cast<PosixWaitHandle*>(wait_handle);
++  if (!posix_wait_handle) return WaitResult::kFailed;
++  auto& condition = posix_wait_handle->condition();
++  if (!is_alertable) return condition.Wait(timeout);
++  PosixConditionBase::Ticket ticket;
++  ScopedAlertableState alertable_state_guard(true);
++  return WaitAlertable(condition, ticket, timeout);
++}
++
+ WaitResult SignalAndWait(WaitHandle* wait_handle_to_signal, WaitHandle* wait_handle_to_wait_on,
+                          bool is_alertable, std::chrono::milliseconds timeout) {
+-  auto result = WaitResult::kFailed;
+   auto posix_wait_handle_to_signal = dynamic_cast<PosixWaitHandle*>(wait_handle_to_signal);
+   auto posix_wait_handle_to_wait_on = dynamic_cast<PosixWaitHandle*>(wait_handle_to_wait_on);
+   if (posix_wait_handle_to_signal == nullptr || posix_wait_handle_to_wait_on == nullptr) {
+     return WaitResult::kFailed;
+   }
++  // Register before publishing readiness. The submitter can release four
++  // permits immediately, even before this worker enters Wait().
++  auto& wait_on = posix_wait_handle_to_wait_on->condition();
++  PosixConditionBase::Ticket ticket;
++  wait_on.Reserve(ticket);
+   if (!posix_wait_handle_to_signal->condition().Signal()) {
+     return WaitResult::kFailed;
+   }
+
+   if (!is_alertable) {
+-    return posix_wait_handle_to_wait_on->condition().Wait(timeout);
++    return wait_on.Wait(timeout, nullptr, &ticket);
+   }
+
+   ScopedAlertableState alertable_state_guard(true);
+-  auto deadline = ComputeAlertableDeadline(timeout);
+-  ScopedAlertWake wake(&posix_wait_handle_to_wait_on->condition(), nullptr);
+-  const std::atomic<bool>* interrupt = wake.flag();
+-  while (true) {
+-    if (DispatchCurrentThreadUserCallback()) {
+-      return WaitResult::kUserCallback;
+-    }
+-    result = posix_wait_handle_to_wait_on->condition().Wait(ComputeAlertableWaitTimeout(deadline),
+-                                                            interrupt);
+-    if (result != WaitResult::kTimeout) {
+-      return result;
+-    }
+-    if (HasAlertableTimeoutElapsed(deadline)) {
+-      return WaitResult::kTimeout;
+-    }
+-  }
++  return WaitAlertable(wait_on, ticket, timeout);
+ }
+
+ std::pair<WaitResult, size_t> WaitMultiple(WaitHandle* wait_handles[], size_t wait_handle_count,
+                                            bool wait_all, bool is_alertable,
+                                            std::chrono::milliseconds timeout) {
++  if (wait_handle_count == 1) return {Wait(wait_handles[0], is_alertable, timeout), 0};
+   // Dunwall (2026-11-12): on the stack up to 64 handles (see PosixConditionBase::WaitMultiple).
+   PosixConditionBase* inline_conditions[64];
+   std::vector<PosixConditionBase*> heap_conditions;
