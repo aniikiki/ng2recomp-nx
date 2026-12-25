@@ -50,12 +50,11 @@ xvfb-run -a -s "-screen 0 1280x720x24 -nolisten tcp -noreset" bash -eu -c '
     seconds=$2
     options=()
     if [[ ${NG2_SKIP_CUTSCENES:-0} == 1 ]]; then options+=(--skip_cutscenes=true); fi
-    timeout --kill-after=6 "$seconds" "$PWD/out/nx/host/ng2_smoke" \
+    source packaging/switch/host/launch-smoke.sh
+    ng2_launch_smoke "$out" timeout --kill-after=6 "$seconds" "$PWD/out/nx/host/ng2_smoke" \
         --user_data_root="$out/userdata" \
         "${options[@]}" \
-        --input_backend=none --log_file="$out/ng2.log" >"$out/console.log" 2>&1 &
-    game=$!
-    trap "kill $game 2>/dev/null || true" EXIT
+        --input_backend=none --log_file="$out/ng2.log"
     if [[ ${NG2_NX_TEST:-menu} =~ ^(chapter|mission|opening)$ ]]; then
         python3 packaging/switch/host/chapter-smoke.py "$out" "$game"
         kill -TERM "$game"
@@ -72,7 +71,6 @@ xvfb-run -a -s "-screen 0 1280x720x24 -nolisten tcp -noreset" bash -eu -c '
         bash packaging/switch/host/menu-smoke.sh "$out" "$game" &
         menu=$!
     fi
-    start=$SECONDS
     for shot in ${NG2_SHOTS:-5 10 15 20 25 30 35 40 45 50 55 60 65 70 75 80 85 90 95}; do
         if (( shot >= seconds )); then break; fi
         while (( SECONDS - start < shot )); do
@@ -93,7 +91,7 @@ xvfb-run -a -s "-screen 0 1280x720x24 -nolisten tcp -noreset" bash -eu -c '
     grep -F "NG2 NX: first present" "$out"/ng2*.log
     if [[ -e "$out/perf.flag" ]]; then
         grep -qF "NG2 NX peak seq=" "$out"/ng2*.log
-    elif grep -Eh "NG2 NX (perf[.]flag|calibration |columns |samples |FPS |intervals |peak |waits |deko totals |textures |pipelines |shadow storage )|d3d: [0-9]+ swaps|video: hitch " "$out"/ng2*.log; then
+    elif grep -Eh "NG2 NX (perf[.]flag|calibration |columns |samples |FPS |intervals |peak |waits |deko totals |textures |pipelines? |gpu |tail |shadow storage )|d3d: [0-9]+ swaps|video: hitch " "$out"/ng2*.log; then
         echo "Unexpected profiling output without perf.flag" >&2
         exit 1
     fi
