@@ -24,6 +24,7 @@ e9df578781355d9a25e1c0adba8fbb859333456a  game_files/default.xexp" | sha1sum --c
 ' 2>&1 | tee out/nx/logs/host-build.log
 run_ng2_build switch bash -ec '
     python3 packaging/switch/shaders.py
+    python3 packaging/switch/shaders_test.py
     python3 packaging/switch/cache.py
     bash packaging/switch/target.sh ng2-startup
     g++ -std=c++17 -O2 -I. packaging/switch/shadow_test.cpp -o out/nx/shadow_test
@@ -38,8 +39,16 @@ run_ng2_build switch bash -ec '
     out/nx/texture_schedule_test
     g++ -std=c++20 -O2 packaging/switch/frame_stats_test.cpp -o out/nx/frame_stats_test
     out/nx/frame_stats_test
+    g++ -std=c++20 -O2 packaging/switch/frame_pipeline_test.cpp -o out/nx/frame_pipeline_test
+    out/nx/frame_pipeline_test
+    g++ -std=c++20 -O2 packaging/switch/mission_reads_test.cpp -o out/nx/mission_reads_test
+    out/nx/mission_reads_test
+    g++ -std=c++20 -O2 -ffp-contract=off -pthread packaging/switch/native_test.cpp -o out/nx/native_test
+    out/nx/native_test
+    python3 packaging/switch/native_vmx_test.py
     python3 packaging/switch/fps_test.py
     python3 packaging/switch/calibrate_test.py
+    python3 packaging/switch/mission09_test.py
     python3 packaging/switch/wait_test.py
     python3 packaging/switch/verify.py
 ' 2>&1 | tee out/nx/logs/target-build.log

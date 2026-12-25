@@ -118,15 +118,28 @@ def press(button, ms=340):
     start = len(log())
     with (out / "pad").open("a") as pad:
         pad.write(f"{button}:{ms}\n")
-    return wait(fr'pad: t=\d+ ms "{button}:{ms}"', start, 12).end()
+    return wait(fr'pad: t=\d+ ms "{re.escape(button)}:{ms}"', start, 12).end()
+
+
+def face(button, guest, ms=340):
+    # Input names on the left are Switch labels. Check the first new TU3
+    # edge so a pair cannot pass by emitting a stray single button first.
+    start = press(button, ms)
+    edge = wait(r"NG2 NX: guest face=([0-9A-F]+)", start, 8)
+    if int(edge[1], 16) != guest:
+        raise RuntimeError(f"Switch {button} produced {edge[1]}, expected {guest:02X}")
+    return start
 
 
 def attack(name):
     start = len(log())
     for _ in range(25):
-        for button in ("x", "x", "y"):
-            press(button, 390)
-            time.sleep(0.55)
+        for button, mask in (("y", 0x40), ("y", 0x40), ("x", 0x80)):
+            edge = face(button, mask, 390)
+            # Slow software frames can span the entire gap between two
+            # presses of Y. Require a neutral player sample after the hold.
+            time.sleep(0.45)
+            wait(r"player stage=\d+ .*? pad=00000000", max(edge, len(log())), 10)
         match = re.compile(hit).search(log(), start)
         if match and int(match[2]) > int(match[3]):
             shot(name)
@@ -134,7 +147,36 @@ def attack(name):
     raise RuntimeError(f"no player damage to an enemy during {name}")
 
 
+def inspect_controls():
+    # Exercise both menu actions on a weapon. Keep these extra menu frames
+    # out of uninterrupted calibration runs.
+    wait("hud=true menu=true", press("start", 410))
+    frames(75)
+    shot("inventory")
+    for button, mask, page in (("y", 0x40, "details"), ("x", 0x80, "techniques")):
+        face(button, mask)
+        frames(48)
+        shot(page)
+        face("b", 0x20)
+        frames(40)
+    wait(live, face("b", 0x20))
+    wait("hud=true menu=true", press("back", 410))
+    frames(42)
+    face("a", 0x10)
+    frames(58)
+    shot("manual")
+    press("down")
+    frames(40)
+    shot("manual-camera")
+    face("b", 0x20)
+    frames(38)
+    wait(live, face("b", 0x20))
+    frames(6)
+
+
 def mission():
+    number = int(os.environ.get("NG2_NX_MISSION", "1"))
+    expected = {1: 62, 9: 61}[number]
     if not mission_installed:
         raise RuntimeError("Mission Mode package missing from disc/dlc or failed to install")
     for i in (1, 2):
@@ -144,6 +186,13 @@ def mission():
     wait("hud=false menu=true", press("a"))
     frames(150)
     shot("mission")
+    if number == 9:
+        # Four columns. Select 09 via the actual DLC table, not a stage override.
+        for _ in range(2):
+            press("down", 140)
+            time.sleep(0.8)
+        frames(36)
+        shot("mission-selected")
     press("a")
     frames(180)
     press("right")
@@ -155,9 +204,9 @@ def mission():
     for _ in range(6):
         press("a")
         time.sleep(2)
-        if "scenario 62 entry FFFF" in log()[start:]:
+        if f"scenario {expected} entry FFFF" in log()[start:]:
             break
-    scenario = wait("NG2 NX: scenario 62 entry FFFF", start)
+    scenario = wait(f"NG2 NX: scenario {expected} entry FFFF", start)
     wait("hud=false menu=true", scenario.end())
     frames(300)
     for _ in range(10):
@@ -166,15 +215,80 @@ def mission():
         press("a")
         time.sleep(3)
     ready = wait(live, scenario.end())
-    wait(player, ready.end())
-    frames(40)
+    spawn = wait(player, ready.end())
+    # The first d3d report after spawn can include the entire preceding
+    # black transition. Wait for 40 intervals actually reported as gameplay
+    # before taking the arena screenshot. Keep every report for validation.
+    deadline = time.monotonic() + 90
+    while True:
+        intervals = re.findall(r"NG2 NX FPS scene=gameplay [^\n]*?\bintervals=(\d+)\b",
+                               log()[spawn.end():])
+        if sum(map(int, intervals)) >= 40:
+            break
+        if time.monotonic() > deadline:
+            raise TimeoutError("fewer than 40 gameplay intervals after spawn")
+        time.sleep(0.2)
     shot("mission-fight")
+    if number == 9:
+        if spawn[1] != "83":
+            raise RuntimeError(f"unexpected Mission 09 arena: {spawn.group()}")
+
+        def current_pos():
+            p = re.findall(player, log()[ready.end():])[-1]
+            return int(p[1]), float(p[3]), float(p[5])
+
+        def hold(key, ms):
+            press(key, ms)
+            time.sleep(ms / 1000 + 0.12)
+
+        # Reach the middle of the arena via the controller. The length of a
+        # dodge in wall time varies with the speed of the software renderer.
+        for i in range(15):
+            hp, x, z = current_pos()
+            print("route", i, hp, x, z, flush=True)
+            if x < -172:
+                break
+            if i in (5, 10):
+                shot(f"dash-{i}")
+            key = "lup" if i > 3 else "lup+lright"
+            hold(key + "+lt", 1300)
+            hold(key + "+b", 1550)
+            hold(key, 1800)
+        shot("approach")
+        print("approach", current_pos(), flush=True)
+        for rep in range(8):
+            if rep % 2:
+                hold("rright@75", 1850)
+            for button in ("lup+y", "y", "x", "lup+b", "lup+x", "y", "x", "y", "x"):
+                hold(button, 420)
+                time.sleep(0.12)
+            frames(36)
+            shot(f"attack-{rep}")
+            combat = log()[ready.end():]
+            hits = sum(int(a) > int(b) for _, a, b in re.findall(hit, combat))
+            print("combat", current_pos(), hits, flush=True)
+            if hits >= 5 and rep >= 6:
+                break
+            if current_pos()[1] > -168:
+                hold("lup", 3300)
+        if not hits:
+            raise RuntimeError("no damage in arena")
+        frames(90)
+        shot("mission-finish")
+        print(f"Mission 09 stage 83, {hits} damaging hits", flush=True)
     wait(r"NG2 NX FPS scene=gameplay .*?sampled_resolves=[1-9]", ready.end())
-    if "scenario jump" in log():
+    text = log()
+    if "scenario jump" in text:
         raise RuntimeError("unexpected stage override")
+    comparisons = ""
+    if (number == 9 and os.environ.get("NG2_NX_VERIFY_STATIC") == "1"
+            and os.environ.get("NG2_NX_NATIVE", "1") != "0"):
+        from native_checks import check_native
+        comparisons = check_native(text, full_scan=os.environ.get("NG2_FULL_RECORD_SCAN") == "1",
+                                   mission09=True)
     (out / "mission-result").write_text(
-        f"PASS TU3 Mission 01 via title menu, scenario 62, {len(screens)} distinct screenshots\n"
-        + check_intervals(log()))
+        f"PASS TU3 Mission {number:02} via title menu, scenario {expected}, {len(screens)} distinct screenshots\n"
+        + check_intervals(text) + comparisons)
 
 
 wait(r"XEX patch applied successfully: .*new version: 0\.0\.3\.4")
@@ -194,13 +308,15 @@ row = int(wait(r"NG2 NX: Recomp Settings row (\d+)")[1])
 wait(f"NG2 NX: title draw, cursor {row}", press("up"))
 time.sleep(0.8)
 shot("recomp")
-wait("NG2 NX: title settings opened", press("a"))
+wait("NG2 NX: title settings opened", face("a", 0x10))
 time.sleep(0.8)
 shot("fps-off")
+face("x", 0x80)
+face("y", 0x40)
 wait("NG2 NX: show_fps=true", press("a"))
 time.sleep(1.2)
 shot("fps-on")
-wait("NG2 NX: settings closed", press("b"))
+wait("NG2 NX: settings closed", face("b", 0x20))
 time.sleep(0.7)
 wait("NG2 NX: title draw, cursor 0", press("down"))
 time.sleep(0.8)
@@ -276,15 +392,17 @@ frames(12)
 wait("hud=true menu=true cutscene=false", press("back", 410))
 frames(32)
 shot("options")
-wait("NG2 NX: pause settings opened", press("y", 450))
+wait("NG2 NX: pause settings opened", face("x", 0x80, 450))
 frames(6)
 shot("pause-settings")
 wait("NG2 NX: show_fps=false", press("a", 450))
+time.sleep(0.55)
 frames(6)
 shot("pause-off")
 wait("NG2 NX: show_fps=true", press("a", 450))
 frames(6)
 wait("NG2 NX: settings closed", press("b", 450))
+time.sleep(0.55)
 frames(6)
 resumed = wait(live, press("b", 410))
 wait(player, resumed.end())
@@ -292,6 +410,11 @@ shot("resume")
 second = attack("combat-after-menu")
 frames(48)
 shot("continued")
+for button, mask in (("b", 0x10), ("a", 0x20), ("y+b", 0x50), ("x+a", 0xA0)):
+    face(button, mask, 450)
+    time.sleep(0.9)
+if os.environ.get("NG2_NX_VERIFY_PAD") == "1":
+    inspect_controls()
 text = log()
 alias_checks = sum(int(n) for n in re.findall(
     r"NG2 NX FPS scene=cutscene .*?resolve_aliases=(\d+)", text))
@@ -324,11 +447,14 @@ if os.environ.get("NG2_NX_VERIFY_STATIC") == "1":
         if not counts or "NG2 NX stale " in text:
             raise RuntimeError(f"missing or failed {kind} reuse checks")
         reuse_result += f"At least {counts[-1]} {kind} reuse checks passed\n"
-    for address in ("837F11C8", "837F1918"):
-        calls = re.findall(rf"NG2 NX verified visibility {address} calls=(\d+)", text)
-        if not calls or "NG2 NX visibility mismatch" in text:
-            raise RuntimeError(f"missing or failed visibility checks for {address}")
-        reuse_result += f"Compared visibility outputs through {max(map(int, calls))} calls to {address}\n"
+    if os.environ.get("NG2_NX_NATIVE", "1") != "0":
+        for address in ("837F11C8", "837F1918"):
+            calls = re.findall(rf"NG2 NX verified visibility {address} calls=(\d+)", text)
+            if not calls or "NG2 NX visibility mismatch" in text:
+                raise RuntimeError(f"missing or failed visibility checks for {address}")
+            reuse_result += f"Compared visibility outputs through {max(map(int, calls))} calls to {address}\n"
+        from native_checks import check_native
+        reuse_result += check_native(text, full_scan=os.environ.get("NG2_FULL_RECORD_SCAN") == "1")
 if (out / "userdata/switch.toml").read_text().strip() != "show_fps = true":
     raise RuntimeError("FPS setting was not saved")
 sample_checks = 0
@@ -362,7 +488,8 @@ summary = (f"PASS TU3 New Game / chapter 1, skip_cutscenes={skip}\n"
            f"{ring_reuses} gameplay ring transitions saved\n"
            f"{late_result}"
            f"{reuse_result}"
-           f"Stick movement {move:.3f} on stage {origin[1]}, X and Y seen by guest\n"
+           f"Stick movement {move:.3f} on stage {origin[1]}\n"
+           "Verified Switch A/B/X/Y in menus and play, Y+B Wind Run and X+A Ninpo edges\n"
            f"Before menu: {first}\nAfter menu: {second}\n"
            f"{len(screens)} distinct 1280x720 screenshots, 48+ swaps after the recorded post-menu hit\n")
 (out / "chapter-result").write_text(summary)
