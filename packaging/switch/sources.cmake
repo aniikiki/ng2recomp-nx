@@ -14,7 +14,7 @@ set(NG2_FILES
     gpu/win_display.cpp gpu/menu_label.cpp gpu/prompts.cpp
     high_fps/high_fps.cpp high_fps/input_120hz.cpp high_fps/camera_120hz.cpp high_fps/state_bridge.cpp
     base_resolution.cpp aspect.cpp frame_wait.cpp storage_prompt.cpp game_fixes.cpp gameplay.cpp menu_mouse.cpp
-    extras.cpp mods.cpp camera.cpp cheats.cpp screen_shake.cpp dlc.cpp perf_overlay.cpp)
+    extras.cpp mods.cpp camera.cpp cheats.cpp screen_shake.cpp dlc.cpp perf_overlay.cpp rebind.cpp)
 list(TRANSFORM NG2_FILES PREPEND "${NG2}/src/")
 list(APPEND NG2_FILES "${NG2}/packaging/switch/settings.cpp")
 

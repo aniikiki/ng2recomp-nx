@@ -414,14 +414,30 @@ bool TransformQuad(uint32_t vertices, uint32_t stride, Squeeze s, bool allowRepr
     return true;
   }
   Anchor a = ItemAnchor((x0 + x1) * 0.5f, (y0 + y1) * 0.5f, allowReproject);
-  const bool shifted = a.projected && (a.dx != 0.0f || a.dy != 0.0f);
-  if (!s.active() && !shifted) {
+  float dx = a.projected ? a.dx : 0.0f;
+  float dy = a.projected ? a.dy : 0.0f;
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  // The inventory's button diamond in TU3 uses separate quads for the
+  // glyphs and their localized captions. Move Equip/Use to the right and
+  // Exit to the bottom. The menu's A/B letters already match the pad.
+  if (g_drawBucket == 49 && stride == 24) {
+    auto at = [&](float x, float y, float w, float h) {
+      return std::abs(x0 - x) < 0.5f && std::abs(y0 - y) < 0.5f &&
+             std::abs(x1 - x - w) < 0.5f && std::abs(y1 - y - h) < 0.5f;
+    };
+    if (at(1054, 568, 59, 59)) dx = 39, dy = -39;
+    if (at(1093, 529, 59, 59)) dx = -39, dy = 39;
+    if (at(977, 591, 140, 40)) dx = 42, dy = -38;
+    if (at(1019, 553, 140, 40)) dx = -42, dy = 38;
+  }
+#endif
+  if (!s.active() && dx == 0.0f && dy == 0.0f) {
     return false;
   }
   for (uint32_t i = 0; i < 4; i++) {
     uint32_t at = vertices + i * stride;
-    float x = LoadFloat(at) + (a.projected ? a.dx : 0.0f);
-    float y = LoadFloat(at + 4) + (a.projected ? a.dy : 0.0f);
+    float x = LoadFloat(at) + dx;
+    float y = LoadFloat(at + 4) + dy;
     if (s.active()) {
       if (a.projected) {
         x = a.cx + (x - a.cx) * kx;
@@ -440,7 +456,11 @@ bool TransformQuad(uint32_t vertices, uint32_t stride, Squeeze s, bool allowRepr
 template <size_t MaxQuadBytes>
 void DrawQuadTransformed(PPCContext& ctx, uint8_t* base, uint32_t vertices, uint32_t stride,
                          Squeeze s, bool allowReproject, void (*draw)(PPCContext&, uint8_t*)) {
-  if (!vertices || (!s.active() && !allowReproject)) {
+  bool transform = s.active() || allowReproject;
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  transform |= g_drawBucket == 49 && stride == 24;
+#endif
+  if (!vertices || !transform) {
     draw(ctx, base);
     return;
   }

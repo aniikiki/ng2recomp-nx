@@ -33,6 +33,19 @@ constexpr int Second(int binding) {
   return binding & 0xF;
 }
 
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+// Remap normalizes the left/top buttons for menus as well as play. In
+// play the bottom/right buttons also follow their Xbox positions. Convert
+// each member of a pair before re-encoding it in canonical order.
+constexpr int SwitchSlot(int button) {
+  return button == 0 ? 1 : button == 1 ? 0 : button;
+}
+constexpr int SwitchBinding(int binding) {
+  return IsPair(binding) ? Pair(SwitchSlot(First(binding)), SwitchSlot(Second(binding)))
+                         : SwitchSlot(binding);
+}
+#endif
+
 const char16_t* Name(int action);
 // Its keys (slot 0 or 1; "": none), as the SDK names them ("Space", "LMB").
 std::string Key(int action, int slot);

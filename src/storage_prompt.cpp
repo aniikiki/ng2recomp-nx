@@ -184,6 +184,21 @@ REX_HOOK_RAW(sub_837578C8) {
     }
   }
   __imp__sub_837578C8(ctx, base);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  // The manual's Type A Ninpo caption uses literal buttons where the
+  // other lessons use actions. The right button in play is Switch A.
+  if (id == 0x4002B && ctx.r3.u32) {
+    uint8_t* s = ng2::guest::Virtual(ctx.r3.u32);
+    constexpr std::u16string_view right = u"@[pad:Rr]";
+    const uint32_t length = Length(s);
+    for (uint32_t i = 0; i + right.size() <= length; ++i) {
+      if (Matches(s + 2 * i, right)) {
+        s[2 * (i + 7) + 1] = 'd';  // @[pad:Rd]
+        break;
+      }
+    }
+  }
+#endif
   if (tag && !tag->empty() && ctx.r3.u32) {
     CutSegment(ctx.r3.u32, *tag);
   }

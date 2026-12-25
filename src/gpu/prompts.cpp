@@ -484,9 +484,9 @@ bool Apply(uint32_t width, uint32_t height, Kind kind, uint8_t* data, uint64_t b
     }
     size_t destination = c;
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
-    // The Nintendo artwork is positional. Our libnx profile maps by letter,
-    // so exchange the destinations of X/Y and B/A (four equal-sized cells).
-    if (set == Set::kNintendo && c < 4) destination = c ^ 1;
+    // Nintendo cells X/Y already show the left/top Switch buttons (Y/X).
+    // A/B keep their menu letters. rebind.cpp selects their slots in play.
+    if (set == Set::kNintendo && c >= 2 && c < 4) destination = c ^ 1;
 #endif
     const PromptCell& cell = kPromptCells[c];
     const PromptCell& target = kPromptCells[destination];

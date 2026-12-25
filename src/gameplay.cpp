@@ -19,10 +19,12 @@
 // opened by the host movie player (src/movie), so it ends at once.
 
 #include "gameplay.h"
+#include "rebind.h"
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
 #include "menu_mouse.h"
 #include "aspect.h"
 #include "packaging/switch/diagnostics.h"
+bool HudInPlay();  // extras.cpp
 #endif
 
 #include <cstdint>
@@ -110,24 +112,19 @@ bool InCutscene() {
 
 }  // namespace ng2::gameplay
 
-namespace ng2::rebind {
-void ApplyPad();  // rebind.cpp
-}
-
 // The input update, once a frame: the pads read, the scripts still to run.
 REX_EXTERN(__imp__sub_822F2E38);
 REX_HOOK_RAW(sub_822F2E38) {
   PutBack();
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
-  // Pad mapping is handled by the libnx input driver.
+  // As in controls.cpp, the HUD can be hidden while the player has control.
   ng2::menu_mouse::FrameStart();
-  const bool playing = ng2::aspect::HudShown();
+  const bool playing = ng2::aspect::HudShown() || HudInPlay();
   if (playing) ng2::menu_mouse::NoteStage(true);
   const bool menu = ng2::aspect::MenuShown();
   ng2::menu_mouse::SetMenu(!playing || menu);
-#else
-  ng2::rebind::ApplyPad();
 #endif
+  ng2::rebind::ApplyPad();
   __imp__sub_822F2E38(ctx, base);
   ng2::video::NoteInputRead();
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)

@@ -715,6 +715,14 @@ void Remap(uint32_t user, rex::input::X_INPUT_STATE& state) {
   RemapState& s = g_remap[user];
   auto& pad = state.gamepad;
   uint16_t buttons = pad.buttons;
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  // libnx and the test pad report Switch letters. Both menus and actions
+  // use the Xbox left/top slots for Switch Y/X. Keep A/B by letter here so
+  // the menu's confirm and back remain A and B, including on the title.
+  constexpr uint16_t x = kButtonBits[2], y = kButtonBits[3];
+  buttons = (buttons & ~(x | y)) | (buttons & x ? y : 0) | (buttons & y ? x : 0);
+  pad.buttons = buttons;
+#endif
   const bool inMenu = InMenuForRemap();
   {
     bool identity = g_identity.load(std::memory_order_relaxed);
@@ -927,7 +935,17 @@ void GameControllerPage() {
 }
 
 void ApplyPad() {
+  // The title menu can read buttons before a player profile is available.
+  static bool filtered = false;
+  if (!filtered) {
+    auto* runtime = rex::Runtime::instance();
+    if (auto* input = runtime ? static_cast<rex::input::InputSystem*>(runtime->input_system()) : nullptr) {
+      input->SetStateFilter(Remap);
+      filtered = true;
+    }
+  }
   uint32_t profile = Load32(kProfile);
+#if !defined(__SWITCH__) && !defined(NG2_NX_SMOKE)
   if (profile >= 0x40000000u && profile < 0xA0000000u) {
     // The game's own Controller Settings: its layout taken as these
     // settings when it changes there, or when a save with another layout
@@ -948,6 +966,7 @@ void ApplyPad() {
     g_lastProfile = profile, g_lastLayout = layout;
   }
   ApplyKeys();
+#endif
   if (profile < 0x40000000u || profile >= 0xA0000000u) {
     return;
   }
@@ -961,8 +980,16 @@ void ApplyPad() {
   uint32_t slots[kSlotCount];
   GameLayout(type, shoulders, slots);
   auto layoutBindings = LayoutBindings(type, shoulders);
+  auto bindings = layoutBindings;
   bool identity = true;
   for (int a = 0; a < kActions; a++) {
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+    // Follow both of the game's layouts. Type A gives Y quick, X strong,
+    // B jump, A projectile, Y+B Wind Run and X+A Ninpo.
+    bindings[a] = SwitchBinding(layoutBindings[a]);
+#else
+    bindings[a] = PadOf(a);
+#endif
     uint32_t buttons = 0;
     for (uint32_t i = 0; kTable[a].pad && i < kSlotCount; i++) {
       if (slots[i] != kTable[a].id) {
@@ -973,8 +1000,8 @@ void ApplyPad() {
       break;
     }
     g_gameButtons[a].store(buttons, std::memory_order_relaxed);
-    g_binding[a].store(PadOf(a), std::memory_order_relaxed);
-    identity &= !kTable[a].pad || PadOf(a) == layoutBindings[a];
+    g_binding[a].store(bindings[a], std::memory_order_relaxed);
+    identity &= !kTable[a].pad || bindings[a] == layoutBindings[a];
   }
   g_identity.store(identity, std::memory_order_relaxed);
   // The prompts' letters: each slot's, the button(s) bound to its action
@@ -990,7 +1017,7 @@ void ApplyPad() {
     int binding = kNone;
     for (int a = 0; !identity && a < kActions; a++) {
       if (kTable[a].pad && slots[slot] == kTable[a].id) {
-        binding = PadOf(a);
+        binding = bindings[a];
       }
     }
     char16_t letter = slot < 8 ? kButtonLetters[slot] : kBuiltInLetters[slot - 8][index];
@@ -1007,7 +1034,7 @@ void ApplyPad() {
     int binding = kNone;
     for (int a = 0; a < kActions; a++) {
       if (kTable[a].pad && kTable[a].id == kPictureActions[id]) {
-        binding = PadOf(a);
+        binding = bindings[a];
       }
     }
     uint32_t index = 0;
@@ -1026,14 +1053,6 @@ void ApplyPad() {
       index = (entry - kPictureEntries) / 4 * 0xAAAAAAABu & 0x3FFFFFFFu;
     }
     g_pictureIndex[id].store(index, std::memory_order_relaxed);
-  }
-  static bool filtered = false;
-  if (!filtered) {
-    auto* runtime = rex::Runtime::instance();
-    if (auto* input = runtime ? static_cast<rex::input::InputSystem*>(runtime->input_system()) : nullptr) {
-      input->SetStateFilter(Remap);
-      filtered = true;
-    }
   }
   bool same = true;
   for (uint32_t i = 0; i < kSlotCount; i++) {

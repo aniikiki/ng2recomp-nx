@@ -1,0 +1,45 @@
+--- a/sdk/include/rex/input/input_system.h
++++ b/sdk/include/rex/input/input_system.h
+@@ -14,7 +14,9 @@
+ 
+ #include <atomic>
+ #include <array>
++#include <functional>
+ #include <memory>
++#include <utility>
+ #include <vector>
+ 
+ #include <rex/input/device_assignment.h>
+@@ -43,6 +45,12 @@
+   void AttachWindow(rex::ui::Window* window);
+   void SetActiveCallback(std::function<bool()> callback);
+ 
++  // Apply the title's button bindings to each user's merged state.
++  void SetStateFilter(std::function<void(uint32_t, X_INPUT_STATE&)> filter) {
++    std::lock_guard lock(mutex_);
++    state_filter_ = std::move(filter);
++  }
++
+   /// Replaces any previous assignment. Call before the guest starts polling.
+   void SetDeviceAssignment(std::unique_ptr<DeviceAssignment> assignment);
+ 
+@@ -68,6 +76,7 @@
+ 
+   std::unique_ptr<DeviceAssignment> assignment_;
+   ActiveDeviceTracker active_devices_;
++  std::function<void(uint32_t, X_INPUT_STATE&)> state_filter_;
+   // Guest packet numbers follow the merged state through one/many-device transitions, not a driver's counter.
+   std::array<X_INPUT_GAMEPAD, kMaxGuestUsers> last_gamepads_{};
+   std::array<uint32_t, kMaxGuestUsers> state_packets_{};
+--- a/sdk/src/input/input_system.cpp
++++ b/sdk/src/input/input_system.cpp
+@@ -456,6 +456,9 @@
+       state_seen_[user_index] = false;
+     return X_ERROR_DEVICE_NOT_CONNECTED;
+   }
++  if (state_filter_) {
++    state_filter_(user_index, merged);
++  }
+   // A single guest counter must cover ALL successful reads. Switching between a driver's packet number for one
+   // device and a separate counter for multiple devices could hide the release if the two happened to be equal.
+   // Keep it per InputSystem and per guest user; a reconnect also publishes a new packet.
