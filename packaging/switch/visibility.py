@@ -2,15 +2,18 @@
 import re
 import sys
 from pathlib import Path
+from native_vmx import lower, motion
 
-dest, *parts = map(Path, sys.argv[1:])
+split = sys.argv.index("--motion")
+dest, *parts = map(Path, sys.argv[1:split])
 output = ['''#include "ng2_pch.h"
+#include "packaging/switch/native_vmx.h"
 #include <cstdlib>
 #include <cstring>
 DECLARE_REX_FUNC(sub_837F1120);
 ''']
 
-for address, part in zip(("837F11C8", "837F1918"), parts, strict=True):
+for address, part in zip(("837F11C8", "837F1918"), parts[:2], strict=True):
     name = "sub_" + address
     body = part.read_text().split(f"DEFINE_REX_FUNC({name}) {{", 1)[1].split("\n}", 1)[0]
     # These leaf-heavy tests repeatedly spill the PPC register bank through
@@ -24,6 +27,7 @@ for address, part in zip(("837F11C8", "837F1918"), parts, strict=True):
         raise ValueError(f"unexpected call or stack layout in {name}")
     pattern = r"\bctx\.([vrf]\d+)\b"
     names = sorted(set(re.findall(pattern, body)))
+    body = "#if defined(__aarch64__)\n" + lower(body, address) + "\n#else\n" + body + "\n#endif"
     body = re.sub(pattern, r"reg_\1", body)
     enter = "\n".join(f"    auto reg_{r} = ctx.{r};" for r in names)
     save = "\n".join(f"    ctx.{r} = reg_{r};" for r in names)
@@ -45,6 +49,7 @@ static REX_FUNC(local_{name}) {{
 
 REX_EXTERN({name}) {{
 #ifdef NG2_NX_SMOKE
+  if (!ng2::nx::NativeEnabled()) {{ __imp__{name}(ctx, base); return; }}
   // Compare the two executions with identical guest stack and FP control.
   // Include the helper's 16-byte scratch space below the 464-byte frame.
   static const bool verify = [] {{
@@ -77,4 +82,6 @@ REX_EXTERN({name}) {{
 }}
 ''')
 
+for address, part in zip(sys.argv[split + 1:], parts[2:], strict=True):
+    output.append(motion(address, part))
 dest.write_text("\n".join(output))

@@ -38,6 +38,9 @@ if(TARGET ng2_ppc)
     target_include_directories(ng2-startup PRIVATE "${NG2}" "${GUEST}" "${NG2}/src" "${NG2}/src/gpu"
         "${SDK}/switch_compat" "${SDK}/thirdparty/xxHash")
     target_link_libraries(ng2-startup PRIVATE ng2_ppc ng2_deko)
+    # libnx gives new pthreads the complete launcher mask before threadStart.
+    # Restrict ordinary NG2 threads even when launched with all four cores.
+    target_link_options(ng2-startup PRIVATE "LINKER:--wrap=svcSetThreadCoreMask")
     target_compile_options(ng2-startup PRIVATE -ffp-contract=off -fno-strict-aliasing -fmax-errors=24)
     target_compile_definitions(ng2-startup PRIVATE NG2_VERSION="${PROJECT_VERSION}")
     rexglue_switch_configure_target(ng2-startup)

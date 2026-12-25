@@ -1,5 +1,6 @@
 // NG2 on Horizon. Keep asset and log paths relative to the launched NRO.
 #include "generated/default/ng2_init.h"
+#include "mission_reads.h"
 #include <rex/cvar.h>
 #include <rex/filesystem.h>
 #include <rex/rex_app.h>
@@ -51,6 +52,9 @@ REXCVAR_DEFINE_BOOL(switch_profile_report, false, "Diagnostics",
 
 namespace {
 class Ng2Switch final : public rex::ReXApp {
+#ifdef __SWITCH__
+  bool compressDepth = true;
+#endif
  public:
   using rex::ReXApp::ReXApp;
 
@@ -69,6 +73,10 @@ class Ng2Switch final : public rex::ReXApp {
     paths.cache_root = paths.user_data_root / "cache";
     std::error_code ec;
     ng2::nx::perfEnabled = std::filesystem::is_regular_file(root / "perf.flag", ec);
+#if defined(__SWITCH__)
+    compressDepth = !std::filesystem::is_regular_file(root / "uncompressed.flag", ec);
+    ng2::nx::ConfigureAppCores();
+#endif
     // Leave room for one whole Chapter 1 capture in the same sequential log.
     if (ng2::nx::perfEnabled) rex::cvar::SetFlagByName("log_max_file_size_mb", "16");
     std::filesystem::create_directories(paths.cache_root, ec);
@@ -88,11 +96,14 @@ class Ng2Switch final : public rex::ReXApp {
     REXLOG_INFO("NG2 NX M4 - Linux smoke test, TU3, Vulkan, 960x540, 60 Hz, v" NG2_VERSION);
 #else
     rex::cvar::SetFlagByName("switch_profile_report", ng2::nx::perfEnabled ? "true" : "false");
+    // XMA has a delivery deadline. Use the same audio cores (1,2) with
+    // both launchers instead of importing the SDK's ME2-specific choice.
+    rex::cvar::SetFlagByName("switch_xma_core_mask", "0");
     REXLOG_INFO("NG2 NX M4 - TU3, deko3d, 960x540, 60 Hz, v" NG2_VERSION);
     plume::SetDeko3DLogCallback([](const char* line) { REXLOG_INFO("deko3d: {}", line); });
 #endif
     if (ng2::nx::perfEnabled)
-      REXLOG_INFO("NG2 NX perf.flag enabled format=2 budget_ns=33333333");
+      REXLOG_INFO("NG2 NX perf.flag enabled format=2 budget_ns={}", ng2::nx::frameBudgetNs);
   }
 
   void OnPreSetup(rex::RuntimeConfig& config) override {
@@ -130,6 +141,13 @@ class Ng2Switch final : public rex::ReXApp {
     // work. Plume retains the strongest wait and all cache invalidations.
     auto options = plume::Deko3DGetOptions();
     options.mergeBarriers = true;
+    // Write-only transitions keep their ordering. Invalidate the texture
+    // cache at the following shader/depth read, where it is needed.
+    options.leanBarriers = true;
+    // Lossless depth storage and hierarchical culling have independent
+    // controls. Keep the existing depth tests for decals and particles.
+    options.depthCompression = compressDepth;
+    options.zcull = false;
     plume::Deko3DSetOptions(options);
     plume::Deko3DSetSwapChainSize(1280, 720);
     plume::SetDeko3DShaderCache(LookupAlpha, {});
@@ -146,6 +164,13 @@ class Ng2Switch final : public rex::ReXApp {
 
   void OnPreLaunchModule() override {
     ng2::dlc::InstallPackages(runtime()->kernel_state(), game_data_root(), user_data_root());
+    auto& reads = ng2::nx::missionReads();
+    reads.trace = ng2::nx::perfEnabled;
+    const auto package = user_data_root() / "0000000000000000/544307D5/00000002"
+                         / "F591AD78AA8F87452542887FF97DCF985459A18054";
+    const bool sprite = reads.sprite.load(package / "sprite/game_mission/game_mission.spr", 0, reads.spriteBytes);
+    const bool menu = reads.menu.load(game_data_root() / "other.ng2", reads.menuStart, reads.menuBytes);
+    if (reads.trace) REXLOG_INFO("NG2 NX preload mission={} menu={}", sprite, menu);
   }
 
   void OnPostLaunchModule(rex::system::XThread*) override {

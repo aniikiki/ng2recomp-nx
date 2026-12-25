@@ -218,10 +218,16 @@ void ng2::nx::ObserveLogicFrame() {
 
 ng2::nx::SwapSample ng2::nx::CaptureSwap(int64_t queuedNs, bool threaded) {
   static uint64_t attempt = 0;
+  // Read the final guest control word before the draw worker can lag a
+  // frame behind. The SDK keep-alive swap is counted independently.
+  const auto decision = pendingScene;
+  pendingScene = Tu3Scene::Unknown;
+  const auto effective = decision != Tu3Scene::Unknown && Load32(0x83C07880) != 0
+                             ? Tu3Scene::Reused : decision;
   return {queuedNs, SampleCpu(CpuRole::Producer), logicCpu.load(std::memory_order_relaxed),
           ++attempt, logicTicks.load(std::memory_order_relaxed),
           sceneEvent.load(std::memory_order_relaxed), scenario.load(std::memory_order_relaxed),
-          buttons.load(std::memory_order_relaxed), unsigned(threaded)};
+          buttons.load(std::memory_order_relaxed), unsigned(threaded), effective};
 }
 
 bool ng2::nx::ReuseRenderRing(uint32_t lr, uint32_t address, uint32_t size, uint32_t prot) {
@@ -265,7 +271,7 @@ void ng2::nx::ObservePresent(int64_t nowNs, bool success, bool keepAlive,
               "repeats={} failures={} acquire_ms={:.2f} present_ms={:.2f} "
               "resolve_aliases={} resolve_alias_bytes={} late_alias_bytes={} late_direct_bytes={} ring_reuses={} "
               "sampled_resolves={} sampled_alias_bytes={} seq={} end_frame={} intervals={} "
-              "over_budget={} peak_frame={} max_ns={} peak_acquire_ns={} peak_present_ns={}",
+              "over_budget={} peak_frame={} max_ns={} peak_acquire_ns={} peak_present_ns={} budget_ns={}",
               scenes[static_cast<unsigned>(r->scene)], r->fps, r->logicHz, r->frames,
               r->windowMs, r->meanMs, r->p95Ms, r->maxMs, r->over25, r->over50,
               r->repeats, r->failures, r->acquireMs, r->presentMs,
@@ -277,7 +283,7 @@ void ng2::nx::ObservePresent(int64_t nowNs, bool success, bool keepAlive,
               sampledResolves.exchange(0, std::memory_order_relaxed),
               sampledAliasBytes.exchange(0, std::memory_order_relaxed),
               r->sequence, r->endFrame, r->intervals, r->overBudget, r->peakFrame, r->peakNs,
-              r->peakAcquireNs, r->peakPresentNs);
+              r->peakAcquireNs, r->peakPresentNs, frameBudgetNs);
   if (r->intervals) {
     // Submit one batch to the existing log writer. No file open, flush or
     // string formatting for each individual present.
@@ -353,6 +359,11 @@ void ng2::nx::ObserveFrame(bool hud, bool menu, bool cutscene, uint16_t event, u
   const unsigned phase = unsigned(hud) | unsigned(menu) << 1 | unsigned(cutscene) << 2;
   const bool changed = previous != phase || (cutscene && event != previousEvent);
   if (perfEnabled) buttons.store(pressed, std::memory_order_relaxed);
+#ifdef NG2_NX_SMOKE
+  // Check TU3's actual button edges after SDK merging and action remapping.
+  if (perfEnabled && (pressed & 0xF0))
+    REXLOG_INFO("NG2 NX: guest face={:02X}", pressed & 0xF0);
+#endif
   if (changed) {
     const bool active = chapterOne.load(std::memory_order_relaxed) && cutscene && event == 3;
     if (opening.exchange(active, std::memory_order_relaxed) && !active)

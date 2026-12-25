@@ -3,9 +3,14 @@
 #include <cstdint>
 
 namespace ng2::nx {
+inline constexpr int64_t frameBudgetNs = 1'000'000'000 / 60;
 // Set once in OnConfigurePaths, before starting the guest or renderer.
 // No file polling, locks or cvar queries in the draw hooks.
 inline bool perfEnabled = false;
+// Set on TU3's render thread, then consumed by the same thread at Swap.
+// An unobserved decision (e.g. a different producer) is not a full scene.
+enum class Tu3Scene : uint32_t { Unknown, Full, Restored, Reused };
+inline thread_local Tu3Scene pendingScene = Tu3Scene::Unknown;
 struct FrameDetails;
 // Only appended to swap records when perf.flag was present at startup.
 // The scene belongs to the game submitting the swap. Reading it again after
@@ -14,6 +19,7 @@ struct SwapSample {
   int64_t queuedNs, producerNs, logicNs;
   uint64_t attempt, tick;
   uint32_t sceneEvent, scenario, pressed, threaded;
+  Tu3Scene tu3Scene;
 };
 enum class CpuRole { Logic, Producer, Worker, Render };
 int64_t SampleCpu(CpuRole role);
@@ -32,6 +38,7 @@ bool OpeningActive();
 bool PreparingChapter();
 bool CopyTexturePages(uint8_t* dst, uint32_t offset, uint32_t bytes);
 #ifdef __SWITCH__
+void ConfigureAppCores();
 const uint8_t* AtlasPage(uint32_t offset);
 #endif
 const uint8_t* ResolveReadAlias(uint8_t* source, uint32_t size);

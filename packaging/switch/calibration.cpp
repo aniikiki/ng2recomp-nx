@@ -1,5 +1,6 @@
 // Frame-level samples for pairing one Switch session with later Docker runs.
 #include "frame_stats.h"
+#include "core_layout.h"
 #include <array>
 #include <atomic>
 #include <charconv>
@@ -12,11 +13,78 @@
 #ifdef __SWITCH__
 #include <switch.h>
 #include <plume_deko3d.h>
+extern "C" Result __real_svcSetThreadCoreMask(Handle, s32, u64);
+
+// Only this executable's own calls are linked here. Keep the OS mask,
+// system services and all other processes untouched.
+extern "C" Result __wrap_svcSetThreadCoreMask(Handle h, s32 preferred, u64 allowed) {
+  auto core = ng2::nx::ApplicationCores({preferred, allowed});
+  if (!core.allowed) return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+  return __real_svcSetThreadCoreMask(h, core.preferred, core.allowed);
+}
 #endif
 
 namespace ng2::nx {
 namespace {
 #ifdef __SWITCH__
+CoreMask ReadAffinity(Handle h) {
+  s32 preferred = -1;
+  u64 mask = 0;
+  if (R_FAILED(svcGetThreadCoreMask(&preferred, &mask, h))) return {};
+  return {preferred, mask};
+}
+
+uint64_t ProcessCores() {
+  u64 mask = 0;
+  return R_SUCCEEDED(svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)) ? mask : 0;
+}
+
+int64_t CpuNs(Handle h) {
+  u64 ticks = 0;
+  if (R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCount, h, UINT64_MAX)) &&
+      R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCountDeprecated, h, UINT64_MAX))) return -1;
+  return int64_t(armTicksToNs(ticks));
+}
+
+// Total CPU time and the permitted mask alone cannot establish usage.
+struct Residency {
+  CoreTimes last{};
+  int64_t total = -1;
+  uint32_t count = 0;
+  bool unsupported = false;
+
+  void sample(CpuRole role, int64_t now) {
+    if (unsupported || now < 0 || count++ % 120 != 0) return;
+    constexpr const char* names[] = {"logic", "producer", "worker", "render"};
+    const auto* name = names[unsigned(role)];
+    const auto h = threadGetCurHandle();
+    CoreTimes current{};
+    for (unsigned i = 0; i < current.size(); ++i) {
+      u64 ticks = 0;
+      if (R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCount, h, i)) &&
+          R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCountDeprecated, h, i))) {
+        unsupported = true;
+        REXLOG_INFO("NG2 NX cpu_residency role={} unavailable", name);
+        return;
+      }
+      current[i] = armTicksToNs(ticks);
+    }
+    if (total >= 0) {
+      CoreTimes delta{};
+      if (CoreDeltas(last, current, now - total, delta)) {
+        const auto actual = ReadAffinity(h);
+        REXLOG_INFO("NG2 NX cpu_residency role={} mask={:#x} preferred={} "
+                    "core_ns={},{},{},{} total_ns={}", name, actual.allowed, actual.preferred,
+                    delta[0], delta[1], delta[2], delta[3], now - total);
+      } else {
+        REXLOG_INFO("NG2 NX cpu_residency role={} invalid_sample", name);
+      }
+    }
+    last = current;
+    total = now;
+  }
+};
+
 uint32_t ReadClock(PcvModuleId module) {
   ClkrstSession session{};
   uint32_t hz = 0;
@@ -30,11 +98,7 @@ uint32_t ReadClock(PcvModuleId module) {
 
 int64_t ThreadNs() {
 #ifdef __SWITCH__
-  u64 ticks = 0;
-  const auto h = threadGetCurHandle();
-  if (R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCount, h, UINT64_MAX)) &&
-      R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCountDeprecated, h, UINT64_MAX))) return -1;
-  return int64_t(armTicksToNs(ticks));
+  return CpuNs(threadGetCurHandle());
 #else
   timespec t{};
   if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t)) return -1;
@@ -94,14 +158,28 @@ void Append(std::string& data, const Sample& sample) {
   field(f.textures); field(f.textureBytes); field(f.pipelines); field(f.shaders);
   field(f.createTextureNs / 1000); field(f.createPipelineNs / 1000); field(f.createShaderNs / 1000);
   for (auto v : sample.commands) field(v);
+  field(uint32_t(src.tu3Scene));
   data.back() = '/';
 }
 }  // namespace
+
+#ifdef __SWITCH__
+void ConfigureAppCores() {
+  // The initial thread predates libnx pthread creation.
+  const auto h = threadGetCurHandle();
+  const auto initial = ReadAffinity(h);
+  if ((initial.allowed & 8) && (initial.allowed & 7))
+    svcSetThreadCoreMask(h, initial.preferred, initial.allowed);
+}
+#endif
 
 void LogCalibration() {
   uint32_t cpu = 0, gpu = 0, ram = 0;
 #ifdef __SWITCH__
   constexpr auto source = "switch";
+  const auto actual = ReadAffinity(threadGetCurHandle());
+  REXLOG_INFO("NG2 NX application_affinity process={:#x} main_mask={:#x} preferred={} limit=0x7",
+              ProcessCores(), actual.allowed, actual.preferred);
   if (R_SUCCEEDED(clkrstInitialize())) {
     cpu = ReadClock(PcvModuleId_CpuBus);
     gpu = ReadClock(PcvModuleId_GPU);
@@ -112,14 +190,14 @@ void LogCalibration() {
   constexpr auto source = "docker";
 #endif
   REXLOG_INFO("NG2 NX calibration format=2 source={} build=" NG2_PERF_ID
-              " cpu_hz={} gpu_hz={} ram_hz={} show_fps={}", source, cpu, gpu, ram,
+              " cpu_hz={} gpu_hz={} ram_hz={} show_fps={} scene_policy=full shadow_policy=steady", source, cpu, gpu, ram,
               rex::cvar::GetFlagByName("show_fps"));
   REXLOG_INFO("NG2 NX columns attempt,tick,scenario,phase,event,buttons,draws,vertices,signature,"
               "logic_ns,producer_ns,worker_ns,render_ns,age_us,draw_us,sync_us,texture_us,pipeline_us,"
               "resolve_us,wait_us,submit_wait_us,fence_us,prep_us,prep_bytes,queue_us,submit_us,"
               "pace_us,acquire_us,present_us,textures,texture_bytes,pipelines,shaders,"
               "create_texture_us,create_pipeline_us,create_shader_us,dk_draws,dk_full,dk_fragments,"
-              "dk_invalidate,dk_uploads,dk_readbacks,dk_compiles");
+              "dk_invalidate,dk_uploads,dk_readbacks,dk_compiles,tu3_scene");
 }
 
 // Each role has a single writer. Reads are between successive boundaries
@@ -128,12 +206,21 @@ int64_t SampleCpu(CpuRole role) {
   struct alignas(64) Clock {
     std::thread::id thread;
     int64_t last = -1;
+#ifdef __SWITCH__
+    Residency residency;
+#endif
   };
   static Clock clocks[4];
   auto& c = clocks[unsigned(role)];
   const auto id = std::this_thread::get_id();
   const int64_t now = ThreadNs();
   const int64_t delta = c.thread == id && c.last >= 0 && now >= c.last ? now - c.last : -1;
+#ifdef __SWITCH__
+  if (perfEnabled) {
+    if (c.thread != id) c.residency = {};
+    c.residency.sample(role, now);
+  }
+#endif
   c.thread = id;
   c.last = now;
   return delta;

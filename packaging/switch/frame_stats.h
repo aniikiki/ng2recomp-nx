@@ -73,7 +73,7 @@ class FrameStats {
         const int64_t delta = nowNs - lastFrameNs_;
         gaps_[count_++] = delta;
         // Compare integer nanoseconds before the display rounds to 0.01 ms.
-        window_.overBudget += delta > 1'000'000'000 / 30;
+        window_.overBudget += delta > frameBudgetNs;
         if (delta > window_.peakNs) {
           window_.peakNs = delta;
           window_.peakFrame = frame_;

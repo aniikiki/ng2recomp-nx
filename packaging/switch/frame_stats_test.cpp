@@ -1,11 +1,37 @@
 #include "frame_stats.h"
+#include "core_layout.h"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
 
 using namespace ng2::nx;
 
+static void CheckAffinity() {
+  // Launchers may permit CPUs 0-3. Keep all application requests
+  // including libnx's automatic (-1, 0xf) within their original subset.
+  constexpr CoreMask normal{-1, 7}, audio{1, 6};
+  static_assert(ApplicationCores({-1, 15}) == normal);
+  static_assert(ApplicationCores(audio) == audio);
+  static_assert(ApplicationCores({3, 8}).allowed == 0);
+  for (uint32_t mask = 0; mask < 256; ++mask) {
+    for (int preferred = -3; preferred < 4; ++preferred) {
+      const auto policy = ApplicationCores({preferred, mask});
+      assert(policy.allowed == (mask & 7) && policy.preferred != 3);
+      assert(preferred == 3 || preferred == policy.preferred);
+    }
+  }
+
+  CoreTimes delta{};
+  constexpr CoreTimes start{12, 33, 44, 0};
+  constexpr CoreTimes end{12, 33, 1'000'044, 4'000'000};
+  assert(CoreDeltas(start, end, 5'001'000, delta) && delta[3] == 4'000'000);
+  assert(!CoreDeltas(end, start, 5'001'000, delta));
+  assert(!CoreDeltas(start, start, 1'000, delta));
+  assert(!CoreDeltas({}, {1'000'000, 1'000'000, 1'000'000, 1'000'000}, 1'000'000, delta));
+}
+
 int main() {
+  CheckAffinity();
   constexpr int64_t second = 1'000'000'000;
   constexpr auto play = Scene::Gameplay;
   FrameStats stats;
@@ -18,15 +44,16 @@ int main() {
   assert(std::abs(r->meanMs - 1000.0 / 60) < 1e-6 && r->p95Ms < 16.67);
   assert(r->maxMs < 16.67 && !r->over25 && !r->over50);
   assert(r->acquireMs == 1 && r->presentMs == 2);
-  assert(r->sequence == 1 && r->endFrame == 61 && r->intervals == 60 && !r->overBudget);
+  // Integer timestamps at an exact 60 Hz alternate between 16,666,666
+  // and 16,666,667 ns. Preserve all 40 one-nanosecond misses.
+  assert(r->sequence == 1 && r->endFrame == 61 && r->intervals == 60 && r->overBudget == 40);
 
   // The same submission rate, but half the presents re-use the front buffer.
   for (int i = 1; i <= 60; ++i)
     r = stats.Record(second + i * second / 60, 60 + i, play, true, i % 2 != 0, 0, 0);
   assert(r && r->fps == 30 && r->logicHz == 60 && r->repeats == 30);
   assert(r->over25 == 30 && r->over50 == 0 && std::abs(r->maxMs - 1000.0 / 30) < 1e-6);
-  // No rounding tolerance. Ten intervals are 33,333,334 ns.
-  assert(r->peakNs == 33'333'334 && r->overBudget == 10 && r->intervals == 30);
+  assert(r->peakNs == 33'333'334 && r->overBudget == 30 && r->intervals == 30);
   assert(stats.Intervals().size() == 30);
   for (int i = 0; i < 30; ++i)
     assert(stats.Intervals()[i] == (i + 1) * second / 30 - i * second / 30);
@@ -64,7 +91,7 @@ int main() {
   for (int i = 1; i <= 49; ++i)
     assert(!spike.Record(i * 20'000'000LL, i, play, true, false, 0, 0));
   r = spike.Record(980'000'000 + 33'333'334LL, 50, play, true, false, 7, 13);
-  assert(r && r->fps > 49 && r->p95Ms == 20 && r->overBudget == 1);
+  assert(r && r->fps > 49 && r->p95Ms == 20 && r->overBudget == 50);
   assert(r->peakNs == 33'333'334 && r->peakFrame == 51);
   assert(r->peakAcquireNs == 7 && r->peakPresentNs == 13);
   // A failed present between reports must not reset the gap.
@@ -87,7 +114,7 @@ int main() {
       ++presented;
       if (previous >= 0) {
         const auto gap = clock - previous;
-        late += gap * 30 > second;
+        late += gap * 60 > second;
         if (gap > worst) {
           worst = gap;
           worstFrame = presented;

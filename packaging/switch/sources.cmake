@@ -1,4 +1,5 @@
 # The NRO and the Linux smoke test run these same game hooks.
+include("${CMAKE_CURRENT_LIST_DIR}/mission_reads.cmake")
 set(NG2_CAMERA_RECORDS "${NG2}/mods-builtin/master-edition/camera.bin")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${NG2_CAMERA_RECORDS}")
 file(READ "${NG2_CAMERA_RECORDS}" NG2_CAMERA_HEX HEX)
@@ -57,21 +58,24 @@ list(APPEND NG2_FILES "${CMAKE_CURRENT_BINARY_DIR}/pipeline_seed.cpp")
 # only on the renderer and partitions sampled frequently in the TU3 opening.
 set_property(SOURCE "${NG2}/src/gpu/video.cpp" "${NG2}/src/gpu/video_draw_worker.cpp"
     "${NG2}/src/gpu/d3d_hooks.cpp" APPEND PROPERTY COMPILE_OPTIONS -O3)
+set_property(SOURCE "${NG2}/src/frame_wait.cpp" APPEND PROPERTY COMPILE_OPTIONS -O3 -ffp-contract=off)
 set(partition_map "${GUEST}/codegen.partition.json")
 if(EXISTS "${partition_map}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${partition_map}")
     set(visibility_parts)
-    foreach(fn 837F11C8 837F1918)
+    set(motion_funcs 823FD810 8247DAC8 82482F80 8371A9A0 8371EE68 83716C68)
+    foreach(fn 837F11C8 837F1918 ${motion_funcs})
         file(STRINGS "${partition_map}" line REGEX "\"${fn}\" *: *[0-9]+")
         string(REGEX REPLACE ".*: *([0-9]+).*" "\\1" part "${line}")
         list(APPEND visibility_parts "${GUEST}/ng2_recomp.${part}.cpp")
     endforeach()
     set(visibility "${CMAKE_CURRENT_BINARY_DIR}/visibility.cpp")
     add_custom_command(OUTPUT "${visibility}"
-        COMMAND python3 "${CMAKE_CURRENT_LIST_DIR}/visibility.py" "${visibility}" ${visibility_parts}
-        DEPENDS "${CMAKE_CURRENT_LIST_DIR}/visibility.py" ${visibility_parts} VERBATIM)
+        COMMAND python3 "${CMAKE_CURRENT_LIST_DIR}/visibility.py" "${visibility}" ${visibility_parts} --motion ${motion_funcs}
+        DEPENDS "${CMAKE_CURRENT_LIST_DIR}/visibility.py" "${CMAKE_CURRENT_LIST_DIR}/native_vmx.py"
+                ${visibility_parts} VERBATIM)
     list(APPEND NG2_FILES "${visibility}")
-    set_property(SOURCE "${visibility}" APPEND PROPERTY COMPILE_OPTIONS -O3)
+    set_property(SOURCE "${visibility}" APPEND PROPERTY COMPILE_OPTIONS -O3 -ffp-contract=off)
     set(hot_routines
         # Render thread, including stage visibility and D3D state updates.
         837F11C8 837F1918 82346E38 837EC778 822F09D8 837DFD98 83762290 837F22B8

@@ -28,8 +28,8 @@
 // counts from that end, so a frame takes the interval unless its own work
 // took longer than that (where the console would also run late).
 //
-// All three back off: a few pause instructions, then yields, then short sleeps (yields on
-// Windows, whose sleeps are whole milliseconds).
+// The Switch paths wait for a notification with a bounded timeout. The
+// desktop paths use pause instructions, yields and then short sleeps.
 //
 // Also here, as it is the same handoff:
 //
@@ -75,6 +75,10 @@
 #include "high_fps/state_bridge.h"
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
 #include "packaging/switch/diagnostics.h"
+#include "packaging/switch/native.h"
+#include "packaging/switch/frame_event.h"
+#include "packaging/switch/frame_pipeline.h"
+#include "packaging/switch/native_math.h"
 #endif
 
 namespace {
@@ -138,15 +142,79 @@ void ng2::video::TakeWaitTimes(int64_t* ns) {
   }
 }
 
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+namespace {
+ng2::nx::FrameEvent frameReady, frameTaken, vblank;
+thread_local uint32_t observedBlank;
+uint32_t ObserveWord(uint32_t address) {
+  return rex::byte_swap(__atomic_load_n(reinterpret_cast<uint32_t*>(ng2::guest::Virtual(address)),
+                                        __ATOMIC_ACQUIRE));
+}
+// Bounded waits return to the original loop for guest quit flags, alternate
+// writers, or startup before the callbacks have been registered.
+template<typename Predicate>
+bool Park(ng2::nx::FrameEvent& event, ng2::video::WaitKind kind, Predicate ready, int us = 1000) {
+  if (ready()) return true;
+  using namespace std::chrono;
+  const bool count = CollectWaits();
+  const auto start = count ? steady_clock::now() : steady_clock::time_point{};
+  const bool signaled = event.Wait(ready, microseconds(us));
+#ifdef NG2_NX_SMOKE
+  if (ng2::nx::CompareNative()) {
+    static thread_local uint64_t parked, woke;
+    ++parked;
+    woke += signaled;
+    if (std::has_single_bit(parked))
+      REXLOG_INFO("NG2 NX frame wait kind={} parked={} ready={}", int(kind), parked, woke);
+  }
+#endif
+  if (count) ng2::video::NoteWait(kind, duration_cast<nanoseconds>(steady_clock::now() - start).count());
+  return signaled;
+}
+}  // namespace
+
+// TU3 sets the second word midway through its post-copy work here.
+REX_EXTERN(__imp__sub_822F3A98);
+REX_HOOK_RAW(sub_822F3A98) {
+  __imp__sub_822F3A98(ctx, base);
+  if (ng2::nx::NativeEnabled()) frameReady.Signal();
+}
+#endif
+
 // Before the compare: r11 is the handoff word, 0 once the frame is taken.
 void Ng2FrameHandoffWait(PPCRegister& r11) {
-  if (r11.u32 != 0) {
-    Backoff(ng2::video::WaitKind::kHandoff);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  if (ng2::nx::NativeEnabled()) {
+    thread_local ng2::nx::HandoffDelay delay;
+    // TU3's next two instructions compare r11 and branch back to reload
+    // this same word. Consume only an observed zero. A timeout returns to
+    // the original loop, with fewer wakeups on long presentation waits.
+    if (!r11.u32 || Park(frameTaken, ng2::video::WaitKind::kHandoff,
+                         [] { return ObserveWord(0x84C53430) == 0; }, delay.us)) {
+      r11.u64 = 0;
+      delay.Reset();
+    } else {
+      delay.Retry();
+    }
+    return;
   }
+#endif
+  if (r11.u32) Backoff(ng2::video::WaitKind::kHandoff);
 }
 
 // At each loop's quit-flag check, reached only while the word is still 0.
 void Ng2FrameWait() {
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  if (ng2::nx::NativeEnabled()) {
+    // The render loop reaches this check immediately after clearing its
+    // handoff. The other wait checks the copied pose buffer at +4.
+    if (!ObserveWord(0x84C53430)) frameTaken.Signal();
+    Park(frameReady, ng2::video::WaitKind::kFrame, [] {
+      return ObserveWord(0x84C53430) && ObserveWord(0x84C53434);
+    });
+    return;
+  }
+#endif
   Backoff(ng2::video::WaitKind::kFrame);
 }
 
@@ -178,6 +246,56 @@ thread_local bool t_renderThread = false;
 thread_local std::vector<PoseCopy> t_poses;  // by address
 thread_local std::vector<uint32_t> t_poseRead;
 }  // namespace
+
+#if (defined(__SWITCH__) || defined(NG2_NX_SMOKE)) && defined(__aarch64__)
+REX_EXTERN(__imp__sub_8377ACE0);
+REX_HOOK_RAW(sub_8377ACE0) {
+  using ng2::guest::Virtual;
+  const uint32_t dst = ctx.r3.u32, src = ctx.r4.u32, start = ctx.r5.u32, step = ctx.r6.u32;
+  if (!ng2::nx::NativeEnabled() || ((dst | src | start | step) & 15) ||
+      std::max(src, dst) > 0xdffffc00 || (src < dst + 1024 && dst < src + 1024)) {
+    __imp__sub_8377ACE0(ctx, base);
+    return;
+  }
+  ctx.fpscr.enableFlushModeUnconditional();
+#ifdef NG2_NX_SMOKE
+  if (ng2::nx::CompareNative()) {
+    static thread_local uint64_t checked;
+    alignas(16) uint8_t expected[1024];
+    std::memcpy(expected, Virtual(dst), sizeof(expected));
+    ng2::nx::Accumulate(expected, Virtual(src), Virtual(start), Virtual(step));
+    __imp__sub_8377ACE0(ctx, base);
+    ng2::nx::Compared("accumulate", checked, ctx.r3.s64 == -32 &&
+                      !std::memcmp(expected, Virtual(dst), sizeof(expected)));
+    return;
+  }
+#endif
+  ng2::nx::Accumulate(Virtual(dst), Virtual(src), Virtual(start), Virtual(step));
+  ctx.r3.s64 = -32;
+}
+
+// TU3 bounds against a sphere, xyz only. Unaligned inputs have different
+// scalar and vector address rules in VMX, so keep the original there.
+REX_EXTERN(__imp__sub_823280B0);
+REX_HOOK_RAW(sub_823280B0) {
+  const uint32_t bounds = ctx.r3.u32, sphere = ctx.r4.u32;
+  if (!ng2::nx::NativeEnabled() || ((bounds | sphere) & 15u)) {
+    __imp__sub_823280B0(ctx, base);
+    return;
+  }
+  ctx.fpscr.enableFlushModeUnconditional();
+  const bool hit = ng2::nx::InBounds(ng2::guest::Virtual(bounds), ng2::guest::Virtual(sphere));
+#ifdef NG2_NX_SMOKE
+  if (ng2::nx::CompareNative()) {
+    static thread_local uint64_t checked = 0;
+    __imp__sub_823280B0(ctx, base);
+    ng2::nx::Compared("bounds", checked, ctx.r3.u64 == hit);
+    return;
+  }
+#endif
+  ctx.r3.u64 = hit;
+}
+#endif
 
 // The main loop, about to start the render thread on a frame.
 REX_EXTERN(__imp__sub_822F0CA8);
@@ -237,6 +355,28 @@ namespace {
 thread_local bool t_inRenderSubFrame = false;
 thread_local bool t_poseReaderCalled = false;
 
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+// Match the three TU3 part, alternate and root transform readers. Preserve
+// the earlier per-frame snapshot where one exists. Keep identity sentinels,
+// unrecognized pool numbers and aliasing on the original path.
+uint32_t PoseAddress(unsigned kind, uint32_t entry, uint32_t part, uint32_t arg) {
+  using namespace ng2::guest;
+  uint32_t buf;
+  if (kind == 0 && arg) buf = *Virtual(entry + 10);
+  else {
+    const auto index = kind ? arg : Load32(kBufferIndex);
+    if (index > 4) return 0;
+    buf = *Virtual(entry + 17 + index);
+  }
+  if (buf >= (kind ? 16u : 8u)) return 0;
+  constexpr uint32_t pools[] = {704, 1216, 1104};
+  const uint32_t pool = Load32(0x83AA56C8u + pools[kind] + buf * 4);
+  const uint32_t slot = kind == 0 ? part : kind == 1 ? part * 2 + arg : arg;
+  const uint64_t addr = uint64_t(pool) + Load32(entry) + uint64_t(slot) * 64;
+  return pool && addr >= kStaticBegin && addr + 64 <= kStaticEnd ? uint32_t(addr) : 0;
+}
+#endif
+
 template <typename ImpFn>
 void RunPoseReader64(uint8_t readerKind, ImpFn imp, PPCContext& ctx, uint8_t* base) {
   const uint32_t outGuest = ctx.r3.u32;
@@ -272,6 +412,28 @@ void RunPoseReader64(uint8_t readerKind, ImpFn imp, PPCContext& ctx, uint8_t* ba
       }
     }
   }
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  if (ng2::nx::NativeEnabled() && !ng2::high_fps::IsActive()) {
+    const auto addr = PoseAddress(readerKind, entryPtr, partIdx, arg3);
+    if (addr && outGuest <= 0xffffffbf && (outGuest + 64 <= addr || addr + 64 <= outGuest)) {
+      auto* dst = ng2::guest::Virtual(outGuest);
+      auto* src = ng2::guest::Virtual(addr);
+#ifdef NG2_NX_SMOKE
+      if (ng2::nx::CompareNative()) {
+        static thread_local uint64_t checked[3]{};
+        uint8_t expected[64];
+        ng2::nx::CopyPose(expected, src);
+        imp(ctx, base);
+        ng2::nx::Compared(readerKind == 0 ? "pose" : readerKind == 1 ? "alternate" : "root",
+                          checked[readerKind], ctx.r3.u32 == outGuest && !std::memcmp(dst, expected, 64));
+        return;
+      }
+#endif
+      ng2::nx::CopyPose(dst, src);
+      return;
+    }
+  }
+#endif
   imp(ctx, base);
 }
 
@@ -294,17 +456,24 @@ REX_HOOK_RAW(sub_83751E00) {
   RunPoseReader64(2, __imp__sub_83751E00, ctx, base);
 }
 
-REX_EXTERN(__imp__sub_823FD810);
+// The Switch build lowers just the VMX kernels. All existing hooks and
+// ordering around these calls remain identical to the desktop path.
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+#define NG2_MOTION(name) nx_##name
+#else
+#define NG2_MOTION(name) __imp__##name
+#endif
+REX_EXTERN(NG2_MOTION(sub_823FD810));
 REX_HOOK_RAW(sub_823FD810) {
   ng2::high_fps::state_bridge::Pose1152Scope scope1152(ctx.r4.u32, true,
                                                       t_inRenderSubFrame);
-  __imp__sub_823FD810(ctx, base);
+  NG2_MOTION(sub_823FD810)(ctx, base);
 }
 
 // Part pose builder for stage/override parts: patch companion vec1152 on normal
 // path, and interpolate world-space override matrices when pose readers are
 // bypassed (r27 != 0x83AC48E0).
-REX_EXTERN(__imp__sub_8247DAC8);
+REX_EXTERN(NG2_MOTION(sub_8247DAC8));
 REX_HOOK_RAW(sub_8247DAC8) {
   const uint32_t entryPtr = ctx.r4.u32;
   const uint32_t partIdx = ctx.r5.u32;
@@ -313,7 +482,7 @@ REX_HOOK_RAW(sub_8247DAC8) {
   {
     ng2::high_fps::state_bridge::Pose1152Scope scope1152(entryPtr, false,
                                                         t_inRenderSubFrame);
-    __imp__sub_8247DAC8(ctx, base);
+    NG2_MOTION(sub_8247DAC8)(ctx, base);
   }
   const bool calledReader = t_poseReaderCalled;
   t_poseReaderCalled = prevReaderCalled;
@@ -326,21 +495,21 @@ REX_HOOK_RAW(sub_8247DAC8) {
 // (sub_8371A9A0): interpolate anchor-local cloth transforms cleanly between
 // S[n-1] and S[n] while multiplying against the already-interpolated anchor
 // matrix in 0x83AA56C8+736.
-REX_EXTERN(__imp__sub_82482F80);
+REX_EXTERN(NG2_MOTION(sub_82482F80));
 REX_HOOK_RAW(sub_82482F80) {
   if (t_renderThread && ng2::high_fps::IsActive()) {
     ng2::high_fps::state_bridge::ClothBuildScope scope(ctx.r3.u32);
-    __imp__sub_82482F80(ctx, base);
+    NG2_MOTION(sub_82482F80)(ctx, base);
     return;
   }
-  __imp__sub_82482F80(ctx, base);
+  NG2_MOTION(sub_82482F80)(ctx, base);
 }
 
-REX_EXTERN(__imp__sub_8371A9A0);
+REX_EXTERN(NG2_MOTION(sub_8371A9A0));
 REX_HOOK_RAW(sub_8371A9A0) {
   const uint32_t clothObj = ctx.r4.u32;
   const uint32_t boneIdx = ctx.r5.u32;
-  __imp__sub_8371A9A0(ctx, base);
+  NG2_MOTION(sub_8371A9A0)(ctx, base);
   if (t_renderThread && ng2::high_fps::IsActive() &&
       ng2::high_fps::state_bridge::InClothBuildScope() && ctx.r3.u32 != 0) {
     ng2::high_fps::state_bridge::InterpolateClothMatrix(ctx.r3.u32, clothObj, boneIdx);
@@ -350,7 +519,7 @@ REX_HOOK_RAW(sub_8371A9A0) {
 // In-place AD0 twist applied inside sub_8247F588: run once per logic tick
 // (Pass 0) so Pass 1+ never multiplies poolAD0 a second time, and refresh
 // g_currFrame's AD0 entry from the twisted result.
-REX_EXTERN(__imp__sub_8371EE68);
+REX_EXTERN(NG2_MOTION(sub_8371EE68));
 REX_HOOK_RAW(sub_8371EE68) {
   if (t_renderThread && ng2::high_fps::IsActive()) {
     if (!ng2::high_fps::IsFirstSubFrame()) {
@@ -358,25 +527,27 @@ REX_HOOK_RAW(sub_8371EE68) {
       return;
     }
     const uint32_t entryPtr = ctx.r4.u32;
-    __imp__sub_8371EE68(ctx, base);
+    NG2_MOTION(sub_8371EE68)(ctx, base);
     if (ctx.r3.u32 == 1) {
       ng2::high_fps::state_bridge::RefreshCurrAD0AfterTwist(entryPtr);
     }
     return;
   }
-  __imp__sub_8371EE68(ctx, base);
+  NG2_MOTION(sub_8371EE68)(ctx, base);
 }
 
 // Render-thread stateful per-tick updates (spring physics inside sub_837164C8
 // and trail/afterimage ring updates at the tail of sub_8247EA10): step only on
 // Pass 0 so high-FPS sub-frames do not advance them at 2x-4x speed.
-REX_EXTERN(__imp__sub_83716C68);
+REX_EXTERN(NG2_MOTION(sub_83716C68));
 REX_HOOK_RAW(sub_83716C68) {
   if (t_renderThread && ng2::high_fps::IsActive() && !ng2::high_fps::IsFirstSubFrame()) {
     return;
   }
-  __imp__sub_83716C68(ctx, base);
+  NG2_MOTION(sub_83716C68)(ctx, base);
 }
+
+#undef NG2_MOTION
 
 REX_EXTERN(__imp__sub_82474CE0);
 REX_HOOK_RAW(sub_82474CE0) {
@@ -403,6 +574,13 @@ REX_HOOK_RAW(sub_824774B0) {
 }
 
 void Ng2VblankWait() {
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  if (ng2::nx::NativeEnabled()) {
+    Park(vblank, ng2::video::WaitKind::kVblank,
+         [] { return ObserveWord(0x84C55B50) != observedBlank; }, 4000);
+    return;
+  }
+#endif
   Backoff(ng2::video::WaitKind::kVblank);
 }
 
@@ -422,6 +600,9 @@ REX_HOOK_RAW(sub_822F02D8) {
       ctx.r3.u32 = lastEnd;
     }
   } else if (lr == kCheck) {
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+    observedBlank = ctx.r3.u32;
+#endif
     lastEnd = ctx.r3.u32;  // the last check is the one the wait ended on
     waited = true;
   }
@@ -535,12 +716,18 @@ REX_HOOK_RAW(sub_837EC940) {
   uint32_t logicCount = ng2::high_fps::TranslateLogicVblank(devCount);
   if (logicCount == devCount) {
     __imp__sub_837EC940(ctx, base);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+    if (ng2::nx::NativeEnabled()) vblank.Signal();
+#endif
     return;
   }
   auto* slot = reinterpret_cast<uint32_t*>(ng2::guest::Virtual(ptr));
   *slot = rex::byte_swap(logicCount);
   __imp__sub_837EC940(ctx, base);
   *slot = rex::byte_swap(devCount);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  if (ng2::nx::NativeEnabled()) vblank.Signal();
+#endif
 }
 
 // Render-thread frame-time hysteresis decision (sub_822F2420 -> 0x84C53440):
@@ -548,6 +735,26 @@ REX_HOOK_RAW(sub_837EC940) {
 // sub-frame re-runs do not toggle 0x84C53440 within a single logic frame.
 REX_EXTERN(__imp__sub_822F2420);
 REX_HOOK_RAW(sub_822F2420) {
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  // TU3 stores this result at 0x83C07880. A one bypasses scene setup
+  // (822F1C08) and selects a copy of the previous front buffer (822F2020).
+  // It still issues a real Swap, so the keep-alive counter cannot see it.
+  // Keep the independent transition path at 822F19B8, vblanks, logic ticks
+  // and the game's input polling intact. Only override the adaptive branch.
+  if (uint32_t(ctx.lr) == 0x822F1970 && !ng2::high_fps::IsActive() &&
+      ng2::video::IsNativeRenderer()) {
+    __imp__sub_822F2420(ctx, base);
+    const bool restore = ctx.r3.u32 == 1 && ng2::guest::Load32(0x84C53438) == 0;
+    if (restore) {
+      // Clear the one-frame latch just as the guest's full path does.
+      *reinterpret_cast<uint32_t*>(ng2::guest::Virtual(0x84C53440)) = 0;
+      ctx.r3.u64 = 0;
+    }
+    if (ng2::nx::perfEnabled)
+      ng2::nx::pendingScene = restore ? ng2::nx::Tu3Scene::Restored : ng2::nx::Tu3Scene::Full;
+    return;
+  }
+#endif
   if (ng2::high_fps::IsActive()) {
     static thread_local uint32_t t_pass0Result = 0;
     if (ng2::high_fps::IsFirstSubFrame()) {
@@ -561,8 +768,8 @@ REX_HOOK_RAW(sub_822F2420) {
   __imp__sub_822F2420(ctx, base);
 }
 
-// Render-thread UI fade reset (sub_82333C20): only clear fade counters and mark
-// the active slot dirty without stepping animation timers.
+// TU3 shadow fade (sub_82333C20). The render thread tests its strength
+// in sub_82333DC8 before submitting casters and filtering their moments.
 REX_EXTERN(__imp__sub_82333C20);
 REX_HOOK_RAW(sub_82333C20) {
   // (called by the main loop's tick, once a tick: the game's own fade then,
@@ -577,6 +784,29 @@ REX_HOOK_RAW(sub_82333C20) {
         rex::byte_swap(1u);
     return;
   }
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  if (uint32_t(ctx.lr) == 0x822F3AA8 && !ng2::high_fps::IsActive() &&
+      ng2::video::IsNativeRenderer()) {
+    // Run the original tick, including its write to the current slot.
+    // Prevent only the timing counter from starting a fade on the next
+    // tick. Never touch the renderer's slot, the camera or the clock.
+    using namespace ng2::guest;
+    constexpr uint32_t counter = 0x83C11084;
+    const auto previous = Load32(counter);
+    __imp__sub_82333C20(ctx, base);
+    if (previous == 19 && ng2::nx::HoldShadowFade(previous, Load32(counter),
+                                                 Load32(0x83C11088), Load32(0x83C11108))) {
+      Store32(counter, 0);
+      if (ng2::nx::perfEnabled) {
+        static thread_local uint32_t count = 0;
+        ++count;
+        if (!(count & (count - 1)))
+          REXLOG_INFO("NG2 NX shadow timing fade prevented count={}", count);
+      }
+    }
+    return;
+  }
+#endif
   __imp__sub_82333C20(ctx, base);
 }
 
