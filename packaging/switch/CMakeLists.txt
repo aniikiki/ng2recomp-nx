@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.25)
 file(STRINGS "${CMAKE_CURRENT_LIST_DIR}/VERSION" NG2_NX_VERSION LIMIT_COUNT 1)
+if(DEFINED ENV{NG2_NX_PENDING_VERSION})
+    set(NG2_NX_VERSION "$ENV{NG2_NX_PENDING_VERSION}")
+endif()
 project(ng2_nx VERSION "${NG2_NX_VERSION}" LANGUAGES C CXX ASM)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/VERSION")
 set(CMAKE_CXX_STANDARD 23)
@@ -42,7 +45,6 @@ if(TARGET ng2_ppc)
     # Restrict ordinary NG2 threads even when launched with all four cores.
     target_link_options(ng2-startup PRIVATE "LINKER:--wrap=svcSetThreadCoreMask")
     target_compile_options(ng2-startup PRIVATE -ffp-contract=off -fno-strict-aliasing -fmax-errors=24)
-    target_compile_definitions(ng2-startup PRIVATE NG2_VERSION="${PROJECT_VERSION}")
     rexglue_switch_configure_target(ng2-startup)
     rexglue_switch_add_nro(ng2-startup
         NAME "NG2 Recompiled" AUTHOR "aniikiki" VERSION "${PROJECT_VERSION}"

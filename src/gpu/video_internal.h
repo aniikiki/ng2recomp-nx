@@ -64,6 +64,9 @@ void RunBeginIndexedVertices(uint32_t device, uint32_t primitive, uint32_t baseV
                              uint32_t stride, uint32_t indexData, uint32_t vertexData);
 void RunSwap(uint32_t device, uint32_t frontBuffer, bool isFirstPass, bool advanceLogicFrame,
              bool fromWorker, bool keepAlive);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+void ReleaseSwapProducer();
+#endif
 int32_t ConfiguredPresentMode();
 bool VfrWantsMailbox(int32_t configuredMode);
 

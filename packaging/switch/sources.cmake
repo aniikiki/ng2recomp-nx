@@ -19,9 +19,12 @@ set(NG2_FILES
 list(TRANSFORM NG2_FILES PREPEND "${NG2}/src/")
 list(APPEND NG2_FILES "${NG2}/packaging/switch/settings.cpp")
 
-# A release number can span many local builds. Match the Switch capture to
-# the Docker baseline using their shared inputs, without rebuilding the PPC
-# partitions or embedding filenames from either build directory.
+# Only the boot message and in-game overlay consume the version string.
+set_property(SOURCE "${NG2}/packaging/switch/main.cpp" "${NG2}/src/perf_overlay.cpp"
+    APPEND PROPERTY COMPILE_DEFINITIONS NG2_VERSION="${NG2_NX_VERSION}")
+
+# Hash the effective package version. VERSION is written only after
+# verification, so a build in progress may have a newer number.
 set(probe "${NG2}/packaging/switch/calibration.cpp")
 list(APPEND NG2_FILES "${probe}")
 file(GLOB_RECURSE probe_headers CONFIGURE_DEPENDS "${NG2}/src/*.h" "${NG2}/src/*.hpp"
@@ -29,10 +32,13 @@ file(GLOB_RECURSE probe_headers CONFIGURE_DEPENDS "${NG2}/src/*.h" "${NG2}/src/*
 file(GLOB probe_scripts CONFIGURE_DEPENDS "${NG2}/packaging/switch/*.patch" "${NG2}/packaging/switch/*.cmake")
 set(probe_inputs ${NG2_FILES} ${probe_headers} ${probe_scripts} "${NG2}/packaging/switch/main.cpp"
     "${NG2}/packaging/switch/platform.cpp" "${NG2}/packaging/switch/CMakeLists.txt"
-    "${NG2}/packaging/switch/host/smoke.cmake" "${NG2}/packaging/switch/visibility.py"
-    "${NG2}/packaging/switch/VERSION" "${NG2}/packaging/ng2-pipelines-seed.bin")
+    "${NG2}/packaging/switch/host/smoke.cmake" "${NG2}/packaging/switch/host/instance_shaders.py"
+    "${NG2}/packaging/switch/host/indirect.cpp"
+    "${NG2}/packaging/switch/visibility.py"
+    "${NG2}/packaging/switch/native_vmx.py" "${NG2}/packaging/switch/shaders.py" "${NG2}/packaging/switch/cache.py"
+    "${NG2}/packaging/ng2-pipelines-seed.bin")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${probe_inputs})
-set(probe_hashes "")
+set(probe_hashes "version=${NG2_NX_VERSION}\n")
 foreach(input IN LISTS probe_inputs)
     file(SHA256 "${input}" digest)
     string(APPEND probe_hashes "${digest}")

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -37,6 +38,10 @@
 #include "gpu/guest.h"
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
 #include "packaging/switch/diagnostics.h"
+#include "packaging/switch/native.h"
+#include "packaging/switch/native_bank.h"
+#include "packaging/switch/register_blocks.h"
+#include "packaging/switch/draw_batch.h"
 #endif
 #ifdef NG2_NX_SMOKE
 #include "packaging/switch/host/cpu_trace.h"
@@ -133,10 +138,16 @@ struct SwapArgs {
   uint8_t frontHeader[kTextureBytes];
 };
 
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+using RecordBuffer = nx::DrawBatch;
+#else
+using RecordBuffer = std::vector<uint8_t>;
+#endif
+
 struct DrawWorker {
   std::mutex mutex;
   std::condition_variable work_cv, done_cv;
-  std::vector<uint8_t> queue;  // (mutex) records not yet taken
+  RecordBuffer queue;  // (mutex) records not yet taken
   bool waiting = false;        // (mutex) the worker sleeps for work
   bool stop = false;           // (mutex)
   std::thread thread;
@@ -148,11 +159,14 @@ struct DrawWorker {
   // waiters only once it gets there, not at every record.
   std::atomic<uint64_t> wakeAt{~0ull};
   uint64_t lastSwapRecord = 0;  // (producer) the last Swap's record count
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  uint64_t consumedSwap = 0;  // (mutex) guest reads complete, replay may still be waiting on the GPU
+#endif
 
   // The game's render thread's side.
   std::mutex producer;
   size_t recordStart = 0;  // offset in localQueue, valid across reallocations
-  std::vector<uint8_t> localQueue;  // batched records awaiting flush to queue
+  RecordBuffer localQueue;  // batched records awaiting flush to queue
   uint64_t localCount = 0;          // number of records in localQueue
   // Dirty 64B-block masks (MSB-first, from sub_83767A10) for 0x780..0x2780.
   std::atomic<uint64_t> dirtyVsConsts{~0ull};
@@ -174,7 +188,7 @@ struct DrawWorker {
   // its data, which the game writes after the call.
   struct {
     bool pending = false;
-    std::vector<uint8_t> record;
+    RecordBuffer record;
     uint32_t vertexData = 0, vertexBytes = 0, indexData = 0, indexBytes = 0;
     std::thread::id thread;  // the one writing its data
   } inl;
@@ -196,8 +210,8 @@ struct DrawWorker {
 DrawWorker& g_worker = *new DrawWorker;
 
 // TU3 also reuses non-bone streams as soon as Swap returns. On Switch the
-// worker can run in parallel with the producer within a pass, but must
-// finish reading those streams before the next pass starts.
+// worker must finish reading those streams before the next pass starts.
+// A guest-safe Swap can signal this earlier than completion of replay.
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
 constexpr bool kFinishCurrentSwap = true;
 #else
@@ -253,10 +267,14 @@ void TrimExtraStagingHalf(std::vector<StagingChunk>& chunks) {
 }
 
 inline void Put(const void* data, size_t bytes) {
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  g_worker.localQueue.append(data, bytes);
+#else
   if (!bytes) return;
   auto& r = g_worker.localQueue;
   const auto* src = static_cast<const uint8_t*>(data);
   r.insert(r.end(), src, src + bytes);
+#endif
 }
 template <class T>
 void Put(const T& value) {
@@ -290,15 +308,20 @@ inline bool BlockEqual64(const uint8_t* a, const uint8_t* b) {
 }
 
 // Starts a record: its header, then the device's changed blocks.
-void BeginRecord(Rec type, uint32_t device) {
+void BeginRecord(Rec type, uint32_t device, uint32_t fetchBlocks = ~0u) {
   auto& w = g_worker;
   w.recordStart = w.localQueue.size();
-  Put(RecHeader{type, 0});
+  struct Start { RecHeader header; uint32_t blocks; };
+  static_assert(sizeof(Start) == sizeof(RecHeader) + 4);
+  Put(Start{{type, 0}, 0});
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  bool fullConsts = nx::consumeDirty(w.dirtyConstsFull);
+#else
   bool fullConsts = w.dirtyConstsFull.exchange(false, std::memory_order_relaxed);
-  if (device != w.device) {
+#endif
+  const bool reset = device != w.device;
+  if (reset) {
     w.device = device;
-    std::memset(w.shadow, 0xA5, sizeof(w.shadow));  // all blocks sent again
-    w.shadow[kWindowBegin] ^= 0xFF;
     w.surfaceValid = false;
     w.ibValid = false;
     w.declValid = false;
@@ -311,18 +334,27 @@ void BeginRecord(Rec type, uint32_t device) {
   if (forceFullScan) {
     fullConsts = true;
   }
-  size_t countAt = w.localQueue.size();
-  Put(uint32_t(0));
+  const size_t countAt = w.recordStart + sizeof(RecHeader);
   uint32_t count = 0;
   const uint8_t* dev = guest::Virtual(device);
-  auto checkBlock = [&](uint32_t off) {
-    if (BlockEqual64(dev + off, w.shadow + off)) {
-      return;
-    }
+  auto storeBlock = [&](uint32_t off) {
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+    struct Delta { uint32_t address; uint8_t data[kBlock]; };
+    static_assert(sizeof(Delta) == 4 + kBlock);
+    Delta delta;
+    delta.address = off;
+    std::memcpy(delta.data, dev + off, kBlock);
+    std::memcpy(w.shadow + off, delta.data, kBlock);
+    Put(delta);
+#else
     std::memcpy(w.shadow + off, dev + off, kBlock);
     Put(off);
     Put(w.shadow + off, kBlock);
+#endif
     count++;
+  };
+  auto checkBlock = [&](uint32_t off) {
+    if (reset || !BlockEqual64(dev + off, w.shadow + off)) storeBlock(off);
   };
 
   constexpr uint32_t kVsConstsBegin = 0x780;
@@ -330,14 +362,43 @@ void BeginRecord(Rec type, uint32_t device) {
   constexpr uint32_t kConstsEnd = 0x2780;
 
   // 1. Fetch constants (0x480..0x780, 12 blocks).
-  for (uint32_t off = kWindowBegin; off < kVsConstsBegin; off += kBlock) {
-    checkBlock(off);
+  // Only ordinary draws consume the pre-clear mask. An inline, clear,
+  // resolve or device transition must resynchronize the entire bank.
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  // Both inline entry points end in Draw() and read the same register
+  // ranges. Only kDraw has a pre-clear fetch mask. The inline payload
+  // replaces slot 95 later, after all 12 fetch blocks have been synced.
+  const bool draw = (type == Rec::kDraw || type == Rec::kInline) && !fullConsts && nx::NativeEnabled();
+  if (draw && type == Rec::kDraw && fetchBlocks != ~0u) {
+    // The last two blocks also hold dynamic and bone streams.
+    fetchBlocks |= 0xc00u;
+    for (auto bits = fetchBlocks; bits; bits &= bits - 1)
+      checkBlock(kWindowBegin + __builtin_ctz(bits) * kBlock);
+#ifdef NG2_NX_SMOKE
+    if (ng2::nx::CompareNative()) {
+      static thread_local uint64_t checked = 0;
+      ng2::nx::Compared("fetch", checked,
+          std::memcmp(dev + kWindowBegin, w.shadow + kWindowBegin, kVsConstsBegin - kWindowBegin) == 0);
+    }
+#endif
+  } else
+#endif
+  {
+    for (uint32_t off = kWindowBegin; off < kVsConstsBegin; off += kBlock) checkBlock(off);
   }
 
   // 2. Float constants (0x780..0x2780, 128 blocks): only check blocks marked
   //    dirty by D3D's sub_83767A10 unless a full sync was requested.
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  uint64_t vsMask = nx::consumeDirty(w.dirtyVsConsts);
+#else
   uint64_t vsMask = w.dirtyVsConsts.exchange(0, std::memory_order_relaxed);
+#endif
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  uint64_t psMask = nx::consumeDirty(w.dirtyPsConsts);
+#else
   uint64_t psMask = w.dirtyPsConsts.exchange(0, std::memory_order_relaxed);
+#endif
   if (fullConsts) {
     for (uint32_t off = kVsConstsBegin; off < kConstsEnd; off += kBlock) {
       checkBlock(off);
@@ -356,8 +417,34 @@ void BeginRecord(Rec type, uint32_t device) {
   }
 
   // 3. Booleans, registers and shader objects (0x2780..0x3200, 42 blocks).
-  for (uint32_t off = kConstsEnd; off < kWindowEnd; off += kBlock) {
-    checkBlock(off);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  if (draw) {
+    // Match Register(), the boolean bank, declaration, scissor switches,
+    // buffer pointers, stream strides, scissor rect and shader objects.
+    static_assert(kBlock == 64);
+    auto group = [&](uint32_t off) {
+      auto mask = nx::changedRegisters(dev + off, w.shadow + off);
+      for (; mask; mask &= mask - 1) storeBlock(off + __builtin_ctz(mask) * kBlock);
+#ifdef NG2_NX_SMOKE
+      if (nx::CompareNative()) {
+        static thread_local uint64_t checks[2]{};
+        const bool inl = type == Rec::kInline;
+        nx::Compared(inl ? "inline-blocks" : "register-blocks", checks[inl],
+                     !std::memcmp(dev + off, w.shadow + off, 4 * kBlock));
+      }
+#endif
+    };
+    checkBlock(0x2780);
+    group(0x2880);
+    group(0x2980);
+    checkBlock(0x2e00);
+    checkBlock(0x2e40);
+    group(0x3080);
+    checkBlock(0x3180);
+  } else
+#endif
+  {
+    for (uint32_t off = kConstsEnd; off < kWindowEnd; off += kBlock) checkBlock(off);
   }
 
   std::memcpy(w.localQueue.data() + countAt, &count, 4);
@@ -370,34 +457,32 @@ void PutSurfaces(uint32_t device) {
   auto& w = g_worker;
   uint8_t presentMask = 0;
   uint8_t changedMask = 0;
-  uint8_t objects[kSurfaceCount][kSurfaceBytes];
+  uint8_t object[kSurfaceBytes];
   for (uint32_t i = 0; i < kSurfaceCount; i++) {
     uint32_t surface = guest::Load32(device + kSurfaceFields + i * 4);
     if (surface) {
       presentMask |= uint8_t(1u << i);
-      std::memcpy(objects[i], guest::Virtual(surface), kSurfaceBytes);
+      std::memcpy(object, guest::Virtual(surface), kSurfaceBytes);
       if (!w.surfaceValid || !(w.surfaceShadowPresent & (1u << i)) ||
-          std::memcmp(objects[i], w.surfaceShadow[i], kSurfaceBytes) != 0) {
+          std::memcmp(object, w.surfaceShadow[i], kSurfaceBytes) != 0) {
         changedMask |= uint8_t(1u << i);
-        std::memcpy(w.surfaceShadow[i], objects[i], kSurfaceBytes);
+        std::memcpy(w.surfaceShadow[i], object, kSurfaceBytes);
       }
     }
   }
   w.surfaceShadowPresent = presentMask;
   w.surfaceValid = true;
-  Put(presentMask);
-  Put(changedMask);
-  for (uint32_t i = 0; i < kSurfaceCount; i++) {
-    if (changedMask & (1u << i)) {
-      Put(objects[i], kSurfaceBytes);
-    }
+  const uint8_t masks[] = {presentMask, changedMask};
+  Put(masks);
+  for (uint32_t bits = changedMask; bits; bits &= bits - 1) {
+    Put(w.surfaceShadow[std::countr_zero(bits)], kSurfaceBytes);
   }
 }
 
 void DrawWorkerThread();
 void FlushInline();
 void FlushLocalQueue();
-void WaitForWorker(uint64_t records);
+void WaitForWorker(uint64_t records, bool swapProducer = false);
 
 // The worker is used (under the producer lock): started on first use; without
 // its guest memory the calls run at once. If disabled at runtime after being
@@ -479,7 +564,11 @@ void FlushLocalQueue() {
     if (w.queue.empty()) {
       w.queue.swap(w.localQueue);
     } else {
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+      w.queue.append(w.localQueue.data(), w.localQueue.size());
+#else
       w.queue.insert(w.queue.end(), w.localQueue.begin(), w.localQueue.end());
+#endif
       w.localQueue.clear();
     }
     wake = w.waiting;
@@ -611,27 +700,32 @@ void BeginInline(uint32_t device, const InlineArgs& args, uint32_t vertexData,
                  uint32_t indexData) {
   auto& w = g_worker;
   NoteBonePaletteFetch(device);
+  // The producer lock spans the two swaps. Build directly in the pending
+  // buffer, keeping incomplete records out of batches and other threads'
+  // GPU steps. FlushInline still snapshots the finished vertices later.
+  w.inl.record.clear();
+  w.localQueue.swap(w.inl.record);
   BeginRecord(Rec::kInline, device);
   PutSurfaces(device);
   Put(args);
   PutDrawCopies(device, false);
-  // Only inline records span calls. Keep their unfinished bytes out of any
-  // batch that a GPU step may flush while waiting for the vertices.
-  w.inl.record.assign(w.localQueue.begin() + w.recordStart, w.localQueue.end());
-  w.localQueue.resize(w.recordStart);
+  w.localQueue.swap(w.inl.record);
   w.inl.pending = true;
   w.inl.thread = std::this_thread::get_id();
   w.inl.vertexData = vertexData, w.inl.vertexBytes = args.vertexBytes;
   w.inl.indexData = indexData, w.inl.indexBytes = args.indexBytes;
 }
 
-void WaitForWorker(uint64_t records) {
+void WaitForWorker(uint64_t records, [[maybe_unused]] bool swapProducer) {
   auto& w = g_worker;
   if (w.done.load(std::memory_order_acquire) >= records) {
     return;
   }
   std::unique_lock lock(w.mutex);
   w.done_cv.wait(lock, [&] {
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+    if (swapProducer && w.consumedSwap >= records) return true;
+#endif
     if (w.done.load(std::memory_order_seq_cst) >= records || w.stop) {
       return true;
     }
@@ -744,6 +838,9 @@ void ApplyDrawCopies(const uint8_t*& at, bool indexed) {
     uint32_t bytes;
     std::memcpy(&bytes, at, 4);
     at += 4;
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+    if (nx::replayBank) nx::replayBank->Decode(g_worker.mirror + kMirrorDeclaration, at, bytes);
+#endif
     std::memcpy(m + kMirrorDeclaration, at, bytes);
     at += bytes;
   }
@@ -777,6 +874,9 @@ void Replay(const uint8_t* p) {
   for (uint32_t i = 0; i < count; i++) {
     uint32_t off;
     std::memcpy(&off, at, 4);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+    if (nx::replayBank) nx::replayBank->Update(off, at + 4);
+#endif
     std::memcpy(mirror + off, at + 4, kBlock);
     at += 4 + kBlock;
   }
@@ -932,7 +1032,13 @@ void DrawWorkerThread() {
   pthread_setname_np(pthread_self(), "Draw Worker");
 #endif
   auto& w = g_worker;
-  std::vector<uint8_t> batch;
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  static nx::NativeBank bank;
+  bank = {};
+  bank.mirror = w.mirror;
+  nx::replayBank = nx::NativeEnabled() ? &bank : nullptr;
+#endif
+  RecordBuffer batch;
   for (;;) {
     {
       std::unique_lock lock(w.mutex);
@@ -956,6 +1062,20 @@ void DrawWorkerThread() {
 }
 
 }  // namespace
+
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+void detail::ReleaseSwapProducer() {
+  auto& w = g_worker;
+  // Only the replay thread calls this, inside its current Swap. Do not
+  // advance done: GPU step callbacks, resource retirement and drains must
+  // still wait for MarkReplayed after the entire record has finished.
+  {
+    std::lock_guard lock(w.mutex);
+    w.consumedSwap = w.done.load(std::memory_order_relaxed) + 1;
+  }
+  w.done_cv.notify_all();
+}
+#endif
 
 void StopDrawWorker() {
   auto& w = g_worker;
@@ -1211,7 +1331,7 @@ void OnSwap(uint32_t device, uint32_t frontBuffer, bool keepAlive) {
     swaps = kFinishCurrentSwap ? g_worker.lastSwapRecord : previous;
     estSwapNs = g_worker.avgSwapWorkNs.load(std::memory_order_acquire);
   }
-  WaitForWorker(swaps);
+  WaitForWorker(swaps, kFinishCurrentSwap);
   if (activeHighFps) {
     if (vfrFrame) {
       ng2::high_fps::LatchVfrContinueAfterSwap(mightLoop, estSwapNs, fifoPresent);
@@ -1258,7 +1378,7 @@ void OnDirtyFloatConstants(uint32_t device, uint64_t mask, uint32_t srcPtr) {
 }
 
 void OnDraw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t count,
-            bool indexed, uint32_t startIndex) {
+            bool indexed, uint32_t startIndex, uint32_t fetchBlocks) {
   g_lastDevice = device;
   std::unique_lock lock(g_worker.producer);
   if (!Recording()) {
@@ -1268,7 +1388,7 @@ void OnDraw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t 
   }
   FlushInline();
   NoteBonePaletteFetch(device);
-  BeginRecord(Rec::kDraw, device);
+  BeginRecord(Rec::kDraw, device, fetchBlocks);
   PutSurfaces(device);
   Put(DrawArgs{primitive, startVertex, count, indexed ? 1u : 0u, startIndex});
   PutDrawCopies(device, indexed);

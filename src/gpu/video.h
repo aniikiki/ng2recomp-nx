@@ -67,7 +67,7 @@ void OnSwap(uint32_t device, uint32_t frontBuffer, bool keepAlive);
 bool PresentsBeforeSwapWait();
 void OnCreateShader(uint32_t object, uint32_t container, bool pixel);
 void OnDraw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t count,
-            bool indexed, uint32_t startIndex);
+            bool indexed, uint32_t startIndex, uint32_t fetchBlocks);
 // Immediate-mode draws: the game writes the data into the returned memory
 // after the call; the draw is recorded at the next hooked call.
 void OnBeginVertices(uint32_t device, uint32_t primitive, uint32_t vertexCount, uint32_t stride,

@@ -46,6 +46,8 @@
 #include "../high_fps/high_fps.h"
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
 #include "packaging/switch/diagnostics.h"
+#include "packaging/switch/native.h"
+#include "packaging/switch/native_draw.h"
 
 // TU3 XGOffsetBaseTextureAddress. Keep the guest's relocation intact and
 // pass only the resulting descriptor to the renderer while loading.
@@ -141,15 +143,161 @@ void LogDrawStack(PPCContext& ctx, const char* kind) {
 
 }  // namespace
 
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+// SetTexture. Keep the resource retirement queue and unbinding on TU3's
+// path. A normal rebind only stamps the old resource, if present.
+REX_EXTERN(__imp__sub_83759978);
+REX_HOOK_RAW(sub_83759978) {
+  using namespace ng2::guest;
+  const uint32_t dev = ctx.r3.u32, slot = ctx.r4.u32, tex = ctx.r5.u32;
+  if (!ng2::nx::NativeEnabled() || !tex || slot >= 26) {
+    __imp__sub_83759978(ctx, base);
+    return;
+  }
+  auto* device = Virtual(dev);
+  const uint32_t object = dev + 12536 + slot * 4;
+  const uint32_t previous = Load32(object);
+  const uint32_t stamp = previous ? Load32(dev + 10908) : 0;
+  if (previous && !stamp && (Load32(dev + 10912) & Load32(previous))) {
+    __imp__sub_83759978(ctx, base);
+    return;
+  }
+  auto* dst = device + 0x480 + 24 * slot;
+  const auto binding = ng2::nx::BindTexture(dst, Virtual(tex + 28),
+      device[11942 + slot], device[11968 + slot]);
+  const uint64_t mask = Load64(dev + 24) | ctx.r6.u64;
+#ifdef NG2_NX_SMOKE
+  if (ng2::nx::CompareNative()) {
+    static thread_local uint64_t checked;
+    __imp__sub_83759978(ctx, base);
+    ng2::nx::Compared("texture", checked, Load32(object) == tex && Load64(dev + 24) == mask &&
+        (!stamp || Load32(previous + 8) == stamp) && ctx.r3.u32 == binding.minMip &&
+        !std::memcmp(dst, binding.data, sizeof(binding.data)));
+    return;
+  }
+#endif
+  std::memcpy(dst, binding.data, sizeof(binding.data));
+  Store64(dev + 24, mask);
+  Store32(object, tex);
+  if (stamp) Store32(previous + 8, stamp);
+  ctx.r3.u64 = binding.minMip;
+}
+
+// TU3 uploads vec4s without changing their byte order. Do not use memcpy
+// for overlapping spans or for the guest's aligned-down destination case.
+REX_EXTERN(__imp__sub_83760980);
+REX_HOOK_RAW(sub_83760980) {
+  using namespace ng2::guest;
+  const uint32_t dev = ctx.r3.u32, reg = ctx.r4.u32, src = ctx.r5.u32, n = ctx.r6.u32;
+  const uint32_t dst = dev + 0x780u + reg * 16, size = n * 16;
+  if (!ng2::nx::NativeEnabled() || (dev & 15) || !n || n > 256 || reg > 256 - n ||
+      !src || uint64_t(src) + size > 0xe0000000u || uint64_t(dev) + 0x1780 > 0xe0000000u ||
+      (src < dst + size && dev < src + size)) {
+    __imp__sub_83760980(ctx, base);
+    return;
+  }
+  const auto mask = Load64(dev) | ctx.r7.u64;
+#ifdef NG2_NX_SMOKE
+  if (ng2::nx::CompareNative()) {
+    static thread_local uint64_t checked = 0;
+    __imp__sub_83760980(ctx, base);
+    ng2::nx::Compared("vs-copy", checked, Load64(dev) == mask &&
+                      std::memcmp(Virtual(dst), Virtual(src), size) == 0);
+    return;
+  }
+#endif
+  std::memcpy(Virtual(dst), Virtual(src), size);
+  Store64(dev, mask);
+}
+
+REX_EXTERN(sub_837687A8);
+REX_EXTERN(sub_837672D8);
+REX_EXTERN(sub_8375FB58);
+namespace {
+template <bool Indexed, typename Original>
+uint32_t SubmitDraw(PPCContext& ctx, uint8_t* base, Original original, uint32_t dev,
+                    uint32_t primitive, uint32_t start, uint32_t count, uint32_t first) {
+  using namespace ng2::guest;
+  uint32_t cursor = Load32(dev + 48);
+  if (!ng2::nx::NativeEnabled() || !ng2::video::IsNativeRenderer() ||
+      !ng2::nx::SimpleDraw(count, cursor, Load32(dev + 56), Virtual(dev)[10940]) ||
+      (Indexed && !Load32(dev + 12428))) {
+    original(ctx, base);
+    return ~0u;
+  }
+  // Snapshot all five masks together, as in both TU3 draw entry points.
+  const uint64_t fetch = Load64(dev + 24);
+  const uint32_t blocks = ng2::nx::FetchBlocks(uint32_t(fetch));
+  auto make = [&] {
+    const uint32_t ib = Indexed ? Load32(dev + 12428) : 0;
+    const uint8_t mode = Virtual(dev)[12179];
+    return ng2::nx::MakePacket(Indexed, primitive, start, count, first,
+        Indexed ? Load32(ib) : 0, Indexed ? Load32(ib + 24) : 0, mode, Virtual(dev)[12114 + mode]);
+  };
+#ifdef NG2_NX_SMOKE
+  if (ng2::nx::CompareNative()) {
+    static thread_local uint64_t checked = 0;
+    // The shader binder may have emitted its own packets or wrapped the ring.
+    original(ctx, base);
+    const auto packet = make();
+    const auto at = ctx.r3.u32;
+    ng2::nx::Compared(Indexed ? "indexed" : "vertices", checked,
+        Load32(dev + 48) == at + packet.bytes - 4 &&
+        std::memcmp(Virtual(at), packet.data, packet.bytes) == 0);
+    return blocks;
+  }
+#endif
+  const auto vs = Load64(dev), ps = Load64(dev + 8), misc = Load64(dev + 32);
+  auto state = Load64(dev + 16);
+  if (vs) { ng2::video::OnDirtyFloatConstants(dev, vs, dev + 0x780); Store64(dev, 0); }
+  if (ps) { ng2::video::OnDirtyFloatConstants(dev, ps, dev + 0x1780); Store64(dev + 8, 0); }
+  // Preserve shader binding, resource references and ring rollover. Only
+  // bypass the dirty-register packet writers the native renderer ignores.
+  if (state) {
+    if (state & 0x1e0000) {
+      ctx.r4.u64 = state;
+      sub_837687A8(ctx, base);
+      state = ctx.r3.u64;
+    }
+    if (state & Load64(dev + 40)) {
+      ctx.r3.u64 = dev;
+      ctx.r4.u64 = state;
+      ctx.r5.u64 = Load32(dev + 10560);
+      sub_837672D8(ctx, base);
+    }
+    Store64(dev + 16, 0);
+  }
+  if (fetch) Store64(dev + 24, 0);
+  if (misc) Store64(dev + 32, 0);
+  cursor = Load32(dev + 48);
+  if (cursor > Load32(dev + 56)) {
+    ctx.r3.u64 = dev;
+    sub_8375FB58(ctx, base);
+    cursor = ctx.r3.u32;
+  }
+  const auto packet = make();
+  std::memcpy(Virtual(cursor + 4), packet.data, packet.bytes);
+  Store32(dev + 48, cursor + packet.bytes);
+  ctx.r3.u64 = cursor + 4;
+  return blocks;
+}
+}  // namespace
+#endif
+
 // DrawVertices(dev, prim type, start vertex, vertex count)
 REX_EXTERN(__imp__sub_83761EA8);
 REX_HOOK_RAW(sub_83761EA8) {
   if (StatsEnabled()) g_counters.draws++;
   LogDrawStack(ctx, "vertices");
   uint32_t device = ctx.r3.u32, primitive = ctx.r4.u32, start = ctx.r5.u32, count = ctx.r6.u32;
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  const auto blocks = SubmitDraw<false>(ctx, base, __imp__sub_83761EA8, device, primitive, start, count, 0);
+#else
+  constexpr auto blocks = ~0u;
   __imp__sub_83761EA8(ctx, base);
+#endif
   if (ng2::video::IsNativeRenderer()) {
-    ng2::video::OnDraw(device, primitive, start, count, false, 0);
+    ng2::video::OnDraw(device, primitive, start, count, false, 0, blocks);
   }
 }
 
@@ -160,9 +308,14 @@ REX_HOOK_RAW(sub_83762290) {
   LogDrawStack(ctx, "indexed");
   uint32_t device = ctx.r3.u32, primitive = ctx.r4.u32, baseVertex = ctx.r5.u32;
   uint32_t startIndex = ctx.r6.u32, count = ctx.r7.u32;
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  const auto blocks = SubmitDraw<true>(ctx, base, __imp__sub_83762290, device, primitive, baseVertex, count, startIndex);
+#else
+  constexpr auto blocks = ~0u;
   __imp__sub_83762290(ctx, base);
+#endif
   if (ng2::video::IsNativeRenderer()) {
-    ng2::video::OnDraw(device, primitive, baseVertex, count, true, startIndex);
+    ng2::video::OnDraw(device, primitive, baseVertex, count, true, startIndex, blocks);
   }
 }
 

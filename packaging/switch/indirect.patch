@@ -1,0 +1,31 @@
+diff --git a/app/thirdparty/plume/plume_deko3d.h b/app/thirdparty/plume/plume_deko3d.h
+--- a/app/thirdparty/plume/plume_deko3d.h
++++ b/app/thirdparty/plume/plume_deko3d.h
+@@ -425,4 +425,5 @@
+         void drawInstanced(uint32_t vertexCountPerInstance, uint32_t instanceCount, uint32_t startVertexLocation, uint32_t startInstanceLocation) override;
+         void drawIndexedInstanced(uint32_t indexCountPerInstance, uint32_t instanceCount, uint32_t startIndexLocation, int32_t baseVertexLocation, uint32_t startInstanceLocation) override;
++        void drawIndexedImpl(uint32_t indexCount, uint32_t instanceCount, uint32_t startIndex, int32_t baseVertex, uint32_t startInstance, DkGpuAddr indirect);
+         void setPipeline(const RenderPipeline *pipeline) override;
+         void setComputePipelineLayout(const RenderPipelineLayout *pipelineLayout) override;
+diff --git a/app/thirdparty/plume/plume_deko3d_commands.cpp b/app/thirdparty/plume/plume_deko3d_commands.cpp
+--- a/app/thirdparty/plume/plume_deko3d_commands.cpp
++++ b/app/thirdparty/plume/plume_deko3d_commands.cpp
+@@ -733,4 +733,8 @@
+ 
+     void Deko3DCommandList::drawIndexedInstanced(uint32_t indexCount, uint32_t instanceCount, uint32_t startIndex, int32_t baseVertex, uint32_t startInstance) {
++        drawIndexedImpl(indexCount, instanceCount, startIndex, baseVertex, startInstance, 0);
++    }
++
++    void Deko3DCommandList::drawIndexedImpl(uint32_t indexCount, uint32_t instanceCount, uint32_t startIndex, int32_t baseVertex, uint32_t startInstance, DkGpuAddr indirect) {
+         if (!graphicsPipeline || !graphicsPipeline->valid || !indexAddress)
+             return;
+@@ -740,5 +744,8 @@
+             bindTextures();
+         flushBarriers();
+-        dkCmdBufDrawIndexed(cmd, graphicsPipeline->primitive, indexCount, instanceCount, startIndex, baseVertex, startInstance);
++        if (indirect)
++            dkCmdBufDrawIndexedIndirect(cmd, graphicsPipeline->primitive, indirect);
++        else
++            dkCmdBufDrawIndexed(cmd, graphicsPipeline->primitive, indexCount, instanceCount, startIndex, baseVertex, startInstance);
+         if (const uint32_t seq = crumb(this, device, cmd, kCrumbDrawIndexed, indexCount, instanceCount, startIndex)) {
+             g_crumbs[seq & (kCrumbRing - 1)].addr = indexAddress;

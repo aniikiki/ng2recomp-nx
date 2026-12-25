@@ -6,7 +6,7 @@ struct PushConstants
 {
     uint TextureIndex;
     uint SamplerIndex;
-    uint GammaTableIndex;  // 256x1, 0 = none
+    uint GammaTableIndex;  // 256x1 RGB or 256x3 endpoint pairs, 0 = none
 };
 
 [[vk::push_constant]] ConstantBuffer<PushConstants> g_PushConstants;
@@ -20,8 +20,16 @@ float ApplyGamma(Texture2D<float4> table, float value, uint channel)
 {
     float position = value > 0.0 ? min(value, 1.0) * 255.0 : 0.0;  // NaN to 0
     int index = min(int(position), 254);
+#ifdef NG2_NX_GAMMA_PAIRS
+    // One RG16 load supplies both endpoints. Interpolate in the original
+    // precision, without delegating the weights to the texture filter.
+    float2 pair = table.Load(int3(index, channel, 0)).xy;
+    float low = pair.x;
+    float high = pair.y;
+#else
     float low = table.Load(int3(index, 0, 0))[channel];
     float high = table.Load(int3(index + 1, 0, 0))[channel];
+#endif
     return lerp(low, high, position - float(index));
 }
 
@@ -29,6 +37,11 @@ float4 main(in float4 position : SV_Position, in float2 texCoord : TEXCOORD0) : 
 {
     Texture2D<float4> source = g_Texture2DDescriptorHeap[g_PushConstants.TextureIndex];
     SamplerState samplerState = g_SamplerDescriptorHeap[g_PushConstants.SamplerIndex];
+#ifdef NG2_PRESENT_SINGLE_TAP
+    // The guarded full-window pipeline only enlarges or copies a source.
+    // The general filter below then has taps=(1,1) and start=texCoord.
+    float4 color = source.SampleLevel(samplerState, texCoord, 0);
+#else
     // Larger than the window (a render scale above 1): average a grid of
     // bilinear taps over the pixel's footprint, up to 4x4, rather than one tap
     // that would skip texels.
@@ -47,6 +60,7 @@ float4 main(in float4 position : SV_Position, in float2 texCoord : TEXCOORD0) : 
         }
     }
     color /= float(taps.x * taps.y);
+#endif
     if (g_PushConstants.GammaTableIndex != 0)
     {
         Texture2D<float4> table = g_Texture2DDescriptorHeap[g_PushConstants.GammaTableIndex];

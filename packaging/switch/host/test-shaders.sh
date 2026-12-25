@@ -26,7 +26,7 @@ for input in "$out/input/default.img" "$x"/*.cpp "$x"/*.h "$d/thirdparty/smol-v/
 done
 for hlsl in src/gpu/shaders/*.hlsl; do
     name=$(basename "$hlsl" .hlsl)
-    "$d/thirdparty/dxc-bin/bin/$arch/dxc-linux" -T "${name: -2}_6_0" -E main -spirv \
+    "$d/thirdparty/dxc-bin/bin/$arch/dxc-linux" -T "${name: -2}_6_0" -E main -DNG2_NX_GAMMA_PAIRS -spirv \
         -fvk-use-dx-layout -HV 2021 -Qstrip_debug -Fo "$out/$name.spv" "$hlsl"
     cmake -DINPUT="$out/$name.spv" -DOUTPUT="$out/$name.cpp" -DNAME=g_"$name" -P cmake/embed_spirv.cmake
 done
