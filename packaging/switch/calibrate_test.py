@@ -55,6 +55,38 @@ class CalibrationTest(unittest.TestCase):
         self.assertEqual(rows[0]["match"], "discontinuous_or_missing_cpu")
         self.assertEqual(rows[-1]["match"], "aligned")
 
+    def test_full_scene_header_and_legacy_projection(self):
+        def full(state):
+            lines = records("docker")
+            lines[1] += " scene_policy=full"
+            lines[2] += ",tu3_scene"
+            for i, line in enumerate(lines):
+                if " samples " in line:
+                    lines[i] = line.replace("/", f",{state}/") + f",{state}"
+            return lines
+        for state in range(4):
+            self.assertEqual([r["tu3_scene"] for r in self.load(full(state)).frames], [state] * 25)
+        with self.assertRaisesRegex(ValueError, "bad sample"):
+            self.load(full(4))
+        lost = full(1)
+        lost[1] = lost[1].split(" scene_policy=")[0]
+        with self.assertRaisesRegex(ValueError, "sample layout"):
+            self.load(lost)
+        with self.assertRaisesRegex(ValueError, "scene policies"):
+            self.compare(full(2))
+        steady = full(1)
+        steady[1] += " shadow_policy=steady"
+        ref = self.load(steady)
+        ref.meta["source"] = "switch"
+        self.assertTrue(cal.paired_factors(ref, self.load(steady), self.load(steady)))
+        with self.assertRaisesRegex(ValueError, "shadow policies"):
+            cal.paired_factors(ref, self.load(steady), self.load(full(1)))
+        with self.assertRaisesRegex(ValueError, "shadow policies"):
+            cal.paired_factors(ref, self.load(full(1)), self.load(steady))
+        steady[1] = steady[1].replace("shadow_policy=steady", "shadow_policy=unknown")
+        with self.assertRaisesRegex(ValueError, "unknown shadow policy"):
+            self.load(steady)
+
     def test_unique_opening_alignment(self):
         original = self.load(records())
         replay = self.load(records("docker"))

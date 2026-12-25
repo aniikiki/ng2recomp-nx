@@ -41,6 +41,35 @@ class TimingTest(unittest.TestCase):
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
+    def test_profile_coverage(self):
+        def window(s, cpu):
+            return (f"==== {s} s | mode: normal | game 35.2 fps | CPU total {cpu}% | "
+                    "faults/s: emulated read 0, SDK handler 0")
+        queue = "     libnx per second: window queue 35.2 (0 ms)"
+        records = (window(10, 99), queue, window(10, 180),
+                   "     audio: 1884 client blocks mixed, 4 requests without data",
+                   "     audio gaps: 2 mix dropouts",
+                   "     clocks: process cores 3 (mask 0x7)", queue,
+                   '-- thread 1 "XMA Decoder (ABC)": CPU 4.0% | priority 0x2B',
+                   '-- thread 2 "Log writer": CPU 0.0% | priority 0x3B',
+                   '-- thread 3 "X83773EC8 (A)": CPU 23.2% | preferred core 1, mask 0x6',
+                   '-- thread 4 "X822F27B8 (B)": CPU 21.0% | preferred core -1, mask 0x7',
+                   '-- thread 5 "X822F27B8 (C)": CPU 25.4% | preferred core -1, mask 0x7',
+                   '-- thread 6 "unnamed": CPU 0.0% | preferred core -1, mask 0xf',
+                   window(5, 120), queue,
+                   '-- thread 1 "XMA Decoder (ABC)": CPU 1.0% | priority 0x2B',
+                   window(10, 200))
+        text = self.report(*records, args=("--profile", "--last", "2"))
+        self.assertIn("CPU total mean=160.0%", text)
+        self.assertIn("process masks 0x7", text)
+        self.assertIn("XMA Decoder mean=3.0%", text)
+        self.assertIn("guest XAudio2 mean=23.2%", text)
+        self.assertIn("guest job workers mean=46.4%", text)
+        self.assertIn("CPU 3 allowed or preferred in sampled masks (execution unverified) unnamed", text)
+        self.assertIn("Log writer mean=0.0% range=0.0–0.0% windows=1/2", text)
+        self.assertIn("blocks=1884 requests_without_data=4 mix_dropouts=2 windows=1/2", text)
+        self.assertNotIn("Audio Worker", text)
+
     def test_budget(self):
         partial = self.report(sample(1), sample(2, "gameplay"), code=1)
         self.assertIn("cutscene: OK", partial)
@@ -79,6 +108,18 @@ class TimingTest(unittest.TestCase):
         self.assertIn("min_frame_fps=29.999999", out)
         self.report(a + " max_ns=33333334 over_budget=0", sample(2, "gameplay"), code=2)
 
+    def test_sixty_hz_boundary(self):
+        args = ("--check-60",)
+        base = (sample(1, frames=60, p95=16.67, peak=16.67) +
+                " seq=1 intervals=60 end_frame=61 peak_frame=17 budget_ns=16666666")
+        ok = base + " max_ns=16666666 over_budget=0"
+        late = base + " max_ns=16666667 over_budget=1"
+        self.assertIn("cutscene: OK", self.report(ok, args=args, code=1))
+        self.assertIn("cutscene: FAIL", self.report(late, args=args, code=1))
+        self.report(late.replace("over_budget=1", "over_budget=0"), args=args, code=2)
+        self.report(ok.replace("budget_ns=16666666", "budget_ns=16666667"), args=args, code=2)
+        self.report(sample(1), args=args, code=2)
+
     def test_detailed_batches(self):
         row = (sample(1, frames=3, peak=500, p95=500) +
                " seq=1 intervals=3 end_frame=4 peak_frame=3 max_ns=500000000 over_budget=2"
@@ -89,6 +130,13 @@ class TimingTest(unittest.TestCase):
                 " draw_ns=14250000 fence_ns=2100000")
         args = ("--details",)
         output = self.report(row, batch, peak, args=args)
+        legacy = self.report("NG2 NX perf.flag enabled format=2 budget_ns=33333333",
+                             row, batch, peak, args=("--check-60",), code=1)
+        self.assertIn("All presents  intervals=3  over_budget=3", legacy)
+        newer = row.replace("over_budget=2", "over_budget=3 budget_ns=16666666")
+        compat = self.report("NG2 NX perf.flag enabled format=2 budget_ns=16666666",
+                             newer, batch, peak, code=1)
+        self.assertIn("All presents  intervals=3  over_budget=2", compat)
         self.assertIn("Verified 3 ordered intervals", output)
         self.assertIn("frame=3 event=0003", output)
         self.assertIn("draw=14.250 fence=2.100", output)

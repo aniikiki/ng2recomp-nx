@@ -13,16 +13,46 @@ def summarize_profile(path, last=None):
     windows = []
     header = re.compile(r"^==== ([\d.]+) s .*?\| game ([\d.]+) fps .*?emulated read (\d+),")
     queue = re.compile(r"\bwindow queue ([\d.]+) \(")
+    cpu = re.compile(r"CPU total (\d+)%")
+    mask = re.compile(r"process cores \d+ \(mask (0x[0-9a-fA-F]+)\)")
+    audio = re.compile(r"audio: (\d+) client blocks mixed, (\d+) requests without data")
+    gaps = re.compile(r"audio gaps: (\d+) mix dropouts")
+    # TU3 worker entry points. Several threads share the job entry.
+    # XAudio2 voice processing lives in the guest, separate from XMA and
+    # the SDK's Audio Worker. The suffix in parentheses is the thread ID.
+    roles = {"Main XThread": "guest main", "X822F16D0": "guest render",
+             "X822F27B8": "guest job workers", "X83773EC8": "guest XAudio2",
+             "XMA Decoder": "XMA Decoder", "Audio Worker": "Audio Worker",
+             "Log writer": "Log writer"}
+    thread = re.compile(r'^-- thread \d+ "([^"]+)": CPU ([\d.]+)%')
+    affinity = re.compile(r'preferred core (-?\d+), mask (0x[0-9a-fA-F]+)')
     current = None
+    counters = {}
     with path.open(errors="replace") as log:
         for line in log:
             if line.startswith("==== "):
                 current = header.match(line)
+                counters = {}
+                if match := cpu.search(line):
+                    counters["CPU total"] = int(match[1])
             elif current and (match := queue.search(line)):
                 seconds, fps, reads = map(float, current.groups())
                 if seconds > 0:
-                    windows.append((seconds, fps, reads, float(match[1])))
+                    # Thread lines follow the queue line in the same report.
+                    windows.append((seconds, fps, reads, float(match[1]), counters))
                 current = None
+            elif match := thread.match(line):
+                name = match[1].partition(" (")[0]
+                if role := roles.get(name):
+                    counters[role] = counters.get(role, 0) + float(match[2])
+                if (a := affinity.search(line)) and (int(a[1]) == 3 or int(a[2], 0) & 8):
+                    counters.setdefault("CPU 3 allowed", set()).add(match[1])
+            elif match := audio.search(line):
+                counters["blocks"], counters["missing"] = map(int, match.groups())
+            elif match := gaps.search(line):
+                counters["gaps"] = int(match[1])
+            elif match := mask.search(line):
+                counters["mask"] = match[1]
     if not windows:
         raise ValueError(f"{path}: no complete Switch profile windows")
     if last is not None:
@@ -36,9 +66,29 @@ def summarize_profile(path, last=None):
     per_queue = f"{reads / queued:.1f}" if queued else "n/a"
     print(f"{path.name}  windows={len(windows)}  {seconds:.1f}s  game_fps={frames / seconds:.2f}  "
           f"queue_hz={queued / seconds:.2f}  reads_per_queue={per_queue}")
+    masks = sorted({w[4]["mask"] for w in windows if "mask" in w[4]})
+    if masks:
+        print(f"process masks {', '.join(masks)}  100% = one CPU core")
+    for name in ("CPU total", *roles.values()):
+        seen = [(w[0], w[4][name]) for w in windows if name in w[4]]
+        if seen:
+            average = sum(t * v for t, v in seen) / sum(t for t, _ in seen)
+            values = [v for _, v in seen]
+            print(f"{name} mean={average:.1f}% range={min(values):.1f}–{max(values):.1f}% "
+                  f"windows={len(seen)}/{len(windows)}")
+    allowed = sorted({name for w in windows for name in w[4].get("CPU 3 allowed", ())})
+    if allowed:
+        print("CPU 3 allowed or preferred in sampled masks (execution unverified) " + ", ".join(allowed))
+    # Absence of an audio record must not be counted as zero dropouts.
+    covered = [w[4] for w in windows if {"blocks", "missing", "gaps"} <= w[4].keys()]
+    if covered:
+        blocks, missing, silence = (sum(c[k] for c in covered) for k in ("blocks", "missing", "gaps"))
+        print(f"audio blocks={blocks} requests_without_data={missing} mix_dropouts={silence} "
+              f"windows={len(covered)}/{len(windows)}")
 
 
-BUDGET_NS = 1_000_000_000 // 30
+BUDGET_NS = 1_000_000_000 // 60
+LEGACY_NS = 1_000_000_000 // 30
 EXACT_FIELDS = {"seq", "intervals", "end_frame", "peak_frame", "max_ns", "over_budget"}
 DEKO_COUNTERS = ("draws", "full", "fragments", "invalidate", "uploads", "compiles")
 
@@ -50,6 +100,15 @@ def command_delta(totals, seq):
         return None
     delta = {key: current[key] - prev[key] for key in DEKO_COUNTERS}
     return delta if min(delta.values()) >= 0 else None
+
+
+def recorded_budget(row):
+    # Format 2 originally counted misses against 30 Hz. Recheck each
+    # report against its own budget before applying any new threshold.
+    value = row.get("budget_ns", LEGACY_NS)
+    if value not in (BUDGET_NS, LEGACY_NS):
+        raise ValueError("unknown frame budget")
+    return value
 
 
 def validate_intervals(row, index, last_frame):
@@ -64,7 +123,7 @@ def validate_intervals(row, index, last_frame):
             (index == 1 and end - row["frames"] not in (0, 1))):
         raise ValueError("missing or repeated frame reports")
     if (count > row["frames"] or row["over_budget"] > count or
-            bool(row["over_budget"]) != (peak > BUDGET_NS) or
+            bool(row["over_budget"]) != (peak > recorded_budget(row)) or
             abs(row["max_ms"] - peak / 1e6) > 0.0051 or
             bool(count) != bool(peak) or
             (count and not end - count < row["peak_frame"] <= end)):
@@ -93,7 +152,7 @@ def check_details(scenes, batches, peaks):
                     first != row["end_frame"] - len(gaps) + 1 or
                     max(gaps) != row["max_ns"] or
                     first + gaps.index(max(gaps)) != row["peak_frame"] or
-                    sum(ns > BUDGET_NS for ns in gaps) != row["over_budget"] or
+                    sum(ns > recorded_budget(row) for ns in gaps) != row["over_budget"] or
                     int(peak["frame"]) != row["peak_frame"] or
                     int(peak["gap_ns"]) != row["max_ns"] or
                     int(peak["acquire_ns"]) != row["peak_acquire_ns"] or
@@ -113,7 +172,7 @@ def check_details(scenes, batches, peaks):
               f"pipelines={peak['pipelines']} shaders={peak['shaders']}  ms: {timing}")
 
 
-def check_scene(scene, rows, totals):
+def check_scene(scene, rows, totals, target):
     if not rows:
         print(f"{scene}: missing samples")
         return False
@@ -121,8 +180,8 @@ def check_scene(scene, rows, totals):
     total_ms = run_ms = longest_ms = 0
     previous = start = longest_start = longest_end = None
     for row in rows:
-        # Compare the unrounded rate. A 30.00 display can hide a small miss.
-        if row["frames"] * 1000 < 30 * row["window_ms"]:
+        # Compare the unrounded rate. A rounded display can hide a small miss.
+        if row["frames"] * 1000 < target * row["window_ms"]:
             if (previous is None or row["index"] != previous["index"] + 1 or
                     abs((row["end"] - previous["end"]).total_seconds() * 1000
                         - row["window_ms"]) > 500):
@@ -135,19 +194,19 @@ def check_scene(scene, rows, totals):
         else:
             previous = None
     location = (f" lines={longest_start['line']}-{longest_end['line']}" if longest_ms else "")
-    over = sum(row["p95_ms"] > 1000 / 30 for row in rows)
+    over = sum(row["p95_ms"] > round(1000 / target, 2) for row in rows)
     hitches = sum(row["ge50ms"] for row in rows)
     failed = sum(row["failures"] for row in rows)
     exact = all(row["exact"] for row in rows)
     misses = int(sum(row.get("over_budget", 0) for row in rows))
     peak = max(rows, key=lambda row: row.get("max_ns", row["max_ms"] * 1e6))
     peak_ns = peak.get("max_ns", peak["max_ms"] * 1e6)
-    ok = exact and not (total_ms or over or hitches or failed or misses or peak_ns > BUDGET_NS)
+    ok = exact and not (total_ms or over or hitches or failed or misses or peak_ns * target > 1_000_000_000)
     detail = (f"intervals={sum(r['intervals'] for r in rows):.0f} over_budget={misses} "
               f"peak_frame={peak['peak_frame']:.0f}" if exact else "missing exact interval counts")
     print(f"{scene}: {'OK' if ok else 'FAIL'}  frames={sum(r['frames'] for r in rows):.0f}  "
           f"slowest_end={worst['end'].isoformat(timespec='milliseconds')} line={worst['line']}  "
-          f"below_30_s={total_ms / 1000:.3f}  longest_below_30_s={longest_ms / 1000:.3f}{location}  "
+          f"below_{target}_s={total_ms / 1000:.3f}  longest_below_{target}_s={longest_ms / 1000:.3f}{location}  "
           f"p95_over_budget_windows={over}  worst_p95_ms={max(r['p95_ms'] for r in rows):.2f}  "
           f"{detail} peak_ns={peak_ns:.0f} peak_line={peak['line']} "
           f"min_frame_fps={1e9 / peak_ns if peak_ns else 0:.6f}")
@@ -157,7 +216,7 @@ def check_scene(scene, rows, totals):
     return ok
 
 
-def summarize(files, check_30=False, details=False):
+def summarize(files, target=None, details=False):
     scenes = defaultdict(list)
     totals = {}
     batches, peaks = {}, {}
@@ -169,7 +228,7 @@ def summarize(files, check_30=False, details=False):
     for path in files:
         with path.open(errors="replace") as log:
             for lineno, line in enumerate(log, 1):
-                if check_30 and "NG2 NX perf.flag enabled " in line:
+                if target and "NG2 NX perf.flag enabled " in line:
                     details = True
                 if details and ("NG2 NX intervals " in line or "NG2 NX peak " in line):
                     try:
@@ -187,7 +246,7 @@ def summarize(files, check_30=False, details=False):
                     except (KeyError, ValueError) as error:
                         raise ValueError(f"{path}:{lineno}: invalid trace ({error})") from error
                     continue
-                if check_30:
+                if target:
                     if "NG2 NX deko totals " in line:
                         # Adjacent samples are needed for a delta. A partial log
                         # can lose the final line, so keep frame validation independent.
@@ -224,7 +283,7 @@ def summarize(files, check_30=False, details=False):
                     if (not all(math.isfinite(v) and v >= 0 for v in row.values()) or
                             row["window_ms"] <= 0 or abs(row["fps"] - 1000 * row["frames"] / row["window_ms"]) > 0.01):
                         raise ValueError("inconsistent FPS")
-                    if check_30 or details:
+                    if target or details:
                         if row["p95_ms"] > row["max_ms"] or row["ge50ms"] > row["frames"]:
                             raise ValueError("inconsistent frame intervals")
                         index += 1
@@ -256,10 +315,19 @@ def summarize(files, check_30=False, details=False):
               f"logic_hz={logic:.2f}  max_ms={max(r['max_ms'] for r in rows):.2f}  "
               f"ge25ms={total('ge25ms'):.0f}  ge50ms={total('ge50ms'):.0f}  "
               f"repeats={total('repeats'):.0f}  failures={total('failures'):.0f}")
-    if check_30:
+    if target:
         if not device:
             raise ValueError("need a Switch game log containing the 960x540 deko3d startup record")
         records = [(s, r) for s, rows in scenes.items() for r in rows]
+        # A legacy summary alone cannot recover a different miss count.
+        # Recount only from batches already verified by check_details.
+        for _, row in records:
+            if not row["exact"] or recorded_budget(row) == 1_000_000_000 // target:
+                continue
+            if row["intervals"] and not details:
+                raise ValueError(f"need perf.flag intervals to recompute {target} FPS misses")
+            raw = batches[row["index"]][1] if row["intervals"] else ()
+            row["over_budget"] = sum(ns * target > 1_000_000_000 for ns in raw)
         if all(row["exact"] for _, row in records):
             scene, peak = max(records, key=lambda pair: pair[1]["max_ns"])
             gaps = sum(row["intervals"] for _, row in records)
@@ -273,7 +341,7 @@ def summarize(files, check_30=False, details=False):
                       f"present_ms={peak['peak_present_ns'] / 1e6:.3f}")
         # Include loading, menus and transitions. One missed interval fails
         # even when the scene changes in the middle of a reporting window.
-        results = [check_scene(scene, scenes[scene], totals)
+        results = [check_scene(scene, scenes[scene], totals, target)
                    for scene in sorted(set(scenes) | {"cutscene", "gameplay"})]
         if not chapter_one:
             print("Missing the start of Chapter 1 (scenario 9 entry FFFF)")
@@ -296,20 +364,22 @@ if __name__ == "__main__":
     parser.add_argument("logs", nargs="+", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--profile", action="store_true", help="read rex_profile.log instead of game logs")
+    mode.add_argument("--check-60", action="store_true", help="require every new Switch frame within 1/60 second")
     mode.add_argument("--check-30", action="store_true", help="require every new Switch frame within 1/30 second")
     mode.add_argument("--details", action="store_true", help="verify perf.flag intervals and show peak stage times")
     parser.add_argument("--last", type=int, help="last N complete windows of each profile")
     args = parser.parse_args()
     if args.last is not None and (args.last < 1 or not args.profile):
         parser.error("--last requires --profile and a positive window count")
-    if (args.check_30 or args.details) and len(args.logs) != 1:
-        parser.error("--check-30 and --details require one game log per run")
+    target = 60 if args.check_60 else 30 if args.check_30 else None
+    if (target or args.details) and len(args.logs) != 1:
+        parser.error("--check-60, --check-30 and --details require one game log per run")
     try:
         if args.profile:
             for path in args.logs:
                 summarize_profile(path, args.last)
         else:
-            if not summarize(args.logs, args.check_30, args.details):
+            if not summarize(args.logs, target, args.details):
                 raise SystemExit(1)
     except (OSError, KeyError, ValueError) as exc:
         parser.error(str(exc))

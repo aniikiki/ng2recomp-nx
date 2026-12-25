@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
 
-from fps import BUDGET_NS, validate_intervals
+from fps import BUDGET_NS, recorded_budget, validate_intervals
 
 
 PHASES = ("other", "menu", "cutscene", "gameplay")
@@ -84,11 +84,16 @@ def read_capture(path, recover_tail=False):
                     meta = fields(text.partition(" ")[2])
                     if meta["format"] != "2" or not re.fullmatch("[a-f0-9]{16}", meta["build"]):
                         raise ValueError("unsupported calibration format or build identifier")
+                    if meta.get("scene_policy") not in (None, "full"):
+                        raise ValueError("unknown scene policy")
+                    if meta.get("shadow_policy") not in (None, "steady"):
+                        raise ValueError("unknown shadow policy")
                 elif text.startswith("columns "):
                     if columns or not meta:
                         raise ValueError("missing or repeated trace header")
                     columns = text.strip().partition(" ")[2].split(",")
-                    if set(columns) != REQUIRED or len(columns) != len(REQUIRED):
+                    required = REQUIRED | ({"tu3_scene"} if "scene_policy" in meta else set())
+                    if set(columns) != required or len(columns) != len(required):
                         raise ValueError("unknown sample layout")
                 elif text.startswith("FPS "):
                     if window is not None or not columns:
@@ -118,7 +123,7 @@ def read_capture(path, recover_tail=False):
                             raise ValueError("duplicate or misplaced interval batch")
                         gaps = [int(v) for v in data["ns"].split(",")]
                         if (len(gaps) != count or min(gaps) <= 0 or max(gaps) != window["max_ns"] or
-                                sum(ns > BUDGET_NS for ns in gaps) != window["over_budget"] or
+                                sum(ns > recorded_budget(window) for ns in gaps) != window["over_budget"] or
                                 first + gaps.index(max(gaps)) != window["peak_frame"]):
                             raise ValueError("intervals disagree with FPS summary")
                     elif kind == "samples":
@@ -130,6 +135,7 @@ def read_capture(path, recover_tail=False):
                                 raise ValueError("incomplete or extra sample")
                             row = dict(zip(columns, values))
                             if (row["phase"] not in range(len(PHASES)) or
+                                    row.get("tu3_scene", 0) not in range(4) or
                                     row["attempt"] <= last_attempt or row["tick"] < last_tick or
                                     any(value < (-1 if key.endswith("_ns") else 0)
                                         for key, value in row.items())):
@@ -240,6 +246,15 @@ def paired_factors(reference, before, after):
         raise ValueError("the baseline and candidate must be Docker runs")
     if reference.meta["build"] != before.meta["build"]:
         raise ValueError("the Docker baseline must match the captured source build")
+    # The original render thread sometimes blits a previous front buffer.
+    # A ratio of CPU costs for similar draws cannot price the missing scene
+    # or replace the GPU time of those intervals.
+    if len({run.meta.get("scene_policy") for run in (reference, before, after)}) != 1:
+        raise ValueError("incompatible TU3 scene policies for CPU projection")
+    # Earlier TU3 runs could fade out casters and both shadow filters
+    # under load. CPU scaling cannot reconstruct their missing GPU work.
+    if len({run.meta.get("shadow_policy") for run in (reference, before, after)}) != 1:
+        raise ValueError("incompatible TU3 shadow policies for CPU projection")
     if before.failures or after.failures:
         raise ValueError("a Docker run contains failed presents")
     a, b = groups(before), groups(after)
