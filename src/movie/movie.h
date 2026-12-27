@@ -20,6 +20,10 @@ bool AnyPlaying();
 // excluding looping in-world texture billboards (e.g. aurora12.wmv).
 bool AnyFullscreenPlaying();
 
+// A tutorial scroll's demo movie (tutorial_*.wmv) is open (picked up in play
+// or viewed from the pause menu's Scrolls section).
+bool AnyTutorialPlaying();
+
 // The physical address is one of the textures a movie's frames are written
 // to (its Y, U or V plane): a draw of a movie the game shows itself, such as
 // a scroll's (video.cpp keeps it with the rest of the 2D at other aspects).

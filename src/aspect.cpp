@@ -196,9 +196,15 @@ void NotePoint(float x, float y) {
   b.y0 = std::min(b.y0, y), b.y1 = std::max(b.y1, y);
 }
 
+std::atomic<uint64_t> g_menuDrawnFrame{0};  // (+1: 0 is never)
+std::atomic<uint64_t> g_manualDrawnFrame{0};  // bucket 71: the in-game manual's pages (+1)
+
 void NoteQuad(uint32_t vertices, uint32_t stride) {
   if (g_drawBucket < 0) {
     return;
+  }
+  if (g_drawBucket == 71) {
+    g_manualDrawnFrame.store(ng2::menu_mouse::Frame() + 1, std::memory_order_relaxed);
   }
   if (BucketLog()) {
     g_boxes[g_drawBucket].draws++;
@@ -225,8 +231,6 @@ void LogBoxes() {
   REXLOG_INFO("2D buckets{}:{}", g_hud ? " (HUD)" : "", line);
 }
 
-std::atomic<uint64_t> g_menuDrawnFrame{0};  // (+1: 0 is never)
-std::atomic<uint64_t> g_manualDrawnFrame{0};  // bucket 71: the in-game manual's pages (+1)
 int64_t NowMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
@@ -245,9 +249,6 @@ void DrawTagged(PPCContext& ctx, uint8_t* base, void (*draw)(PPCContext&, uint8_
   // (not bucket 20: play draws there too)
   if (g_drawBucket >= 0 && g_drawBucket != 20 && MenuBucket(g_drawBucket)) {
     g_menuDrawnFrame.store(ng2::menu_mouse::Frame() + 1, std::memory_order_relaxed);
-    if (g_drawBucket == 71) {
-      g_manualDrawnFrame.store(ng2::menu_mouse::Frame() + 1, std::memory_order_relaxed);
-    }
   }
   g_drawItem = ctx.r3.u32;
   draw(ctx, base);

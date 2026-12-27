@@ -289,8 +289,6 @@ void ApplyKeys() {
       "keybind_right_shoulder", "keybind_left_trigger", "keybind_right_trigger",
       "keybind_lstick_press", "keybind_rstick_press"};
   std::string lists[kButtons];
-  AddKeys(lists[0], "Return");  // the menus' Confirm and Back
-  AddKeys(lists[1], "Backspace");
   for (int a = 0; a < kActions; a++) {
     auto keys = Keys(a);
     if (kTable[a].button) {
@@ -308,6 +306,10 @@ void ApplyKeys() {
       }
     }
   }
+  // Kept after the actions' keys (matching controls.cpp) so FirstKey() still
+  // names the player's Jump / Projectile key on scrolls and prompts (#238).
+  AddKeys(lists[0], "Return");  // the menus' Confirm and Back
+  AddKeys(lists[1], "Backspace");
   for (uint32_t i = 0; i < 8; i++) {
     rex::cvar::SetFlagByName(kButtonBinds[i], lists[i]);
   }

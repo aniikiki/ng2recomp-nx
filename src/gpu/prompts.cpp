@@ -23,6 +23,7 @@
 #include "prompts.h"
 #include "../aspect.h"
 #include "../menu_mouse.h"
+#include "../movie/movie.h"
 
 #include <algorithm>
 #include <atomic>
@@ -219,27 +220,28 @@ Set Chosen() {
 
 // The key a cell shows: in a menu, the menus' own for A, B and Y (Return,
 // Backspace, Delete: menu_mouse.cpp; Delete X in the Controls table) and no
-// mouse button (the mouse's are the menus' there), but play's X and Y in the
-// in-game manual; else the first one bound.
+// mouse button (the mouse's are the menus' there); in play or on a ninja
+// scroll (picked up or viewed from the pause menu), the first key bound to
+// each action; in the in-game manual, play's keys for A, X and Y (#238).
 std::string ShownKey(const char* bind) {
-  if (!ng2::menu_mouse::InMenu()) {
+  bool deleteClears = ng2::menu_mouse::DeleteClearsNow();
+  bool inStage = ng2::menu_mouse::InStage();
+  bool tutorial = !deleteClears && inStage && ng2::movie::AnyTutorialPlaying();
+  if (!ng2::menu_mouse::InMenu() || tutorial) {
     return FirstKey(bind);
   }
   std::string_view name = bind;
+  bool manual = !deleteClears && inStage && ng2::aspect::ManualShown();
+  if (manual && (name == "keybind_a" || name == "keybind_x" || name == "keybind_y")) {
+    return FirstKey(bind);
+  }
   if (name == "keybind_a") {
     return "Return";
   }
   if (name == "keybind_b") {
     return "Backspace";
   }
-  // The in-game manual's X and Y: play's keys, mouse buttons too (its pages
-  // show the attacks' buttons; nothing there takes X or Y). Elsewhere Delete
-  // is Y (the load screen's Delete), but X in the Controls table (its Clear).
-  bool deleteClears = ng2::menu_mouse::DeleteClearsNow();
-  bool manual = !deleteClears && ng2::menu_mouse::InStage() && ng2::aspect::ManualShown();
-  if (manual && (name == "keybind_x" || name == "keybind_y")) {
-    return FirstKey(bind);
-  }
+  // Delete is Y (the load screen's Delete), or X in the Controls table (its Clear).
   if (name == (deleteClears ? "keybind_x" : "keybind_y")) {
     return "Delete";
   }

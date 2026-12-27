@@ -121,11 +121,13 @@ struct Player {
   bool reportedEnd = false;
   bool blanked = false;  // its planes cleared to black
   bool isFullScreen = false;
+  bool isTutorial = false;  // tutorial_*.wmv: technique or ninpo scroll
   std::vector<uint8_t> fullScreen[3];  // a full-screen movie's Y, U, V
 };
 
 std::mutex g_mutex;
 std::unordered_map<uint32_t, Player> g_players;  // by guest object address
+std::atomic<uint32_t> g_tutorialCount{0};        // open tutorial_*.wmv players
 std::filesystem::path g_gameDataRoot;
 
 // "game:\dir\name.wmv" -> <game data root>/dir/name.wmv, each component
@@ -262,6 +264,10 @@ bool AnyFullscreenPlaying() {
   return false;
 }
 
+bool AnyTutorialPlaying() {
+  return g_tutorialCount.load(std::memory_order_relaxed) > 0;
+}
+
 }  // namespace ng2::movie
 
 // XMedia2CreateXmvPlayer(device, parameters, &player)
@@ -290,6 +296,10 @@ REX_HOOK_RAW(sub_838886D8) {
   // the first time each opens, aren't opened: they end at their first frame.
   static std::vector<std::string> introOpened;
   std::string name = hostPath.filename().string();
+  std::string lowerName = name;
+  std::transform(lowerName.begin(), lowerName.end(), lowerName.begin(),
+                 [](unsigned char c) { return char(std::tolower(c)); });
+  player.isTutorial = lowerName.starts_with("tutorial_");
   bool intro = name.starts_with("NinjaVI") &&
                std::find(introOpened.begin(), introOpened.end(), name) == introOpened.end();
   if (intro) {
@@ -310,6 +320,9 @@ REX_HOOK_RAW(sub_838886D8) {
   if (TraceEnabled()) {
     REXLOG_INFO("movie: create '{}' -> host player {:#x} ({} reserved blocks)", path, object,
                 player.reserved.size());
+  }
+  if (player.isTutorial) {
+    g_tutorialCount.fetch_add(1, std::memory_order_relaxed);
   }
   g_players[object] = std::move(player);
   Store32(out, object);
@@ -490,6 +503,9 @@ REX_HOOK_RAW(sub_83888098) {
     {
       std::lock_guard lock(g_mutex);
       if (auto it = g_players.find(object); it != g_players.end()) {
+        if (it->second.isTutorial) {
+          g_tutorialCount.fetch_sub(1, std::memory_order_relaxed);
+        }
         player = std::move(it->second);
         g_players.erase(it);
       }
