@@ -56,6 +56,7 @@
 #include "aspect.h"
 #include "gpu/guest.h"
 #include "menu_mouse.h"
+#include "recomp_i18n.h"
 
 // A controller binding as rebind.h has it: -1 none, 0-9 a button (A, B, X,
 // Y, LB, RB, LT, RT, L3, R3), 0x100 | first << 4 | second two together.
@@ -416,8 +417,9 @@ CaptureListener g_listener;
 
 }  // namespace
 
-const char16_t* Name(int action) {
-  return kTable[action].name;
+std::u16string_view Name(int action) {
+  std::string key = std::string("controls.") + kTable[action].key;
+  return ng2::i18n::Tr(key, kTable[action].name);
 }
 std::string Key(int action, int slot) {
   return Keys(action)[slot & 1];

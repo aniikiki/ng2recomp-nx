@@ -108,6 +108,7 @@ set(NG2_SOURCES
     src/gpu/d3d_hooks.cpp
     src/perf_overlay.cpp
     src/recomp_settings.cpp
+    src/recomp_i18n.cpp
     src/settings_panel.cpp
     src/achievements.cpp
     src/lock_icon.cpp

@@ -14,6 +14,7 @@
 #include "fov_math.h"
 #include "guest_addrs.h"
 #include "high_fps/vfr_math.h"
+#include "recomp_i18n.h"
 
 namespace {
 
@@ -139,6 +140,63 @@ void TestFovMath() {
   CHECK(ComputeEffectiveFov(inf, k4by3, 75, false) == inf);
 }
 
+void TestI18n() {
+  using namespace ng2::i18n;
+  const char* sample =
+      "\xEF\xBB\xBF# comment\n"
+      "name = \"简体中文\" # inline comment\n"
+      "\n"
+      "[categories]\n"
+      "graphics = \"图形\"\n"
+      "\n"
+      "[settings]\n"
+      "render_scale = \"渲染缩放\"\n"
+      "bad line without equals\n"
+      "empty_val = \"\"\n"
+      "escaped = \"A \\\"quoted\\\" \\\\ \\u0042\"\n"
+      "bad_surrogate = \"\\uD800\"\n"
+      "bad_range = \"\\U00110000\"\n"
+      "literal = 'raw \\n text'\n"
+      "[bad section header]\n"
+      "leaked = \"should be ignored\"\n"
+      "[after]\n"
+      "ok = \"resumed\"\n";
+  Table t = ParseToml(sample);
+  CHECK(t.displayName == Utf8ToUtf16("简体中文"));
+  CHECK(t.Lookup("categories.graphics", u"Graphics") == Utf8ToUtf16("图形"));
+  CHECK(t.Lookup("settings.render_scale", u"Render Scale") == Utf8ToUtf16("渲染缩放"));
+  // Missing, empty, and malformed values fall back to English.
+  CHECK(t.Lookup("categories.display", u"Display") == u"Display");
+  CHECK(t.Lookup("settings.empty_val", u"Fallback") == u"Fallback");
+  CHECK(t.Lookup("settings.escaped", u"") == u"A \"quoted\" \\ B");
+  CHECK(t.Lookup("settings.bad_surrogate", u"Fallback") == u"Fallback");
+  CHECK(t.Lookup("settings.bad_range", u"Fallback") == u"Fallback");
+  CHECK(t.Lookup("settings.literal", u"") == u"raw \\n text");
+  CHECK(t.Lookup("settings.leaked", u"Fallback") == u"Fallback");
+  CHECK(t.Lookup("after.ok", u"") == u"resumed");
+
+  CHECK(FormatU32Pair(u"{} / {} unlocked", 12, 70) == u"12 / 70 unlocked");
+  CHECK(FormatU32Pair(u"已解锁 {}/{}", 3, 70) == Utf8ToUtf16("已解锁 3/70"));
+  CHECK(FormatU32Pair(u"No placeholders", 1, 2) == u"No placeholders");
+
+  CHECK(ResolveAutoCode(0, 1) == "ja");
+  CHECK(ResolveAutoCode(6, 1) == "zh-TW");
+  CHECK(ResolveAutoCode(1, 10) == "zh-CN");
+  CHECK(ResolveAutoCode(1, 9) == "pt");
+  CHECK(ResolveAutoCode(1, 2) == "en");
+  CHECK(ResolveAutoCode(1, 1) == "en");
+  CHECK(ResolveAutoCode(-1, 2) == "ja");
+  CHECK(ResolveAutoCode(-1, 8) == "zh-TW");
+
+  std::vector<std::string> codes = {"en", "zh", "zh-CN", "es"};
+  CHECK(FindMatchingCode(codes, "zh-cn") == 2);
+  CHECK(FindMatchingCode(codes, "zh-TW") == 1);
+  CHECK(FindMatchingCode(codes, "ES") == 3);
+  CHECK(FindMatchingCode(codes, "fr") == -1);
+  CHECK(FindMatchingCode({"en", "pt-BR"}, "pt") == 1);
+  CHECK(FindMatchingCode({"en", "zh-TW"}, "zh-CN") == -1);
+}
+
 }  // namespace
 
 int main() {
@@ -146,6 +204,7 @@ int main() {
   TestSlotSubdivisions();
   TestGuestAddrs();
   TestFovMath();
+  TestI18n();
   if (g_failures > 0) {
     std::fprintf(stderr, "%d test(s) failed\n", g_failures);
     return 1;

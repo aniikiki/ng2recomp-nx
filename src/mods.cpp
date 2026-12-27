@@ -9,6 +9,8 @@
 //   [replace]
 //   'char/ryu_b/ryu_b.gmd' = 'char/ryu_c/ryu_c.gmd'
 //
+// Its language/<code>.toml files translate RECOMP SETTINGS (recomp_i18n.h).
+//
 // Mods are taken in their folders' name order; when two replace the same
 // file, the first one's is loaded.
 //
@@ -55,6 +57,7 @@
 #include <rex/system/xmemory.h>
 
 #include "gpu/guest.h"
+#include "recomp_i18n.h"
 
 REXCVAR_DEFINE_BOOL(log_file_loads, false, "Mods",
                     "Log every file the game loads, by id and path (to find the file to mod)");
@@ -289,6 +292,11 @@ void Activate(const fs::path& folder, const fs::path& gameRoot, const fs::path& 
   std::sort(mods.begin(), mods.end(), [](const Mod& a, const Mod& b) {
     return Key(a.folder) < Key(b.folder);
   });
+  std::vector<fs::path> languages;
+  for (const Mod& mod : mods) {
+    if (mod.enabled) languages.push_back(mod.dir / "language");
+  }
+  ng2::i18n::Load(languages);
   const bool any = std::any_of(mods.begin(), mods.end(), [](const Mod& m) { return m.enabled; });
   if (!any && !g.logLoads) {
     if (!mods.empty()) REXLOG_INFO("mods: {} in {}, none on", mods.size(), rex::path_to_utf8(folder));
@@ -417,6 +425,7 @@ void Activate(const fs::path& folder, const fs::path& gameRoot, const fs::path& 
       va += uint32_t(p.guestPath.size() + 1);
     }
   }
+  if (g.entries.empty() && !g.logLoads) return;  // (only translations)
   REXLOG_INFO("mods: {} on, {} game file(s) replaced{}", modsOn, g.entries.size(),
               g.logLoads ? "; every file the game loads is logged" : "");
   g.active.store(true, std::memory_order_release);

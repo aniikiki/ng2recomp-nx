@@ -32,6 +32,7 @@
 #include "gpu/video.h"
 #include "lock_icon.h"
 #include "overlay.h"
+#include "recomp_i18n.h"
 #include "recomp_settings.h"
 #include "settings_panel.h"
 
@@ -377,9 +378,15 @@ std::vector<Entry> List() {
   });
   if (hidden) {
     Entry entry;
-    std::string name = fmt::format("{} Hidden Achievement{}", hidden, hidden == 1 ? "" : "s");
-    entry.name.assign(name.begin(), name.end());
-    entry.description = hidden == 1 ? u"Keep playing to unlock it." : u"Keep playing to unlock them.";
+    entry.name = hidden == 1
+                     ? ng2::i18n::TrFormat2("ui.hidden_achievement_title_one",
+                                            u"{} Hidden Achievement", hidden, 0)
+                     : ng2::i18n::TrFormat2("ui.hidden_achievement_title_many",
+                                            u"{} Hidden Achievements", hidden, 0);
+    entry.description =
+        hidden == 1
+            ? std::u16string(ng2::i18n::Tr("ui.hidden_achievement_one", u"Keep playing to unlock it."))
+            : std::u16string(ng2::i18n::Tr("ui.hidden_achievement_many", u"Keep playing to unlock them."));
     entry.icon = LockIcon();
     entries.push_back(std::move(entry));
   }
@@ -560,7 +567,9 @@ bool Frame() {
       constexpr float kOpenL = kOpenLeft / kFrameScale, kOpenR = (float(kFrameW) - kOpenRight) / kFrameScale;
       constexpr float kOpenT = kOpenTop / kFrameScale, kOpenB = (float(kFrameH) - kOpenBottom) / kFrameScale;
       constexpr float kMargin = (kBoxHeight - kOpenT - kOpenB - kIconSize) / 2;
-      float textWidth = std::max(ng2::panel::TextWidth(u"Achievement Unlocked", kSize), g_widestName);
+      std::u16string_view unlockedTitle =
+          ng2::i18n::Tr("ui.achievement_unlocked_toast", u"Achievement Unlocked");
+      float textWidth = std::max(ng2::panel::TextWidth(unlockedTitle, kSize), g_widestName);
       float content = kOpenL + kMargin + kIconSize + kGap + textWidth + kMargin + kOpenR;
       int boxWidth = (int(std::ceil(content)) + 15) & ~15;
       float left = 1280.0f - kEdge - float(boxWidth), top = kBoxTop + kOpenT + kMargin;
@@ -575,7 +584,7 @@ bool Frame() {
       }
       // (the lines' centres a quarter and three quarters down the icon)
       std::vector<ng2::overlay::Text> texts;
-      texts.push_back({textX, top + kIconSize * 0.25f, u"Achievement Unlocked", 1.0f, kSize, 0xFCF305, alpha});
+      texts.push_back({textX, top + kIconSize * 0.25f, std::u16string(unlockedTitle), 1.0f, kSize, 0xFCF305, alpha});
       texts.push_back({textX, top + kIconSize * 0.75f, g_shown.name, 1.0f, kSize, 0, alpha});
       ng2::overlay::SetToast(std::move(texts));
     }

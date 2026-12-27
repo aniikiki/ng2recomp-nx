@@ -44,6 +44,7 @@
 #include "gpu/guest.h"
 #include "gpu/menu_label.h"
 #include "high_fps/high_fps.h"
+#include "recomp_i18n.h"
 #include "recomp_settings.h"
 #include "guest_addrs.h"
 #include "overlay.h"
@@ -79,6 +80,7 @@ namespace {
 // (defined below, with the hooks)
 uint32_t CallGuest(PPCContext& ctx, uint8_t* base, void (*function)(PPCContext&, uint8_t*),
                    std::initializer_list<uint32_t> args, double f1 = 0.0);
+void RefreshInGameCategories();
 }  // namespace
 
 namespace ng2::recomp_settings {
@@ -121,7 +123,7 @@ constexpr uint32_t kSlotCount = 0x380;
 
 enum class Kind {
   kScale, kFiltering, kLevel, kOnOff, kPresent, kWindowMode, kWindowSize, kSamples, kAspect,
-  kSensitivity, kVfrLimit, kFov
+  kSensitivity, kVfrLimit, kFov, kLanguage
 };
 // Mouse Sensitivity's choices (mnk_sensitivity).
 constexpr double kSensitivities[] = {0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0};
@@ -238,44 +240,107 @@ constexpr Setting kSettings[] = {
     {u"Field of View",
      {u"Default", u"45", u"55", u"60", u"65", u"70", u"75", u"80", u"85", u"90"},
      10, "fov", Kind::kFov},
+    {u"Menu Language", {}, 1, "menu_language", Kind::kLanguage},
 };
 // The window sizes for the chosen aspect ratio.
 const WindowSize* WindowSizes() {
   return kWindowSizes[ng2::aspect::AspectIndex()];
 }
 
+std::u16string_view SettingLabel(const Setting& setting) {
+  std::string key = std::string("settings.") + setting.name;
+  return ng2::i18n::Tr(key, setting.label);
+}
+
+std::u16string_view TranslateChoice(std::u16string_view text) {
+  static constexpr std::pair<std::u16string_view, std::string_view> kChoiceKeys[] = {
+      {u"On", "choices.on"},
+      {u"Off", "choices.off"},
+      {u"Default", "choices.default"},
+      {u"Auto", "choices.auto"},
+      {u"Reduced", "choices.reduced"},
+      {u"Windowed", "choices.windowed"},
+      {u"Borderless", "choices.borderless"},
+      {u"Fullscreen", "choices.fullscreen"},
+      {u"FIFO", "choices.fifo"},
+      {u"Mailbox", "choices.mailbox"},
+      {u"Adaptive", "choices.adaptive"},
+      {u"Xbox", "choices.xbox"},
+      {u"PlayStation", "choices.playstation"},
+      {u"Nintendo", "choices.nintendo"},
+      {u"Keyboard", "choices.keyboard"},
+      {u"Shown", "choices.shown"},
+      {u"Fade Out", "choices.fade_out"},
+      {u"Hidden", "choices.hidden"},
+      {u"Game", "choices.game"},
+      {u"Level 1", "choices.level_1"},
+      {u"Level 3", "choices.level_3"},
+      {u"Original", "choices.original"},
+      {u"Low", "choices.low"},
+      {u"Lowest", "choices.lowest"},
+      {u"Timer", "choices.timer"},
+      {u"Hi-Res", "choices.hi_res"},
+      {u"Trilinear", "choices.trilinear"},
+      {u"120 FPS (Fixed)", "choices.fixed_120"},
+      {u"Variable (VFR)", "choices.variable_vfr"},
+      {u"120 FPS (Unavailable)", "choices.unavailable_120"},
+      {u"Match Refresh", "choices.match_refresh"},
+      {u"No Essence", "choices.no_essence"},
+  };
+  for (const auto& [english, key] : kChoiceKeys) {
+    if (text == english) {
+      return ng2::i18n::Tr(key, text);
+    }
+  }
+  return text;
+}
+
+uint32_t ChoiceCountOf(const Setting& setting) {
+  if (setting.kind == Kind::kLanguage) {
+    return ng2::i18n::ChoiceCount();
+  }
+  return setting.count;
+}
+
 // A setting's k-th choice as shown.
-std::u16string_view Choice(const Setting& setting, uint32_t k) {
+std::u16string Choice(const Setting& setting, uint32_t k) {
+  if (setting.kind == Kind::kLanguage) {
+    return std::u16string(ng2::i18n::ChoiceLabel(k));
+  }
   if (setting.kind == Kind::kWindowSize) {
-    return WindowSizes()[std::min(k, kWindowSizeCount - 1)].text;
+    return std::u16string(WindowSizes()[std::min(k, kWindowSizeCount - 1)].text);
   }
   // Base Resolution applies at the next start: the choice that isn't the one
   // running says so.
   if (std::string_view(setting.name) == "base_resolution_720p") {
     static constexpr std::u16string_view kNow[] = {u"1280x720", u"1120x584"};
-    static constexpr std::u16string_view kLater[] = {u"1280x720 (Restart)", u"1120x584 (Restart)"};
     uint32_t running = ng2::Base720p() ? 0 : 1;
     k = std::min<uint32_t>(k, 1);
-    return k == running ? kNow[k] : kLater[k];
+    std::u16string text(kNow[k]);
+    if (k != running) {
+      text += ng2::i18n::Tr("choices.restart_suffix", u" (Restart)");
+    }
+    return text;
   }
   // (base_resolution_720p: the game's 3D at 1280x720)
   if (setting.kind == Kind::kScale && ng2::Base720p()) {
     static constexpr std::u16string_view k720p[] = {
         u"1x 1280x720",  u"1.5x 1920x1080", u"2x 2560x1440", u"3x 3840x2160", u"4x 5120x2880",
         u"5x 6400x3600", u"6x 7680x4320",   u"7x 8960x5040", u"8x 10240x5760"};
-    return k720p[std::min<uint32_t>(k, 8)];
+    return std::u16string(k720p[std::min<uint32_t>(k, 8)]);
   }
   if (std::string_view(setting.name) == "frame_rate_mode" && k == 1 &&
       !ng2::high_fps::CanUseFixed120()) {
-    return u"120 FPS (Unavailable)";
+    return std::u16string(TranslateChoice(u"120 FPS (Unavailable)"));
   }
-  return setting.choices[std::min(k, setting.count - 1)];
+  return std::u16string(TranslateChoice(setting.choices[std::min(k, setting.count - 1)]));
 }
 
 struct PageRow {
   uint32_t setting;
 };
 struct Page {
+  const char* key;
   std::u16string_view name;
   uint32_t page;   // its Options page (category + 1)
   uint32_t size;   // its page object's
@@ -290,6 +355,16 @@ struct Page {
   // The achievements' list (achievements.h), none of the game's either.
   bool achievements = false;
 };
+std::u16string_view PageName(const Page& page) {
+  std::string key = std::string("categories.") + page.key;
+  return ng2::i18n::Tr(key, page.name);
+}
+// Its rows shown: Menu Language (Interface's last) only when a mod brings a
+// translation.
+uint32_t RowCount(const Page& page) {
+  const bool language = page.count && kSettings[page.rows[page.count - 1].setting].kind == Kind::kLanguage;
+  return language && !ng2::i18n::Available() ? page.count - 1 : page.count;
+}
 constexpr uint32_t ViewOf(const Page& page) {
   return page.view ? page.view : page.page;
 }
@@ -302,30 +377,30 @@ constexpr PageRow Row(uint32_t setting) {
   return {setting};
 }
 constexpr Page kPages[] = {
-    {u"Graphics", 1, 0x2BB0,
+    {"graphics", u"Graphics", 1, 0x2BB0,
      {{Row(0), Row(36), Row(3), Row(1), Row(21), Row(32), Row(29), Row(2), Row(20), Row(40)}},
      10},
-    {u"Display", 2, 0x1CC0, {{Row(4), Row(5), Row(14), Row(44), Row(6), Row(28), Row(38), Row(39)}}, 8},
-    {u"Interface", 4, 0x26A0,
-     {{Row(19), Row(23), Row(22), Row(7), Row(15), Row(16), Row(37)}},
-     7},
+    {"display", u"Display", 2, 0x1CC0, {{Row(4), Row(5), Row(14), Row(44), Row(6), Row(28), Row(38), Row(39)}}, 8},
+    {"interface", u"Interface", 4, 0x26A0,
+     {{Row(19), Row(23), Row(22), Row(7), Row(15), Row(16), Row(37), Row(45)}},
+     8},
     // The Audio Settings page (5, builder sub_836D54F8, which stores its
     // page number at +12; Restore Defaults at +0x1380).
-    {u"Extras", 5, 0x1460, {{Row(12), Row(13), Row(17), Row(18), Row(10), Row(35)}}, 6},
+    {"extras", u"Extras", 5, 0x1460, {{Row(12), Row(13), Row(17), Row(18), Row(10), Row(35)}}, 6},
     // Shown on the Copyright Information page (6: what the category list
     // shows for its sixth category; builder sub_836D57B8), run as page 11
     // (the Options loop runs page 6 inline, 11 through sub_823E7C40); no
     // Restore Defaults of its own: ours.
-    {u"Gameplay", 11, 0x400, {{Row(27), Row(30), Row(31), Row(43)}}, 4, 6},
+    {"gameplay", u"Gameplay", 11, 0x400, {{Row(27), Row(30), Row(31), Row(43)}}, 4, 6},
     // On the Options screen's page object for Return to Main Menu (8), an
     // empty page it makes and never shows (ShowControlsPage), run as page 7
     // (Restore Default's: its handler sub_823E82E0); its Restore Defaults is
     // ours.
-    {u"Controls", 7, 0x1E0, {}, 0, 8, true},
+    {"controls", u"Controls", 7, 0x1E0, {}, 0, 8, true},
     // On the same empty page as Controls (the title's routes go by category).
-    {u"Achievements", 7, 0x1E0, {}, 0, 8, false, true},
+    {"achievements", u"Achievements", 7, 0x1E0, {}, 0, 8, false, true},
     // Last: on the title its question until unlocked, in game only once unlocked.
-    {u"Cheats", 3, 0x13E0,
+    {"cheats", u"Cheats", 3, 0x13E0,
      {{Row(8), Row(9), Row(33), Row(34), Row(11), Row(41), Row(42), Row(24), Row(25), Row(26)}},
      10},
 };
@@ -428,7 +503,37 @@ void Override(uint32_t slot, std::u16string_view text) {
   }
 }
 
+constexpr uint32_t kTitleCategoryRoom = 64;
+uint32_t g_titleCategoryBuf[std::size(kCategoryNames)] = {};
+
+void WriteFixedGuestText(uint32_t address, uint32_t room, std::u16string_view text) {
+  if (!address || room == 0) {
+    return;
+  }
+  size_t len = std::min<size_t>(text.size(), room - 1);
+  std::vector<uint8_t> bytes = Utf16BE(text.substr(0, len));
+  std::memset(guest::Virtual(address), 0, room * 2);
+  if (!bytes.empty()) {
+    std::memcpy(guest::Virtual(address), bytes.data(), bytes.size());
+  }
+}
+
 void PutBackGame();
+
+void RefreshTitleCategories() {
+  for (uint32_t i = 0; i < std::size(kCategoryNames); i++) {
+    uint32_t slot = kCategoryNames[i];
+    if (!g_titleCategoryBuf[i]) {
+      g_titleCategoryBuf[i] =
+          rex::Runtime::instance()->memory()->SystemHeapAlloc(kTitleCategoryRoom * 2);
+    }
+    WriteFixedGuestText(g_titleCategoryBuf[i], kTitleCategoryRoom,
+                        i < kPageCount ? PageName(kPages[i]) : u"");
+    if (slot < kSlotCount) {
+      g_overrides[slot].store(g_titleCategoryBuf[i], std::memory_order_release);
+    }
+  }
+}
 
 void Open() {
   if (g_open) {
@@ -437,9 +542,7 @@ void Open() {
   g_open = true;
   PutBackGame();
   ng2::video::SetRecompHeader(true);
-  for (uint32_t i = 0; i < std::size(kCategoryNames); i++) {
-    Override(kCategoryNames[i], i < kPageCount ? kPages[i].name : u"");
-  }
+  RefreshTitleCategories();
   Override(kPlayTimeName, u"");
   REXLOG_INFO("recomp settings: open");
 }
@@ -678,6 +781,8 @@ uint32_t ValueOf(const Setting& setting) {
       const int32_t limit = GetInt(setting.name);
       return limit == 120 ? 1u : 0u;
     }
+    case Kind::kLanguage:
+      return ng2::i18n::IndexOfCode(GetSetting(setting.name));
   }
   return 0;
 }
@@ -830,6 +935,12 @@ void SetSetting(const char* name, const std::string& text) {
     return;
   }
   rex::cvar::SetFlagByName(name, text);
+  if (std::string_view(name) == "menu_language") {
+    if (g_open) {
+      RefreshTitleCategories();
+    }
+    ::RefreshInGameCategories();
+  }
   g_cheatOn.store(AnyCheatOn(), std::memory_order_relaxed);
 }
 
@@ -890,6 +1001,9 @@ void SetValue(const Setting& setting, uint32_t value) {
     case Kind::kVfrLimit:
       SetSetting(setting.name,
                  std::to_string(kVfrLimits[std::min<size_t>(value, std::size(kVfrLimits) - 1)]));
+      break;
+    case Kind::kLanguage:
+      SetSetting(setting.name, ng2::i18n::ChoiceCode(value));
       break;
   }
 }
@@ -1085,6 +1199,10 @@ REX_EXTERN(__imp__sub_83704630);  // a text sprite's constructor: (sprite)
 REX_EXTERN(__imp__sub_8242C048);  // a widget part's constructor: (part)
 REX_EXTERN(__imp__sub_823E1238);  // a string: (table, language, id) -> pointer
 REX_EXTERN(__imp__sub_8367F948);  // the text language
+REX_HOOK_RAW(sub_8367F948) {
+  __imp__sub_8367F948(ctx, base);
+  ng2::i18n::SetGameLanguage(ctx.r3.u32 & 0xFFu);
+}
 REX_EXTERN(__imp__sub_836CF1A8);  // a choice onto a choice row: (widget, string id)
 REX_EXTERN(__imp__sub_836D03E8);  // a row onto a page: (page, label id, widget)
 
@@ -1298,6 +1416,7 @@ REX_HOOK_RAW(sub_8366FBC0) {
   uint32_t cursor = Load32(kTitleCursor);
   if ((Load32(kPadPressed + player * 0x44) & kConfirmButtons) && cursor < Load32(kTitleEntryCount) &&
       Load32(kTitleEntries + cursor * kTitleEntrySize + kEntryAction) == kExitAction) {
+    ng2::i18n::SetGameLanguage(CallGuest(ctx, base, __imp__sub_8367F948, {}) & 0xFFu);
     OpenExitQuestion();
   }
 }
@@ -1308,6 +1427,7 @@ REX_EXTERN(__imp__sub_8366FAC8);
 REX_HOOK_RAW(sub_8366FAC8) {
   if (ctx.r4.u32 == kMarketplaceMessage) {
     ctx.r4.u64 = kOptionsScreen;
+    ng2::i18n::SetGameLanguage(CallGuest(ctx, base, __imp__sub_8367F948, {}) & 0xFFu);
     Open();
   }
   __imp__sub_8366FAC8(ctx, base);
@@ -1487,15 +1607,19 @@ void ShowControls(bool focused, uint32_t layer = 0) {
     float y = kTop + kPitch * float(row);
     bool lit = focused && row == c.row;
     if (row == rebind::kActions) {
-      put(kNameX, y, u"Default Controls", lit ? 1.0f : kDim);
+      put(kNameX, y,
+          std::u16string(ng2::i18n::Tr("controls.default_controls", u"Default Controls")),
+          lit ? 1.0f : kDim);
       continue;
     }
-    put(kNameX, y, rebind::Name(row), lit ? kRowLit : kDim);
+    put(kNameX, y, std::u16string(rebind::Name(row)), lit ? kRowLit : kDim);
     for (int column = 0; column < 3; column++) {
       bool on = lit && column == c.column && !(column == 2 && rebind::PadFixed(row));
       std::u16string text;
       if (on && c.capture) {
-        text = c.capture == 1 ? u"Press a key" : u"Press a button";
+        text = c.capture == 1
+                   ? std::u16string(ng2::i18n::Tr("controls.press_key", u"Press a key"))
+                   : std::u16string(ng2::i18n::Tr("controls.press_button", u"Press a button"));
       } else if (column < 2) {
         std::string key = rebind::Key(row, column);
         text.assign(key.begin(), key.end());
@@ -1525,14 +1649,23 @@ void ShowControls(bool focused, uint32_t layer = 0) {
   bool note = c.refusedNote && !c.capture &&
               std::chrono::steady_clock::now() - c.refused < std::chrono::seconds(4);
   if (focused) {
-    put(kNameX, kHelpY,
-        note ? u"Interact needs a button of its own: move it to another one first"
-        : c.capture == 1   ? u"Press a key or mouse button (Esc leaves it)"
-        : c.capture == 2 ? (rebind::PadPairs(c.row) ? u"Press a button, or two together"
-                                                    : u"Press the controller's button")
-        : c.row == rebind::kActions ? u"@[pad:Rd] Every action as it was"
-                                    : u"@[pad:Rd] Set   @[pad:Rl] Clear   @[pad:Ru] Default",
-        kRowLit);
+    std::u16string_view help =
+        note ? ng2::i18n::Tr("controls.interact_needs_button",
+                             u"Interact needs a button of its own: move it to another one first")
+        : c.capture == 1
+            ? ng2::i18n::Tr("controls.capture_key_hint",
+                            u"Press a key or mouse button (Esc leaves it)")
+        : c.capture == 2
+            ? (rebind::PadPairs(c.row)
+                   ? ng2::i18n::Tr("controls.capture_pair_hint",
+                                   u"Press a button, or two together")
+                   : ng2::i18n::Tr("controls.capture_button_hint",
+                                   u"Press the controller's button"))
+        : c.row == rebind::kActions
+            ? ng2::i18n::Tr("controls.default_controls_hint", u"@[pad:Rd] Every action as it was")
+            : ng2::i18n::Tr("controls.controls_hint",
+                            u"@[pad:Rd] Set   @[pad:Rl] Clear   @[pad:Ru] Default");
+    put(kNameX, kHelpY, std::u16string(help), kRowLit);
   }
   ng2::overlay::SetPanel(std::move(texts), layer, layer != 0);
 }
@@ -1745,10 +1878,12 @@ std::u16string_view NoteOf(std::string_view name) {
       {"texture_lod_bias", u"Lower: sharper distant textures, with more shimmer."},
       {"smooth_hud", u"The HUD's and menus' pictures always filtered: softer when scaled."},
       {"hires_font", u"Text drawn from glyphs twice the size. Takes effect after a restart."},
+      {"menu_language", u"The language of these settings, from the mods. Auto follows the game."},
   };
   for (const auto& [key, note] : kNotes) {
     if (key == name) {
-      return note;
+      std::string trKey = std::string("notes.") + std::string(name);
+      return ng2::i18n::Tr(trKey, note);
     }
   }
   return {};
@@ -1774,20 +1909,26 @@ constexpr ng2::panel::Layout kInGameLayout = [] {
 // the title's arrow pictures can't load in play, docs/menus.md)
 std::vector<ng2::panel::Row> PanelRows(const Page& page, bool inGame = false) {
   std::vector<ng2::panel::Row> rows;
-  for (uint32_t i = 0; i < page.count; i++) {
+  for (uint32_t i = 0; i < RowCount(page); i++) {
     const Setting& setting = kSettings[page.rows[i].setting];
     std::u16string value(Choice(setting, ValueOf(setting)));
     if (inGame) {
       value = u"‹  " + value + u"  ›";
     }
-    rows.push_back({ng2::panel::RowKind::kChoice, std::u16string(setting.label), std::move(value),
-                    std::u16string(NoteOf(setting.name))});
+    rows.push_back({ng2::panel::RowKind::kChoice, std::u16string(SettingLabel(setting)),
+                    std::move(value), std::u16string(NoteOf(setting.name))});
   }
-  rows.push_back({ng2::panel::RowKind::kButton, std::u16string(kRestoreText), {},
-                  u"Every setting on this page back to its default."});
+  rows.push_back(
+      {ng2::panel::RowKind::kButton,
+       std::u16string(ng2::i18n::Tr("ui.restore_defaults", kRestoreText)), {},
+       std::u16string(ng2::i18n::Tr("ui.restore_defaults_note",
+                                    u"Every setting on this page back to its default."))});
   if (page.page == kCheatsPage && !inGame) {  // (locked again on the title only)
-    rows.push_back({ng2::panel::RowKind::kButton, u"Lock Cheats", {},
-                    u"Every cheat off, and this page locked again."});
+    rows.push_back(
+        {ng2::panel::RowKind::kButton,
+         std::u16string(ng2::i18n::Tr("ui.lock_cheats", u"Lock Cheats")), {},
+         std::u16string(ng2::i18n::Tr("ui.lock_cheats_note",
+                                      u"Every cheat off, and this page locked again."))});
   }
   return rows;
 }
@@ -1829,14 +1970,19 @@ constexpr ng2::panel::Layout kQuestionLayout = [] {
   return layout;
 }();
 std::vector<ng2::panel::Row> QuestionRows() {
-  return {{ng2::panel::RowKind::kButton, u"Yes", {}, {}}, {ng2::panel::RowKind::kButton, u"No", {}, {}}};
+  return {{ng2::panel::RowKind::kButton, std::u16string(ng2::i18n::Tr("ui.yes", u"Yes")), {}, {}},
+          {ng2::panel::RowKind::kButton, std::u16string(ng2::i18n::Tr("ui.no", u"No")), {}, {}}};
 }
 void ShowCheatsQuestion(bool focused) {
   std::vector<ng2::overlay::Text> texts;
   float shade = focused ? 1.0f : 0.5f;
-  texts.push_back({kTitleLayout.left, kTitleLayout.top, u"Do you want to use cheats?", shade});
+  texts.push_back({kTitleLayout.left, kTitleLayout.top,
+                   std::u16string(ng2::i18n::Tr("ui.cheats_question", u"Do you want to use cheats?")),
+                   shade});
   float y = kTitleLayout.top + kTitleLayout.pitch;
-  for (std::u16string& line : ng2::panel::Wrap(u"Achievements are turned off while a cheat is on.", 40)) {
+  std::u16string_view warning = ng2::i18n::Tr(
+      "ui.cheats_warning", u"Achievements are turned off while a cheat is on.");
+  for (std::u16string& line : ng2::panel::Wrap(warning, 40)) {
     texts.push_back({kTitleLayout.left, y, std::move(line), shade * 0.8f});
     y += 0.75f * kTitleLayout.pitch;
   }
@@ -1917,7 +2063,8 @@ void ShowExitQuestion() {
     float x = 640.0f - 0.5f * ng2::panel::TextWidth(text, kExitLayout.size);
     texts.push_back({x, y, std::move(text), shade, kExitLayout.size});
   };
-  put(kExitLayout.top - 1.4f * kExitLayout.pitch, u"Exit the game?", 1.0f);
+  put(kExitLayout.top - 1.4f * kExitLayout.pitch,
+      std::u16string(ng2::i18n::Tr("ui.exit_question", u"Exit the game?")), 1.0f);
   std::vector<ng2::panel::Row> rows = QuestionRows();
   for (int i = 0; i < int(rows.size()); i++) {
     bool lit = i == g_exitQuestion.row;
@@ -1990,25 +2137,28 @@ bool RunPanel(PPCContext& ctx, uint8_t* base, const Page& page, const ng2::panel
       break;
     case Action::kPrevious:
     case Action::kNext:
-      if (row < page.count) {
+      if (row < RowCount(page)) {
         const Setting& setting = kSettings[page.rows[row].setting];
         uint32_t value = ValueOf(setting);
-        SetValue(setting, action == Action::kNext ? (value + 1) % setting.count
-                                                  : (value + setting.count - 1) % setting.count);
+        uint32_t count = ChoiceCountOf(setting);
+        if (count > 0) {
+          SetValue(setting, action == Action::kNext ? (value + 1) % count
+                                                    : (value + count - 1) % count);
+        }
         play(3);
       }
       break;
     case Action::kReset:
-      if (row < page.count) {
+      if (row < RowCount(page)) {
         RestoreDefault(kSettings[page.rows[row].setting]);
         play(3);
       }
       break;
     case Action::kConfirm:  // Restore Defaults, or Lock Cheats (the next row)
-      for (uint32_t i = 0; i < page.count; i++) {
+      for (uint32_t i = 0; i < RowCount(page); i++) {
         RestoreDefault(kSettings[page.rows[i].setting]);
       }
-      if (row > page.count) {
+      if (row > RowCount(page)) {
         SetSetting("cheats_unlocked", "false");
         state.row = 0;
         g_cheatsQuestion.row = 1;
@@ -2100,13 +2250,22 @@ void ShowAchievements(bool focused, uint32_t layer) {
     }
   }
   if (count == 0) {
-    texts.push_back({layout.left, layout.top, u"No achievements found in the game's files.", 0.6f});
+    texts.push_back(
+        {layout.left, layout.top,
+         std::u16string(ng2::i18n::Tr("ui.no_achievements",
+                                      u"No achievements found in the game's files.")),
+         0.6f});
   } else {
-    std::string total = fmt::format("{} / {} unlocked", ach::UnlockedCount(), ach::Total());
+    std::u16string total = ng2::i18n::TrFormat2(
+        "ui.achievements_unlocked", u"{} / {} unlocked", ach::UnlockedCount(), ach::Total());
     float shade = focused ? 0.8f : 0.5f;
-    texts.push_back({layout.left, layout.noteY - 12.0f, std::u16string(total.begin(), total.end()), shade, 0x18});
+    texts.push_back({layout.left, layout.noteY - 12.0f, std::move(total), shade, 0x18});
     if (AnyCheatOn()) {
-      texts.push_back({layout.left, layout.noteY + 12.0f, u"Off while a cheat is on.", shade, 0x18});
+      texts.push_back(
+          {layout.left, layout.noteY + 12.0f,
+           std::u16string(ng2::i18n::Tr("ui.achievements_cheats_off",
+                                        u"Off while a cheat is on.")),
+           shade, 0x18});
     }
   }
   ng2::achievements::SetPageIcons(std::move(icons));
@@ -2855,9 +3014,31 @@ void MakeLabelRow(PPCContext& ctx, uint8_t* base, uint32_t row) {
 
 
 
-// Our rows and their texts, made once.
+// Our rows and their texts, made once (fixed-size buffers updated in place
+// when Menu Language changes).
+constexpr uint32_t kInGameTextRoom = 64;
 uint32_t g_entryText = 0, g_emptyText = 0;
 uint32_t g_categoryText[kPageCount] = {};
+
+void WriteGuestText(uint32_t at, uint32_t room, std::u16string_view text) {
+  if (!at || room == 0) {
+    return;
+  }
+  size_t len = std::min<size_t>(text.size(), room - 1);
+  std::vector<uint8_t> bytes = Utf16BE(text.substr(0, len));
+  std::memset(ng2::guest::Virtual(at), 0, room * 2);
+  if (!bytes.empty()) {
+    std::memcpy(ng2::guest::Virtual(at), bytes.data(), bytes.size());
+  }
+}
+
+void RefreshInGameCategories() {
+  WriteGuestText(g_entryText, kInGameTextRoom,
+                 ng2::i18n::Tr("ui.recomp_settings", kEntryText));
+  for (uint32_t i = 0; i < kPageCount; i++) {
+    WriteGuestText(g_categoryText[i], kInGameTextRoom, PageName(kPages[i]));
+  }
+}
 
 bool MakeInGameRowsOnce(PPCContext& ctx, uint8_t* base) {
   if (g_arena) {
@@ -2879,11 +3060,12 @@ bool MakeInGameRowsOnce(PPCContext& ctx, uint8_t* base) {
   for (uint32_t& row : g_emptyRows) {
     row = ArenaAlloc(kLabelRowSize);
   }
-  g_entryText = GuestText(kEntryText);
+  g_entryText = GuestText(kEntryText, kInGameTextRoom - 1);
   g_emptyText = GuestText(u"");
   for (uint32_t i = 0; i < kPageCount; i++) {
-    g_categoryText[i] = GuestText(kPages[i].name);
+    g_categoryText[i] = GuestText(kPages[i].name, kInGameTextRoom - 1);
   }
+  RefreshInGameCategories();
   if (!g_emptyText) {
     REXLOG_WARN("recomp settings: no room for the in-game rows");
     return false;
@@ -2901,9 +3083,11 @@ bool MakeInGameRowsOnce(PPCContext& ctx, uint8_t* base) {
 
 // Our rows set up again, as the game's builder does its own each time.
 bool SetUpInGameRows(PPCContext& ctx, uint8_t* base) {
+  ng2::i18n::SetGameLanguage(CallGuest(ctx, base, __imp__sub_8367F948, {}) & 0xFFu);
   if (!MakeInGameRowsOnce(ctx, base)) {
     return false;
   }
+  RefreshInGameCategories();
   InitRow(ctx, base, g_entry, kEntryIndex);
   Store32(g_entry + kRowLabel, g_entryText);
   for (uint32_t i = 0; i < kPageCount; i++) {
@@ -3503,5 +3687,5 @@ bool InGameConfirmShown() {
   }
   // (Confirm does something on the Controls table and Restore Defaults)
   const Page& page = kPages[g_category];
-  return !page.achievements && (page.custom || uint32_t(g_panelStates[g_category].row) >= page.count);
+  return !page.achievements && (page.custom || uint32_t(g_panelStates[g_category].row) >= RowCount(page));
 }

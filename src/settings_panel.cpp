@@ -12,6 +12,20 @@ namespace {
 
 constexpr float kLit = 1.0f, kDim = 0.5f, kNote = 0.8f;
 
+// East Asian wide / fullwidth glyphs (CJK, kana, Hangul, fullwidth forms):
+// about 1 em wide in the menu font, and breakable without spaces in Wrap().
+bool IsWideChar(char16_t c) {
+  return (c >= 0x1100u && c <= 0x115Fu) || (c >= 0x2E80u && c <= 0xA4CFu) ||
+         (c >= 0xAC00u && c <= 0xD7A3u) || (c >= 0xF900u && c <= 0xFAFFu) ||
+         (c >= 0xFE10u && c <= 0xFE6Fu) || (c >= 0xFF00u && c <= 0xFF60u) ||
+         (c >= 0xFFE0u && c <= 0xFFE6u);
+}
+
+bool NoLineStart(char16_t c) {
+  return std::u16string_view(u"，。、：；！？）］｝》」』】％,.!?;:)]}").find(c) !=
+         std::u16string_view::npos;
+}
+
 }  // namespace
 
 float TextWidth(std::u16string_view text, int size) {
@@ -19,7 +33,9 @@ float TextWidth(std::u16string_view text, int size) {
   // "2x MSAA" 115, "Original" 99, "Default" 87 at size 0x1C)
   float em = 0.0f;
   for (char16_t c : text) {
-    if (std::u16string_view(u"il.,:;'|!").find(c) != std::u16string_view::npos) {
+    if (IsWideChar(c)) {
+      em += 1.0f;
+    } else if (std::u16string_view(u"il.,:;'|!").find(c) != std::u16string_view::npos) {
       em += 0.28f;
     } else if (c == u' ') {
       em += 0.3f;
@@ -42,15 +58,61 @@ float TextWidth(std::u16string_view text, int size) {
 
 std::vector<std::u16string> Wrap(std::u16string_view text, size_t width) {
   std::vector<std::u16string> lines;
-  while (text.size() > width) {
-    size_t cut = text.rfind(u' ', width);
-    if (cut == std::u16string_view::npos || cut == 0) {
-      cut = width;
+  if (width == 0) {
+    lines.emplace_back(text);
+    return lines;
+  }
+  while (!text.empty()) {
+    size_t cols = 0;
+    size_t i = 0;
+    size_t lastSpace = std::u16string_view::npos;
+    size_t lastCjkCut = std::u16string_view::npos;
+    while (i < text.size()) {
+      if (text[i] == u'\n') {
+        break;
+      }
+      size_t step = IsWideChar(text[i]) ? 2u : 1u;
+      if (cols + step > width && i > 0) {
+        break;
+      }
+      cols += step;
+      if (text[i] == u' ') {
+        lastSpace = i;
+      } else if (IsWideChar(text[i])) {
+        if (i + 1 >= text.size() || !NoLineStart(text[i + 1])) {
+          lastCjkCut = i + 1;
+        }
+      }
+      i++;
+    }
+    if (i < text.size() && text[i] == u'\n') {
+      lines.emplace_back(text.substr(0, i));
+      text.remove_prefix(i + 1);
+      continue;
+    }
+    if (i >= text.size()) {
+      lines.emplace_back(text);
+      break;
+    }
+    size_t cut = i;
+    bool hasSpace = lastSpace != std::u16string_view::npos && lastSpace > 0;
+    bool hasCjk = lastCjkCut != std::u16string_view::npos && lastCjkCut > 0;
+    if (text[i] == u' ') {
+      cut = i;  // (the line full to its last letter)
+    } else if (hasSpace && hasCjk) {
+      cut = std::max(lastSpace, lastCjkCut);
+    } else if (hasSpace) {
+      cut = lastSpace;
+    } else if (hasCjk) {
+      cut = lastCjkCut;
     }
     lines.emplace_back(text.substr(0, cut));
-    text.remove_prefix(std::min(text.size(), text[cut] == u' ' ? cut + 1 : cut));
+    size_t skip = (cut < text.size() && text[cut] == u' ') ? cut + 1 : cut;
+    text.remove_prefix(std::min(text.size(), skip));
   }
-  lines.emplace_back(text);
+  if (lines.empty()) {
+    lines.emplace_back();
+  }
   return lines;
 }
 

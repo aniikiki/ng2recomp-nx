@@ -39,7 +39,8 @@ each defaults to the game's own behaviour.
 - **Interface**: HUD (shown, fading out when not fighting, hidden); Hi-Res Font (text drawn from
   glyphs twice the size, sharper above 720p; from the next start); Smooth HUD and Menus (the 2D
   always filtered); Show FPS; Button Prompts (Auto follows the device in use; Xbox, PlayStation,
-  Nintendo, Keyboard); Mouse Sensitivity (0.25 to 8)
+  Nintendo, Keyboard); Mouse Sensitivity (0.25 to 8); Achievement Notifications; Menu Language
+  (only with a mod that translates these settings; Auto follows the game's language)
 - **Extras**: Skip Intro; Skip Cutscenes (any, watched or not); Skip Death Screen (straight to the
   game over menu); Auto Chapter Screen (chapter cards and mission briefings go on by themselves);
   More Blood (twice the blood sprays and stains)

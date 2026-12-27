@@ -207,6 +207,12 @@ replace, look in `game-files.txt` in the mods folder (every file's path, written
 first start), or set `log_file_loads = true` in `ng2.toml`: the log then names every file the game
 loads.
 
+A mod can also translate `RECOMP SETTINGS`: copy [docs/menu-language.toml](docs/menu-language.toml)
+to `mods/<mod>/language/<code>.toml` (`zh-CN.toml`, `es.toml`), translate its texts, and choose the
+language with Menu Language, in Interface. Texts it leaves out stay English. The letters come from
+the font of the game's own language, so Chinese, for one, needs the game in Chinese or a mod that
+replaces the font.
+
 ## Controls
 
 A controller works as on the Xbox 360; a PlayStation or Nintendo controller too, with its own

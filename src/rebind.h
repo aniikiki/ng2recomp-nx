@@ -6,6 +6,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 
 namespace rex::ui {
 class Window;
@@ -33,7 +34,7 @@ constexpr int Second(int binding) {
   return binding & 0xF;
 }
 
-const char16_t* Name(int action);
+std::u16string_view Name(int action);
 // Its keys (slot 0 or 1; "": none), as the SDK names them ("Space", "LMB").
 std::string Key(int action, int slot);
 // A key for it (""; clears the slot); the key leaves whatever had it.
