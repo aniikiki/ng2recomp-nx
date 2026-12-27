@@ -13,7 +13,39 @@ struct PackTexture {
   bool operator==(const PackTexture&) const = default;
 };
 
-enum class TexturePhase { Opening, Exterior, Interior, Late };
+enum class TexturePhase { Opening, Exterior, Interior, Late, MissionEnemy };
+
+// One TU3 enemy can reach its first draw at swap 24 or around swap 51.
+// Reserve only part of the existing mission cache for that later use.
+// The reservation lasts for one load and cannot grow as entries are used.
+struct MissionEnemyWindow {
+  static constexpr uint32_t normalSwaps = 24, lastSwap = 56;
+  uint32_t marked = 0, bytes = 0;
+
+  bool mark(uint32_t size) {
+    if (!size || marked >= 28 || size > (2u << 20) - bytes) return false;
+    bytes += size;
+    ++marked;
+    return true;
+  }
+};
+
+// Release up to six unused textures per swap. Chapter loads pass zero.
+// A retained texture is still matched by full key and live contents.
+template<class Ready, class Retire>
+void RetireStageTextures(Ready& ready, uint32_t missionSwap, Retire retire) {
+  const bool keepEnemy = missionSwap && missionSwap <= MissionEnemyWindow::lastSwap;
+  unsigned retired = 0;
+  for (auto it = ready.begin(); it != ready.end() && retired < 6;) {
+    if (keepEnemy && it->second.enemy) {
+      ++it;
+      continue;
+    }
+    retire(it->second);
+    it = ready.erase(it);
+    ++retired;
+  }
+}
 
 struct PackPlan {
   uint32_t length = 0;
@@ -72,23 +104,102 @@ inline PackPlan IdentifyPack(const std::array<PackTexture, kPackProbe>& head, ui
   return {};
 }
 
+// The mission loader relocates over a thousand entries. The first big
+// effect pack alone can fill the entire preparation budget. Match the
+// arena, costume and enemy arrays by relative BC pages instead. A custom
+// pack with another layout remains eligible for normal on-demand upload.
+inline PackPlan IdentifyMissionPack(const std::array<PackTexture, kPackProbe>& head, uint32_t count) {
+  if (count != 3) return {};
+  struct Pack {
+    uint32_t length;
+    PackTexture a, b, c;
+    TexturePhase phase = TexturePhase::Opening;
+  };
+  constexpr Pack hints[] = {
+      { 24, {20,512,1024,0}, {20,256,128,128}, {20,256,256,136}},
+      { 10, {20,64,64,0},    {20,128,64,4},    {18,128,128,8}},
+      {  7, {18,64,512,0},   {18,256,256,8},   {20,64,64,16}},
+      {203, {18,128,128,0},  {18,128,128,2},   {18,128,128,4}},
+      { 18, {20,128,128,0},  {20,512,512,4},   {20,512,256,100}},
+      {  5, {18,64,64,0},    {18,128,256,2},   {18,256,256,6}},
+      { 28, {18,256,256,0},  {18,256,256,8},   {18,256,256,16}, TexturePhase::MissionEnemy},
+      // The next two waves of TU3 enemy textures first appear at
+      // gameplay offsets 10 and 23. The existing 24-swap hold covers
+      // both. Do not enqueue the unused final entry of the 39-slot pack.
+      { 15, {20,128,128,0},  {20,512,512,4},   {20,512,512,100}},
+      {  6, {20,128,64,0},   {18,128,64,4},    {18,256,128,6}},
+      { 38, {20,128,128,0},  {18,512,512,4},   {20,512,512,36}},
+      {  4, {18,512,512,0},  {20,256,256,32},  {18,256,256,48}},
+  };
+  for (const auto& p : hints)
+    if (head[0] == p.a && head[1] == p.b && head[2] == p.c) return {p.length, p.phase};
+  return {};
+}
+
+// Mission 09's first shot uses 109 of the 150 arena descriptors, one
+// common sprite and five props. The prop and large effects arrays have
+// identical prefixes, so also check the individual relative pages.
+inline bool MissionOpeningTexture(const std::array<PackTexture, kPackProbe>& h, uint32_t i,
+                             const PackTexture& t) {
+  if (h[0] == PackTexture{18,256,256,0} && h[1] == PackTexture{20,128,128,8} &&
+      h[2] == PackTexture{20,64,64,12})
+    return i == 20 || (i >= 39 && i <= 147 && i != 93);
+  if (i == 3 && h[0] == PackTexture{20,256,128,0} && h[1] == PackTexture{20,256,128,8} &&
+      h[2] == PackTexture{20,128,128,16}) return t == PackTexture{20,128,128,20};
+  if (h[0] != PackTexture{20,128,128,0} || h[1] != PackTexture{20,128,128,4} ||
+      h[2] != PackTexture{20,128,128,8}) return false;
+  switch (i) {
+    case 52:  return t == PackTexture{18,1024,1024,384};
+    case 124: return t == PackTexture{20,512,256,1160};
+    case 136: return t == PackTexture{18,512,256,1234};
+    case 140: return t == PackTexture{20,512,128,1294};
+    case 141: return t == PackTexture{20,256,256,1310};
+    // Only these eight slots from the shared 424-entry effects array
+    // join the second wave. Match the layout as well as the slot index.
+    case 256: return t == PackTexture{20,128,128,1114};
+    case 257: return t == PackTexture{18,64,64,1118};
+    case 260: return t == PackTexture{20,64,64,1128};
+    case 262: return t == PackTexture{20,64,64,1136};
+    case 273: return t == PackTexture{20,128,128,1180};
+    case 275: return t == PackTexture{20,128,128,1188};
+    case 276: return t == PackTexture{20,128,128,1192};
+    case 277: return t == PackTexture{20,128,128,1196};
+    default: return false;
+  }
+}
+
 template <typename Fetch>
 class TextureSchedule {
   uint32_t next_ = 0, count_ = 0;
   PackPlan plan_;
+  bool mission_ = false;
   std::array<Fetch, kPackProbe> first_{};
   std::array<PackTexture, kPackProbe> head_{};
 
  public:
   template <typename Queue>
-  void Observe(uint32_t object, const Fetch& f, Queue queue) {
-    if (object != next_) {
+  void Observe(uint32_t object, const Fetch& f, Queue queue, bool mission = false) {
+    if (object != next_ || mission_ != mission) {
+      mission_ = mission;
       count_ = 0;
       plan_ = {};
     }
     next_ = object + 52;
     const uint32_t i = count_++;
+    if (mission && !plan_.length && i >= 3) {
+      const PackTexture t{uint32_t(f.format), f.size_2d.width + 1u, f.size_2d.height + 1u,
+                          uint32_t(f.base_address) - first_[0].base_address};
+      if (MissionOpeningTexture(head_, i, t)) queue(f, TexturePhase::Opening);
+      return;
+    }
     if (plan_.length) {
+      // Skip the long unused runs in the arena array. Any texture
+      // requested by another camera or costume still loads on demand.
+      if (mission && plan_.length == 203 &&
+          ((i >= 15 && i <= 32) || (i >= 66 && i <= 78) || (i >= 122 && i <= 138) ||
+           (i >= 175 && i <= 181) || (i >= 183 && i <= 196))) return;
+      // The 15-slot enemy array has an unused 1x1 placeholder.
+      if (mission && plan_.length == 15 && i == 13) return;
       // Only these three regions of the shared 384-entry pack were
       // sampled in the opening. Leave the rest to normal first use.
       if (plan_.length == 384 && i > 40 && (i < 104 || i > 106) &&
@@ -102,7 +213,7 @@ class TextureSchedule {
       first_[i] = f;
       head_[i] = {uint32_t(f.format), f.size_2d.width + 1u, f.size_2d.height + 1u,
                   uint32_t(f.base_address) - first_[0].base_address};
-      plan_ = IdentifyPack(head_, count_);
+      plan_ = mission ? IdentifyMissionPack(head_, count_) : IdentifyPack(head_, count_);
       if (plan_.length)
         for (uint32_t n = 0; n < count_; ++n) queue(first_[n], plan_.phase);
     }

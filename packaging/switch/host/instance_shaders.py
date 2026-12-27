@@ -11,9 +11,10 @@ from shaders import MATERIAL_PIXELS, material_name, material_pixel, material_tab
 from shaders import TONE_INPUTS, tone_table, tone_shader
 from shaders import SHADOW_VARIANTS, shadow_name, shadow_pixel, shadow_table
 from shaders import geometry_table, geometry_vertex
-from shaders import PARTICLE_KEYS, particle_table, particle_shader
-from shaders import UNORM_INPUTS, unorm_table, unorm_pixel
-from shaders import COMPOSITE_PS, composite_pixel, SCENE_PIXELS, scene_pixel, GREATER_NAMES, greater_pixel
+from shaders import PARTICLE_PROGRAMS, particle_table, particle_shader, FOG_VERTICES, particle_vertex
+from shaders import UNORM_INPUTS, UNORM_INTACT, unorm_table, unorm_pixel
+from shaders import COMPOSITE_PS, composite_pixel, COMPOSITE_VS, composite_vertex, SCENE_PIXELS, scene_pixel, GREATER_NAMES, greater_pixel
+from shaders import POST_FILTERS
 
 
 def generate(output):
@@ -75,27 +76,35 @@ def generate(output):
         tone.append(embed('tone_' + name, tone_shader(base, name)))
     tone_table(lines, tone)
     particles = []
-    for name in PARTICLE_KEYS:
-        base = (OUT/'hlsl'/(name+'.hlsl')).read_text()
+    for name, source in PARTICLE_PROGRAMS.items():
+        base = (OUT/'hlsl'/(source+'.hlsl')).read_text()
         particles.append(embed('particle_' + name, particle_shader(base, name)))
     particle_table(lines, particles)
     unorm = []
     for name in UNORM_INPUTS:
-        base = (OUT/'hlsl'/(name+'.hlsl')).read_text()
+        base = (OUT/'hlsl'/(UNORM_INTACT.get(name, name)+'.hlsl')).read_text()
         unorm.append(embed('unorm_' + name, unorm_pixel(base, name)))
     unorm_table(lines, unorm)
     base = (OUT/'hlsl'/f'{COMPOSITE_PS}.hlsl').read_text()
     name, _ = embed('nx_composite_ps', composite_pixel(base))
     lines.append('#include <span>')
     lines.append(f'extern const std::span<const uint8_t> g_ng2CompositeSpirv{{{name}}};')
-    # A hash match substitutes the exact same pixel body tested on deko3d.
-    pairs = []
-    for program in SCENE_PIXELS + GREATER_NAMES:
+    # A hash match substitutes the same vertex or pixel body tested on deko3d.
+    base = (OUT/'hlsl'/f'{COMPOSITE_VS}.hlsl').read_text()
+    name, _ = embed('nx_' + COMPOSITE_VS, composite_vertex(base))
+    pairs = [f'case 0x{COMPOSITE_VS[:-3]}ULL: return {name};']
+    for program in FOG_VERTICES:
+        base = (OUT/'hlsl'/f'{program}.hlsl').read_text()
+        name, _ = embed('nx_' + program, particle_vertex(base, program))
+        pairs.append(f'case 0x{program[:-3]}ULL: return {name};')
+    for program in SCENE_PIXELS + GREATER_NAMES + tuple(POST_FILTERS):
         base = (OUT/'hlsl'/f'{program}.hlsl').read_text()
         transform = greater_pixel if program in GREATER_NAMES else scene_pixel
+        if program in POST_FILTERS:
+            transform = POST_FILTERS[program][0]
         name, _ = embed('nx_' + program, transform(base))
         pairs.append(f'case 0x{program[:-3]}ULL: return {name};')
-    lines.append('std::span<const uint8_t> Ng2ScenePixel(uint64_t h) { switch (h) {')
+    lines.append('std::span<const uint8_t> Ng2SceneShader(uint64_t h) { switch (h) {')
     lines.extend(pairs)
     lines.append('default: return {}; } }')
     output.write_text('\n'.join(lines) + '\n')

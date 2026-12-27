@@ -12,6 +12,26 @@ inline simde__m128i ReverseVmx(simde__m128i x) {
   return simde__m128i_from_private(result);
 }
 
+// TU3 visibility tests interleave short dot-product runs with scalar
+// stores. Pair adjacent independent dots without crossing a store.
+inline void DotPair(const float* a, const float* b, const float* c, const float* d,
+                    float* out0, float* out1) {
+  const auto halves = vpaddq_f32(vmulq_f32(vld1q_f32(a), vld1q_f32(b)),
+                                 vmulq_f32(vld1q_f32(c), vld1q_f32(d)));
+  const auto pair = vpaddq_f32(halves, halves);
+#ifdef NG2_NX_SMOKE
+  if (CompareNative()) {
+    static thread_local uint64_t count;
+    const auto x = simde_mm_dp_ps(simde_mm_load_ps(a), simde_mm_load_ps(b), 0xff);
+    const auto y = simde_mm_dp_ps(simde_mm_load_ps(c), simde_mm_load_ps(d), 0xff);
+    const auto first = vdupq_laneq_f32(pair, 0), second = vdupq_laneq_f32(pair, 1);
+    Compared("dot_pair", count, !std::memcmp(&x, &first, 16) && !std::memcmp(&y, &second, 16));
+  }
+#endif
+  vst1q_f32(out0, vdupq_laneq_f32(pair, 0));
+  vst1q_f32(out1, vdupq_laneq_f32(pair, 1));
+}
+
 // All inputs are consumed before any destination is updated. A destination
 // may alias its own input, but never a later dot product's operand.
 inline void MatrixRow(const float* a, const float* b, const float* c, const float* d,

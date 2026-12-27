@@ -8,6 +8,29 @@ import time
 THREAD_BUDGET_NS = 1_000_000_000 // 30
 
 
+def check_captions(text):
+    """Check both caption runs by event transitions, independent of renderer speed."""
+    caption = None
+    spans = []
+    for fields in re.findall(r'NG2 NX opening tick=([^\n]+)', text):
+        row = dict(re.findall(r'(\w+)=([\w-]+)', 'tick=' + fields))
+        tick = int(row['tick'])
+        if row.get('only80') == 'true' and row['interval'] == '2':
+            if (row['menu'], row['other_menu'], row['pause_depth'], row['interpolation']) != (
+                    'true', 'false', '0', 'true'):
+                raise RuntimeError(f'caption blocked interpolation on opening tick {tick}')
+            if caption is None:
+                caption = tick
+        elif caption is not None:
+            if row['interval'] != '2' or row['interpolation'] != 'true':
+                raise RuntimeError(f'caption ended with an unexpected mode on opening tick {tick}')
+            spans.append((caption, tick - 1))
+            caption = None
+        if len(spans) == 2 and row['interval'] == '1' and row['interpolation'] == 'false':
+            return spans
+    raise RuntimeError('missing two complete opening captions or return to the 60 Hz script')
+
+
 def report(samples):
     # One row per FPS report. Interpolate the few frames straddling a boundary.
     def at(frame, column):

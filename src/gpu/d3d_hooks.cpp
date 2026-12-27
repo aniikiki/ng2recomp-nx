@@ -55,7 +55,7 @@ REX_EXTERN(__imp__sub_83882878);
 REX_HOOK_RAW(sub_83882878) {
   const uint32_t tex = ctx.r3.u32;
   __imp__sub_83882878(ctx, base);
-  if (ng2::nx::PreparingChapter()) ng2::video::OnTextureRelocated(tex);
+  if (ng2::nx::PreparingChapter() || ng2::nx::PreparingMission()) ng2::video::OnTextureRelocated(tex);
 }
 #endif
 
@@ -463,6 +463,12 @@ REX_HOOK_RAW(sub_83763FD0) {
 REX_EXTERN(__imp__sub_8375FD30);
 REX_HOOK_RAW(sub_8375FD30) {
   if (ng2::video::IsNativeRenderer()) {
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+    // Capture the script's first request before interpolation is enabled.
+    // Leave the first flip and all ordinary gameplay handshakes untouched.
+    if (ctx.r6.u32 == 0x8376A380u && !ng2::high_fps::IsActive() && ng2::nx::OpeningActive())
+      ng2::high_fps::NoteD3dPresentInterval((ctx.r7.u32 >> 8) & 0xFu);
+#endif
     if (ng2::high_fps::IsActive() && ctx.r6.u32 == 0x8376A380u) {
       const uint32_t interval = (ctx.r7.u32 >> 8) & 0xFu;
       ng2::high_fps::NoteD3dPresentInterval(interval);

@@ -147,7 +147,13 @@ using RecordBuffer = std::vector<uint8_t>;
 struct DrawWorker {
   std::mutex mutex;
   std::condition_variable work_cv, done_cv;
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  nx::DrawMailbox queue;
+  // The hint can be stale. Correctness still uses waiting under mutex.
+  std::atomic<bool> idle{true};
+#else
   RecordBuffer queue;  // (mutex) records not yet taken
+#endif
   bool waiting = false;        // (mutex) the worker sleeps for work
   bool stop = false;           // (mutex)
   std::thread thread;
@@ -160,6 +166,7 @@ struct DrawWorker {
   std::atomic<uint64_t> wakeAt{~0ull};
   uint64_t lastSwapRecord = 0;  // (producer) the last Swap's record count
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  nx::SwapProgress progress{};  // protected by mutex, only with perf.flag
   uint64_t consumedSwap = 0;  // (mutex) guest reads complete, replay may still be waiting on the GPU
 #endif
 
@@ -339,13 +346,10 @@ void BeginRecord(Rec type, uint32_t device, uint32_t fetchBlocks = ~0u) {
   const uint8_t* dev = guest::Virtual(device);
   auto storeBlock = [&](uint32_t off) {
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
-    struct Delta { uint32_t address; uint8_t data[kBlock]; };
-    static_assert(sizeof(Delta) == 4 + kBlock);
-    Delta delta;
-    delta.address = off;
-    std::memcpy(delta.data, dev + off, kBlock);
-    std::memcpy(w.shadow + off, delta.data, kBlock);
-    Put(delta);
+    auto* packet = w.localQueue.allocate(sizeof(off) + kBlock);
+    std::memcpy(packet, &off, sizeof(off));
+    std::memcpy(packet + sizeof(off), dev + off, kBlock);
+    std::memcpy(w.shadow + off, packet + sizeof(off), kBlock);
 #else
     std::memcpy(w.shadow + off, dev + off, kBlock);
     Put(off);
@@ -354,7 +358,32 @@ void BeginRecord(Rec type, uint32_t device, uint32_t fetchBlocks = ~0u) {
     count++;
   };
   auto checkBlock = [&](uint32_t off) {
+#if (defined(__SWITCH__) || defined(NG2_NX_SMOKE)) && defined(__aarch64__)
+    // Each changed block used to be fetched a second time for the queue.
+    // Publish exactly the four vectors compared, even on a device reset.
+    const auto* p = dev + off;
+    auto* q = w.shadow + off;
+    const auto a = vld1q_u8(p), b = vld1q_u8(p + 16);
+    const auto c = vld1q_u8(p + 32), d = vld1q_u8(p + 48);
+    if (!reset) {
+      auto lo = vorrq_u8(veorq_u8(a, vld1q_u8(q)), veorq_u8(b, vld1q_u8(q + 16)));
+      auto hi = vorrq_u8(veorq_u8(c, vld1q_u8(q + 32)), veorq_u8(d, vld1q_u8(q + 48)));
+      if (!vmaxvq_u32(vreinterpretq_u32_u8(vorrq_u8(lo, hi)))) return;
+    }
+    auto* packet = w.localQueue.allocate(sizeof(off) + kBlock);
+    std::memcpy(packet, &off, sizeof(off));
+    auto write = [&](uint8_t* dst) {
+      vst1q_u8(dst, a);
+      vst1q_u8(dst + 16, b);
+      vst1q_u8(dst + 32, c);
+      vst1q_u8(dst + 48, d);
+    };
+    write(packet + sizeof(off));
+    write(q);
+    ++count;
+#else
     if (reset || !BlockEqual64(dev + off, w.shadow + off)) storeBlock(off);
+#endif
   };
 
   constexpr uint32_t kVsConstsBegin = 0x780;
@@ -457,6 +486,55 @@ void PutSurfaces(uint32_t device) {
   auto& w = g_worker;
   uint8_t presentMask = 0;
   uint8_t changedMask = 0;
+#if (defined(__SWITCH__) || defined(NG2_NX_SMOKE)) && defined(__aarch64__)
+#ifdef NG2_NX_SMOKE
+  uint8_t expectedPresent = 0, expectedChanged = 0;
+  uint8_t expected[kSurfaceCount][kSurfaceBytes];
+  if (nx::CompareNative()) {
+    for (uint32_t i = 0; i < kSurfaceCount; ++i) {
+      const auto surface = guest::Load32(device + kSurfaceFields + i * 4);
+      if (!surface) continue;
+      expectedPresent |= uint8_t(1u << i);
+      std::memcpy(expected[i], guest::Virtual(surface), kSurfaceBytes);
+      if (!w.surfaceValid || !(w.surfaceShadowPresent & (1u << i)) ||
+          std::memcmp(expected[i], w.surfaceShadow[i], kSurfaceBytes))
+        expectedChanged |= uint8_t(1u << i);
+    }
+  }
+#endif
+  // The render and depth targets are usually all unchanged. Compare the
+  // live headers in registers without building a temporary object.
+  const auto* fields = guest::Virtual(device + kSurfaceFields);
+  for (uint32_t i = 0; i < kSurfaceCount; ++i) {
+    uint32_t surface;
+    std::memcpy(&surface, fields + i * 4, 4);
+    if (!surface) continue;
+    presentMask |= uint8_t(1u << i);
+    const auto* p = guest::Virtual(__builtin_bswap32(surface));
+    auto* q = w.surfaceShadow[i];
+    static_assert(kSurfaceBytes == 48);
+    const auto a = vld1q_u8(p), b = vld1q_u8(p + 16), c = vld1q_u8(p + 32);
+    if (w.surfaceValid && (w.surfaceShadowPresent & (1u << i))) {
+      auto ab = vorrq_u8(veorq_u8(a, vld1q_u8(q)), veorq_u8(b, vld1q_u8(q + 16)));
+      auto all = vorrq_u8(ab, veorq_u8(c, vld1q_u8(q + 32)));
+      if (!vmaxvq_u32(vreinterpretq_u32_u8(all))) continue;
+    }
+    changedMask |= uint8_t(1u << i);
+    vst1q_u8(q, a);
+    vst1q_u8(q + 16, b);
+    vst1q_u8(q + 32, c);
+  }
+#ifdef NG2_NX_SMOKE
+  if (nx::CompareNative()) {
+    static thread_local uint64_t checks;
+    bool valid = expectedPresent == presentMask && expectedChanged == changedMask;
+    for (uint32_t i = 0; i < kSurfaceCount; ++i)
+      if (expectedPresent & (1u << i))
+        valid &= !std::memcmp(expected[i], w.surfaceShadow[i], kSurfaceBytes);
+    nx::Compared("surface-blocks", checks, valid);
+  }
+#endif
+#else
   uint8_t object[kSurfaceBytes];
   for (uint32_t i = 0; i < kSurfaceCount; i++) {
     uint32_t surface = guest::Load32(device + kSurfaceFields + i * 4);
@@ -470,6 +548,7 @@ void PutSurfaces(uint32_t device) {
       }
     }
   }
+#endif
   w.surfaceShadowPresent = presentMask;
   w.surfaceValid = true;
   const uint8_t masks[] = {presentMask, changedMask};
@@ -561,16 +640,17 @@ void FlushLocalQueue() {
   bool wake;
   {
     std::lock_guard lock(w.mutex);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+    w.queue.push(w.localQueue);
+    w.idle.store(false, std::memory_order_relaxed);
+#else
     if (w.queue.empty()) {
       w.queue.swap(w.localQueue);
     } else {
-#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
-      w.queue.append(w.localQueue.data(), w.localQueue.size());
-#else
       w.queue.insert(w.queue.end(), w.localQueue.begin(), w.localQueue.end());
-#endif
       w.localQueue.clear();
     }
+#endif
     wake = w.waiting;
   }
   w.queued.fetch_add(w.localCount, std::memory_order_release);
@@ -586,6 +666,11 @@ void SendRecord(bool flushNow = false) {
   uint32_t bytes = uint32_t(w.localQueue.size() - w.recordStart);
   std::memcpy(w.localQueue.data() + w.recordStart + offsetof(RecHeader, bytes), &bytes, 4);
   w.localCount++;
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  // Start replay early when the consumer ran out of work. Leave the
+  // usual batch size alone while the consumer is still busy.
+  if ((w.localCount & 7) == 0 && w.idle.load(std::memory_order_relaxed)) flushNow = true;
+#endif
   if (flushNow || w.localCount >= 64 || w.localQueue.size() >= 65536) {
     FlushLocalQueue();
   }
@@ -616,20 +701,19 @@ void PutDrawCopies(uint32_t device, bool indexed) {
   if (indexed) {
     uint32_t ib = guest::Load32(device + kIndexBufferField);
     uint8_t ibFlags = ib ? 1u : 0u;
-    uint8_t header[kIndexBufferBytes] = {};
     if (ib) {
-      std::memcpy(header, guest::Virtual(ib), sizeof(header));
+      const uint8_t* header = guest::Virtual(ib);
       if (!w.ibValid || !w.ibPresent ||
-          std::memcmp(header, w.ibShadow, sizeof(header)) != 0) {
+          std::memcmp(header, w.ibShadow, kIndexBufferBytes) != 0) {
         ibFlags |= 2u;
-        std::memcpy(w.ibShadow, header, sizeof(header));
+        std::memcpy(w.ibShadow, header, kIndexBufferBytes);
       }
     }
     w.ibPresent = (ib != 0);
     w.ibValid = true;
     Put(ibFlags);
     if (ibFlags & 2u) {
-      Put(header, sizeof(header));
+      Put(w.ibShadow, kIndexBufferBytes);
     }
   }
   uint32_t declaration = guest::Load32(device + kDeclarationField);
@@ -653,7 +737,7 @@ void PutDrawCopies(uint32_t device, bool indexed) {
   Put(declFlags);
   if (declFlags & 2u) {
     Put(bytes);
-    Put(declPtr, bytes);
+    Put(w.declShadow, bytes);
   }
 }
 
@@ -959,6 +1043,7 @@ void Replay(const uint8_t* p) {
       if (nx::perfEnabled) {
         std::memcpy(&nx::workerSwap, at, sizeof(nx::workerSwap));
         at += sizeof(nx::workerSwap);
+        nx::workerProgress = {SteadyNs()};
       }
 #endif
       uint32_t spanCount = 0;
@@ -1042,13 +1127,20 @@ void DrawWorkerThread() {
   for (;;) {
     {
       std::unique_lock lock(w.mutex);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+      if (w.queue.empty()) w.idle.store(true, std::memory_order_relaxed);
+#endif
       w.waiting = true;
       w.work_cv.wait(lock, [&] { return !w.queue.empty() || w.stop; });
       w.waiting = false;
       if (w.stop) {
         return;
       }
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+      w.queue.take(batch);
+#else
       batch.swap(w.queue);
+#endif
     }
     for (size_t at = 0; at < batch.size();) {
       RecHeader header;
@@ -1072,6 +1164,10 @@ void detail::ReleaseSwapProducer() {
   {
     std::lock_guard lock(w.mutex);
     w.consumedSwap = w.done.load(std::memory_order_relaxed) + 1;
+    if (nx::perfEnabled) {
+      w.progress = nx::workerProgress;
+      w.progress.release = SteadyNs();
+    }
   }
   w.done_cv.notify_all();
 }
@@ -1272,6 +1368,9 @@ void OnSwap(uint32_t device, uint32_t frontBuffer, bool keepAlive) {
   const bool mightLoop = activeHighFps ? (vfrFrame ? ng2::high_fps::PrepareVfrSwapContinue()
                                                    : ng2::high_fps::PrepareFixed120SwapContinue())
                                        : false;
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  nx::SwapSample submitted;
+#endif
   uint64_t swaps;
   int64_t estSwapNs = 0;
   {
@@ -1305,7 +1404,10 @@ void OnSwap(uint32_t device, uint32_t frontBuffer, bool keepAlive) {
     BeginRecord(Rec::kSwap, device);
     Put(a);
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
-    if (nx::perfEnabled) Put(nx::CaptureSwap(SteadyNs(), true));
+    if (nx::perfEnabled) {
+      submitted = nx::CaptureSwap(SteadyNs(), true);
+      Put(submitted);
+    }
 #endif
     // Snapshot every Vertex Fetch Slot 94 range touched during this pass into
     // Rec::kSwap while still under producer lock, before the next sub-frame
@@ -1332,6 +1434,46 @@ void OnSwap(uint32_t device, uint32_t frontBuffer, bool keepAlive) {
     estSwapNs = g_worker.avgSwapWorkNs.load(std::memory_order_acquire);
   }
   WaitForWorker(swaps, kFinishCurrentSwap);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  if (nx::perfEnabled && kFinishCurrentSwap && swaps) {
+    const auto resumed = SteadyNs();
+    nx::SwapProgress p{};
+    {
+      std::lock_guard lock(g_worker.mutex);
+      if (g_worker.consumedSwap == swaps) p = g_worker.progress;
+    }
+    // Non-overlapped swaps do not have an early release timestamp.
+    // Keep them in the total wait count, outside the stage breakdown.
+    struct Totals {
+      uint64_t first{}, peakAttempt{};
+      unsigned count{}, early{};
+      int64_t total{}, queue{}, ui{}, finish{}, release{}, wake{}, peak{};
+    };
+    static thread_local Totals t;
+    const auto elapsed = resumed - submitted.queuedNs;
+    if (!t.count) t.first = submitted.attempt;
+    if (elapsed > t.peak) {
+      t.peak = elapsed;
+      t.peakAttempt = submitted.attempt;
+    }
+    t.total += elapsed;
+    if (p.release && p.finishBegin >= p.replay && p.finishEnd >= p.finishBegin) {
+      ++t.early;
+      t.queue += p.replay - submitted.queuedNs;
+      t.ui += p.finishBegin - p.replay;
+      t.finish += p.finishEnd - p.finishBegin;
+      t.release += p.release - p.finishEnd;
+      t.wake += resumed - p.release;
+    }
+    if (++t.count == 32) {
+      REXLOG_INFO("NG2 NX handoff first={} last={} early={} total_ns={} tail_ns={} ui_ns={}"
+                  " finish_ns={} release_ns={} wake_ns={} peak_attempt={} peak_ns={}",
+                  t.first, submitted.attempt, t.early, t.total, t.queue, t.ui, t.finish,
+                  t.release, t.wake, t.peakAttempt, t.peak);
+      t = {};
+    }
+  }
+#endif
   if (activeHighFps) {
     if (vfrFrame) {
       ng2::high_fps::LatchVfrContinueAfterSwap(mightLoop, estSwapNs, fifoPresent);

@@ -19,13 +19,16 @@ def lower(body, address):
 
     def flush():
         nonlocal groups
-        if len(pending) != 4:
-            output.extend(line for line, _ in pending)
-        else:
+        if len(pending) >= 2:
             groups += 1
-            args = ', '.join(p for _, (dest, a, b) in pending for p in (a, b))
-            output.append(f'\tng2::nx::MatrixRow({args},')
-            output.append('\t    ' + ', '.join(d for _, (d, a, b) in pending) + ');')
+            width = 4 if len(pending) == 4 else 2
+            kernel = 'MatrixRow' if width == 4 else 'DotPair'
+            batch = pending[:width]
+            args = ', '.join(p for _, (dest, a, b) in batch for p in (a, b))
+            output.append(f'\tng2::nx::{kernel}({args},')
+            output.append('\t    ' + ', '.join(d for _, (d, a, b) in batch) + ');')
+            del pending[:width]
+        output.extend(line for line, _ in pending)
         pending.clear()
 
     for line in body.splitlines():
@@ -55,15 +58,16 @@ def lower(body, address):
     return result
 
 
-def motion(address, source):
+def motion(address, source, *, wrapped=True):
     name = f'sub_{address}'
+    entry = f'nx_{name}' if wrapped else name
     body = source.read_text().split(f'DEFINE_REX_FUNC({name}) {{', 1)[1].split('\n}', 1)[0]
     calls = sorted(set(re.findall(r'\b(sub_[A-F0-9]+)\(ctx, base\);', body)))
     declarations = '\n'.join(f'DECLARE_REX_FUNC({call});' for call in calls)
     return f'''
 DECLARE_REX_FUNC({name});
 {declarations}
-REX_EXTERN(nx_{name}) {{
+REX_EXTERN({entry}) {{
 #ifdef __aarch64__
   if (ng2::nx::NativeEnabled()) {{
 {lower(body, address)}
@@ -73,3 +77,37 @@ REX_EXTERN(nx_{name}) {{
   __imp__{name}(ctx, base);
 }}
 '''
+
+
+def visibility_slots(body, address):
+    """Lower only TU3's private SP+80..143. Arrays start at SP+144."""
+    from hashlib import sha256
+    # Pin control flow and all indirect accesses as well as the addi/lvlx
+    # pairs. A different title update requires a fresh stack layout audit.
+    expected, count = {'837F11C8': ('d15c46cc1dbcda60', 43),
+                       '837F1918': ('d9ad28b91ae3664c', 44)}[address]
+    asm = '\n'.join(re.findall(r'// (.*)', body))
+    if sha256(asm.encode()).hexdigest()[:16] != expected:
+        raise ValueError(f'changed visibility stack layout in {address}')
+    offsets = {}
+    loads = []
+    for op in asm.splitlines():
+        add = re.fullmatch(r'addi (r\d+),r1,(\d+)', op)
+        if add:
+            offsets[add[1]] = int(add[2])
+        elif op.startswith('lvlx '):
+            loads.append(offsets[op.split(',')[-1]] - 80)
+    if len(loads) != count or any(x & 3 or not 0 <= x < 64 for x in loads):
+        raise ValueError(f'unexpected lvlx in {address}')
+    stores = r'REX_STORE_U32\(ctx\.r1\.u32 \+ ([89]\d|1[0-3]\d|140), ([\w.]+)\);'
+    body, n = re.subn(stores, lambda m: f'scratch.words[{(int(m[1])-80)//4}] = {m[2]};', body)
+    if n != count + 6:
+        raise ValueError(f'unexpected scratch store count in {address}')
+    cursor = iter(loads)
+    pattern = (r'simde_mm_store_si128\(\(simde__m128i\*\)((?:ctx\.)?v\d+\.u8), '
+               r'simde_mm_shuffle_epi8\(simde_mm_load_si128\(\(simde__m128i\*\)REX_RAW_ADDR\(temp\.u32 & ~0xF\)\), '
+               r'simde_mm_load_si128\(\(simde__m128i\*\)&VectorMaskL\[\(temp\.u32 & 0xF\) \* 16\]\)\)\);')
+    body, n = re.subn(pattern, lambda m: f'scratch.LoadLeft<{next(cursor)}>({m[1]});', body)
+    if n != count or 'VectorMaskL[' in body:
+        raise ValueError(f'unexpected VMX load count in {address}')
+    return body

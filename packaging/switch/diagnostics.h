@@ -30,12 +30,21 @@ void LogSamples(uint64_t sequence, uint64_t endFrame, uint32_t count);
 SwapSample CaptureSwap(int64_t queuedNs, bool threaded);
 // Accessed by the worker only, or by the inline renderer when it is disabled.
 inline SwapSample workerSwap{};
+struct SwapProgress {
+  int64_t replay{}, finishBegin{}, finishEnd{}, release{};
+};
+inline SwapProgress workerProgress{};  // replay thread only
 void ObserveLogicFrame();
+void ObserveJobPost();
+int64_t StartPlacementBatch();
+void FinishPlacementBatch(int64_t start, uint32_t count);
+void ObserveFrameReady();
 bool ReuseRenderRing(uint32_t lr, uint32_t address, uint32_t size, uint32_t prot);
 void NoteDisplayedFrame();
 uint64_t DisplayedFrames();
 bool OpeningActive();
 bool PreparingChapter();
+bool PreparingMission();
 bool CopyTexturePages(uint8_t* dst, uint32_t offset, uint32_t bytes);
 #ifdef __SWITCH__
 void ConfigureAppCores();

@@ -28,6 +28,10 @@ def check_native(log, full_scan=False, mission09=False):
                          "lighting", "lighting-three", "lighting-base", "shared-reuse", "material"))
     if platform.machine().lower() in ("aarch64", "arm64"):
         required.update(("bounds", "matrix", "blend", "accumulate", "readback"))
+        if mission09:
+            required.update(("group-reject", "group-mixed", "group-inside", "group-placement",
+                             "dot_pair", "render-82324AD0", "render-82328D98",
+                             "render-82327B88", "render-8231D720"))
     # The log is sampled at powers of two independently on each thread.
     counts = {}
     for name, count in re.findall(r"NG2 NX native verified ([\w-]+) count=(\d+)", log):

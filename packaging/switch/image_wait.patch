@@ -1,0 +1,40 @@
+--- a/app/thirdparty/plume/plume_deko3d.h
++++ b/app/thirdparty/plume/plume_deko3d.h
+@@ -347,4 +347,6 @@
+         DkCmdBuf cmd = nullptr;
+         DkCmdList list = 0;
++        // The wait command references the fence until the list is submitted.
++        DkFence imageReady{};
+         bool open = false;
+         // Command memory: blocks reused from the start at each begin() (the application waits for the list's last
+@@ -534,4 +536,5 @@
+         uint32_t getTextureCount() const override { return uint32_t(textures.size()); }
+         bool acquireTexture(RenderCommandSemaphore *signalSemaphore, uint32_t *textureIndex) override;
++        bool acquireForBlit(Deko3DCommandList *list, uint32_t *textureIndex);
+         RenderWindow getWindow() const override { return desc.renderWindow; }
+         bool isEmpty() const override { return swapchain == nullptr; }
+--- a/app/thirdparty/plume/plume_deko3d_commands.cpp
++++ b/app/thirdparty/plume/plume_deko3d_commands.cpp
+@@ -1797,8 +1797,20 @@
+     bool Deko3DSwapChain::acquireTexture(RenderCommandSemaphore *, uint32_t *textureIndex) {
++        return acquireForBlit(nullptr, textureIndex);
++    }
++
++    bool Deko3DSwapChain::acquireForBlit(Deko3DCommandList *list, uint32_t *textureIndex) {
+         if (!swapchain)
+             return false;
+-        // A queue operation: the queue waits for the image before the commands submitted after this.
+         const uint64_t t0 = armGetSystemTick();
+-        const int slot = dkQueueAcquireImage(device->queue, swapchain);
++        int slot = -1;
++        if (list) {
++            // Nothing earlier in this list uses the display image. Keep the
++            // same dependency, immediately before the first write to it.
++            dkSwapchainAcquireImage(swapchain, &slot, &list->imageReady);
++            if (slot >= 0)
++                dkCmdBufWaitFence(list->cmd, &list->imageReady);
++        } else {
++            slot = dkQueueAcquireImage(device->queue, swapchain);
++        }
+         queueOp(slot < 0 ? kOpAcquireFailed : kOpAcquire, 0, g_lastSubmittedCrumb, slot,
+                 uint32_t(armTicksToNs(armGetSystemTick() - t0) / 1000));

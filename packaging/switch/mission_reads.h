@@ -1,5 +1,10 @@
 #pragma once
+#include <array>
+#include <atomic>
 #include <cstddef>
+#include <thread>
+#include <condition_variable>
+#include <mutex>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -33,7 +38,8 @@ struct MissionReads {
       return ec ? std::filesystem::path{} : result.lexically_normal();
     }
 
-    bool load(const std::filesystem::path& source, size_t offset, size_t count) {
+    bool load(const std::filesystem::path& source, size_t offset, size_t count,
+              const std::atomic<bool>* cancel = nullptr) {
       bytes.reset();
       std::error_code ec;
       auto file = normalized(source);
@@ -44,7 +50,15 @@ struct MissionReads {
       if (!data) return false;
       auto* f = std::fopen(file.c_str(), "rb");
       if (!f) return false;
-      bool ok = std::fseek(f, long(offset), SEEK_SET) == 0 && std::fread(data.get(), 1, count, f) == count;
+      bool ok = std::fseek(f, long(offset), SEEK_SET) == 0;
+      size_t done = 0;
+      while (ok && done < count) {
+        if (cancel && cancel->load(std::memory_order_relaxed)) { ok = false; break; }
+        constexpr size_t chunk = 512 * 1024;
+        size_t n = cancel && count - done > chunk ? chunk : count - done;
+        ok = std::fread(data.get() + done, 1, n, f) == n;
+        done += n;
+      }
       std::fclose(f);
       if (!ok) return false;
       path = std::move(file);
@@ -57,8 +71,78 @@ struct MissionReads {
   Range sprite, menu;
   bool trace = false;
 
+  // The first playable seconds of TU3 chapter 1 issue these exact reads.
+  // Keep the gap in cmn.ng2. Never satisfy a nearby or partial request.
+  struct Region { const char* name; size_t start, bytes; };
+  static constexpr std::array<Region, 5> chapter{{
+      {"other_rtm.ng2", 1802240, 6057984}, {"s_chap_01.ng2", 199000064, 26200064},
+      {"cmn.ng2", 66945024, 8077312}, {"cmn.ng2", 75038720, 2129920},
+      {"cmn.ng2", 77168640, 2504704}}};
+  static constexpr size_t chapterIndex(size_t offset, size_t size) {
+    for (size_t i = 0; i != chapter.size(); ++i)
+      if (chapter[i].start == offset && chapter[i].bytes == size) return i;
+    return chapter.size();
+  }
+
+  std::filesystem::path disc;
+  std::array<std::atomic<uint8_t*>, chapter.size()> published{};
+  std::atomic<bool> cancel{};
+  std::thread reader;
+
+  // Start the reader during scenario setup. Do not compete for SD bandwidth
+  // while the opening's decoder, music and first scene are starting.
+  std::mutex startMutex;
+  std::condition_variable start;
+  bool allowed = false;
+  void allowChapterReads() {
+    {
+      std::lock_guard lock(startMutex);
+      allowed = true;
+    }
+    start.notify_one();
+  }
+  void cancelChapter() {
+    cancel.store(true, std::memory_order_relaxed);
+    allowChapterReads();  // also wake a reader if the opening was skipped
+  }
+  void beginChapter(void (*setup)() = nullptr) {
+    if (disc.empty() || reader.joinable()) return;
+    try {
+      reader = std::thread([this, setup] {
+        if (setup) setup();
+        {
+          std::unique_lock lock(startMutex);
+          start.wait(lock, [this] { return allowed; });
+        }
+        for (size_t i = 0; i != chapter.size() && !cancel.load(); ++i) {
+          const auto& r = chapter[i];
+          Range range;
+          if (range.load(disc / r.name, r.start, r.bytes, &cancel) && !cancel.load())
+            published[i].store(range.bytes.release(), std::memory_order_release);
+        }
+      });
+    } catch (const std::system_error&) {
+      // No worker available. Normal VFS reads remain authoritative.
+    }
+  }
+  std::unique_ptr<uint8_t[]> takeChapter(const std::filesystem::path& path,
+                                        size_t offset, size_t size) {
+    const auto i = chapterIndex(offset, size);
+    if (i == chapter.size() || !published[i].load(std::memory_order_acquire) ||
+        Range::normalized(path) != disc / chapter[i].name) return {};
+    // Only the winning reader owns the snapshot. Release after its copy.
+    return std::unique_ptr<uint8_t[]>(published[i].exchange(nullptr, std::memory_order_acquire));
+  }
+  void stop() {
+    cancelChapter();
+    if (reader.joinable()) reader.join();
+    for (auto& p : published) delete[] p.exchange(nullptr);
+  }
+  ~MissionReads() { stop(); }
+
   static constexpr bool candidate(size_t offset, size_t size) {
-    return (!offset && size == spriteBytes) || (offset == menuStart && size == menuBytes);
+    return (!offset && size == spriteBytes) || (offset == menuStart && size == menuBytes) ||
+           chapterIndex(offset, size) != chapter.size();
   }
   const uint8_t* lookup(const std::filesystem::path& file, size_t offset, size_t size) const {
     if (!candidate(offset, size)) return nullptr;
@@ -69,6 +153,6 @@ struct MissionReads {
   }
 };
 
-// The launcher and VFS must share a single pair of immutable snapshots.
+// The launcher and VFS must share the same immutable snapshots.
 __attribute__((visibility("default"))) MissionReads& missionReads();
 }  // namespace ng2::nx

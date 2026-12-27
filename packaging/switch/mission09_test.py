@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from calibrate import Capture
-from mission09 import draw_probes, draw_summary
+from mission09 import draw_probes, draw_summary, swap_summary, trace_bytes
 from mission09 import stage_marks, stage_summary, residency, budget_pressure, sensitivity, transitions, check_mesh_batch
 from mission09 import describe_estimate, describe_minimum, gameplay, measure, meets_target, telemetry, export_csv, workload, report
 
@@ -97,6 +97,51 @@ assert "candidate 1, matched 3/3" in checks[0] and "minimum 28.57143 FPS at atte
 assert "candidate 2, matched 0/3" in checks[1] and "minimum 25.00000 FPS at attempt 2 (no_match)" in checks[1]
 assert not list(sensitivity(reference, [baseline], [fast]))
 assert [len(c.frames) for c in (reference, baseline, short, fast)] == [3, 12, 11, 12]
+with TemporaryDirectory() as folder:
+    log = Path(folder) / "swap.log"
+    assert trace_bytes(log) == 0
+    (log.parent / "layouts.csv").write_bytes(b"123")
+    (log.parent / "samplers.csv").write_bytes(b"45")
+    assert trace_bytes(log) == 5
+    # This starts inside a job group. Handoff stages apply only to early
+    # releases, validation covers the whole 32, and totals do not mix.
+    rows = [dict(attempt=i, gap_ns=22_222_222) for i in range(3, 131)]
+    rows[125]["gap_ns"] += 1
+    jobs = "NG2 NX jobs first=1 last=32 count_jobAgeNs_readyAgeNs=" + (
+        "9,99,99/" * 2 + "1,500000,0/" * 29 + "0,0,2000000/")
+    handoff = ("NG2 NX handoff first=33 last=64 early=16 total_ns=32000000 tail_ns=8000000 "
+               "ui_ns=0 finish_ns=0 release_ns=0 wake_ns=4000000 peak_attempt=48 peak_ns=3000000")
+    valid = ("NG2 NX validation first=33 last=64 hash_bytes=33554432 block_reuses=3 block_bytes=32 "
+             "stream_reuses=0 stream_bytes=0 first_upload=32 update=0 late=0")
+    blocks = ("NG2 NX blocks first=33 last=64 bc1_checks=3 bc1_bytes=32 bc1_changes=0 "
+              "bc3_checks=1 bc3_bytes=16 bc3_changes=1")
+    placement = ("NG2 NX placement first=1 last=32 maxSmallNs_maxLargeNs="
+                 + "9,99/"*2 + "0,500000/"*29 + "2000000,6500000/")
+    log.write_text(placement)
+    evidence = "\n".join(swap_summary(log, rows))
+    assert "small placement wall on 1/126 intervals, median 2.000" in evidence
+    assert "large placement wall on 30/126 intervals, median 0.500 ms, p95 0.500 ms" in evidence
+    assert "peak 6.500 ms at attempt 32" in evidence
+    log.write_text("\n".join((valid, blocks, jobs, handoff)))
+    lines = "\n".join(swap_summary(log, rows))
+    for part in ("start 3-128", "1 below 45 FPS", "29 over 30/126", "frame ready to swap median 2.000",
+                 "last completion to swap median 0.500", "16 early releases, mean ms tail 0.500",
+                 "wake 0.250", "handoff on 32/126", "hashed 1.000", "BC3 changes 1/1", "all 3-130"):
+        assert part in lines, (part, lines)
+    cut = [r for r in rows if r["attempt"] != 44]
+    lines = "\n".join(swap_summary(log, cut))
+    assert "start 3-43" in lines and "handoff" not in lines and "hashed" not in lines
+    for invalid in (placement[:-12], placement + "\n" + placement, placement.replace("6500000", "-1"),
+                    jobs[:-12], jobs + "\n" + jobs, handoff.replace("early=16", "early=32"),
+                    handoff.replace("peak_attempt=48", "peak_attempt=99")):
+        log.write_text(invalid)
+        try:
+            list(swap_summary(log, rows))
+        except ValueError:
+            continue
+        raise AssertionError("invalid swap telemetry accepted")
+
+
 with TemporaryDirectory() as folder:
     log = Path(folder) / "test.log"
     log.write_text("NG2 NX application_affinity process=0xf main_mask=0x7 preferred=-1 limit=0x7\n"
@@ -305,7 +350,14 @@ with TemporaryDirectory() as tmp:
     path = Path(tmp)/"marks.csv"
     export_csv(path, rows, {33: 200}, {33: 50}, {}, data)
     assert len(path.read_text().splitlines()) == 4 and "gpu_tone_offset_ns" in path.read_text()
+    for blit in (170, 180, 200):
+        log.write_text(f"{good}/{blit}")
+        data = stage_marks(log, rows, {33: 200}, {33: 50})
+        assert data[33]["blit"] == blit
+        assert any("present -> blit" in text for text in stage_summary(data))
+        assert any("blit -> end" in text for text in stage_summary(data))
     for bad in (good + "\n" + good, good[:-3], good.replace("/170/", "/201/"),
+                good + "/169", good + "/201", good + "/190/200", good.replace("/170/", "/-/") + "/190",
                 good.replace("/200/", "/201/"), good.replace("/50", "/51")):
         log.write_text(bad)
         try:

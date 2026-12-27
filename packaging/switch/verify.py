@@ -11,12 +11,12 @@ from shaders import alpha_source, source_key, INSTANCE_BITS, INSTANCE_VS, INSTAN
 from shaders import GAME_OUTPUTS, INSTANCE_OUTPUTS, check_inputs
 from shaders import LIGHT_PROGRAMS, LIGHT_OUTPUTS, check_shared_reads, lighting_name, lighting_vertex
 from shaders import TONE_INPUTS, check_tone_blob
-from shaders import PARTICLE_KEYS, check_particle_blob
+from shaders import PARTICLE_PROGRAMS, check_particle_blob
 from shaders import UNORM_INPUTS, check_unorm_blob
 from shaders import SHADOW_VARIANTS, shadow_name, check_shadow_blob
 from shaders import MATERIAL_PIXELS, material_name, material_pixel, check_material_layout, POST_VS, FADE_VS
-from shaders import GREATER_NAMES, greater_pixel
-from shaders import OUT, SCENE_PIXELS, scene_pixel, lower_game
+from shaders import GREATER_NAMES, greater_pixel, FOG_VERTICES, particle_vertex
+from shaders import OUT, SCENE_PIXELS, scene_pixel, lower_game, POST_FILTERS
 from shaders import COMPOSITE_PS, GEOMETRY, SKIN_DEPTH, STATIC_DEPTH, COLOR_STRIPS, LIGHT_ALTERNATES, check_geometry, geometry_name, geometry_vertex
 
 root = Path(__file__).resolve().parents[2]
@@ -30,25 +30,56 @@ for sym in ['main','__libnx_exception_handler','sub_8366F4D0','__imp__sub_8366F4
             'sub_8366FBC0', 'sub_823E8720', 'sub_83834818', 'RexSwitchPerfCount', 'RexSwitchPerfResolution',
             'sub_836FE9F8','sub_822F2E38','sub_822F0EF8','sub_83882778','sub_837EBBD0',
             'sub_82445080','sub_82412508','sub_82413B08','sub_8237C808','sub_83882878',
-            'sub_837F11C8','sub_837F1918', 'ng2::rebind::ApplyPad()',
+            'sub_822F3A98','sub_8235E1A0','sub_837F11C8','sub_837F1918', 'sub_837F22B8', 'sub_837F38D8',
+            'ng2::rebind::ApplyPad()',
             'sub_82411598', 'sub_836DC4F0', 'sub_823A29D0', 'sub_836D1E78', 'sub_83694680',
             'dkDeviceCreate','dkCmdBufDraw','dkCmdBufDrawIndexed','dkCmdBufDrawIndexedIndirect','dkSwapchainCreate',
+            'dkSwapchainAcquireImage','dkCmdBufWaitFence',
             'plume::CreateDeko3DInterface()', 'ng2::video::CreateHostDevice()']:
     assert f' T {sym}\n' in symbols, sym
 assert 'plume::CreateVulkanInterface()' not in symbols
-for addr in ('83759978', '83760980', '83761EA8', '83762290', '822F3A98', '82333C20', '823280B0',
-             '8377ACE0', '83751980', '83751AD0', '83751E00'):
+for addr in ('83759978', '83760980', '83761EA8', '83762290', '82333C20', '823280B0',
+             '8377ACE0', '83751980', '83751AD0', '83751E00',
+             '823B8528', '823BC280', '83979B70', '8397A0A0', '8377E890', '8377EAC8'):
     for prefix in ('', '__imp__'):
         assert f' T {prefix}sub_{addr}\n' in symbols, (prefix, addr)
+# NativeEnabled() is constant on Switch. Unused original guest bodies
+# can be discarded. Check the linked replacements and their operations.
+scene = (elf.parent / 'visibility.cpp').read_text()
+for addr, rows, blends in [('837F22B8', 14, 6), ('837F38D8', 1, 8), ('8235E1A0', 2, 0)]:
+    body = scene.split(f'REX_EXTERN(sub_{addr}) {{', 1)[1].split('#endif', 1)[0]
+    assert body.count('ng2::nx::MatrixRow(') == rows and body.count('ng2::nx::BlendVector(') == blends
+assert scene.count('batch.placement(') == 1 and scene.count('batch.begin(') == 1
+assert scene.count('scratch.LoadLeft<') == 87
+assert scene.count('ng2::nx::DotPair(') == 53
+assert scene.count('ng2::nx::ResetRenderPool(') == 3
+for addr in ('822F0758', '822F07C8', '822F09D8', '82324AD0', '82328D98', '82327B88', '8231D720'):
+    assert f' T sub_{addr}\n' in symbols, addr
+for addr in ('822F2750', '822F2870', '822F27B8'):
+    assert f' T sub_{addr}\n' in symbols, addr
+    body = scene.split(f'REX_EXTERN(sub_{addr}) {{', 1)[1].split('\n}', 1)[0]
+    assert 'REX_CHECK_GLOBAL_LOCK()' not in body
+    assert body.count('REX_ENTER_GLOBAL_LOCK()') == body.count('REX_LEAVE_GLOBAL_LOCK()') == 1
+    assert body.count('compare_exchange_strong') == 1
+assert ' T nx_sub_822F3A98\n' in symbols
+publish = scene.split('REX_EXTERN(nx_sub_822F3A98) {', 1)[1].split('\n}', 1)[0]
+assert publish.count('Ng2NxNotifyFrameReady();') == 1
+assert publish.index('__ATOMIC_RELEASE') < publish.index('Ng2NxNotifyFrameReady();')
 for addr in ('823FD810', '8247DAC8', '82482F80', '8371A9A0', '8371EE68', '83716C68'):
     assert f' T nx_sub_{addr}\n' in symbols, addr
 for method in ('Reserve', 'signaled_for'):
     assert f'rex::thread::PosixCondition<rex::thread::Semaphore>::{method}(' in symbols, method
 nro = elf.with_suffix('.nro').read_bytes()
 assert nro[16:20] == b'NRO0'
-for required in (b'uncompressed.flag', b'NG2 NX resident read offset=', b'NG2 NX draws skin_mesh_blend=',
+for required in (b'NG2 NX placement first=', b'NG2 NX handoff first=', b'NG2 NX validation first=', b'NG2 NX jobs first=',
+                 b'NG2 NX blocks first=', b'only80={}', b'NG2 NX opening tick=', b'NG2 NX opening renders ticks=',
+                 b'NG2 NX skin cache first=', b'NG2 NX mission pack made=',
+                 b'uncompressed.flag', b'NG2 NX resident read offset=', b'NG2 NX draws skin_mesh_blend=',
                  b'pyramid_cuts={}', b'rgb_swaps={}', b'particle_greater={}', b'directional_used={}', b'point_none={}', b'point_one={}', b'point_dark={}', b'curve_used={}', b'color_unorm={}', b'detail_unorm={}', b'shadow_unorm={}', b'shadow_used={}', b'joint_intact={}', b'bump_used={}',
-                 b'instance_light_used={}', b'instance_points={}', b'instance_curve={}', b'tail_shadow={}'):
+                 b'instance_light_used={}', b'instance_points={}', b'instance_curve={}', b'tail_shadow={}', b'small_swaps={}',
+                 b'particle_ramp={}', b'depth_replaced={}', b'depth_restored={}',
+                 b'direct_depth={}', b'shadow_replaced={}', b'shadow_restored={}',
+                 b'nozcull.flag', b'intact_casters={}'):
     assert required in nro, required
 assert b'NG2 NX resident verified' not in nro and b'NXREADY' not in nro
 for test_control in (b'NG2_NX_NATIVE', b'NG2_NX_VERIFY_STATIC', b'NG2 NX native verified', b'NG2 NX: guest face='):
@@ -173,8 +204,16 @@ for line in entries:
         expected.append(f'{binding}:{4*slot}:{512+4*(slot%32)}')
     assert meta['texb'] == ','.join(expected) and len(expected) <= 32, name
     assert int(meta['tex']) == bool(expected)
+    if name in FOG_VERTICES:
+        src = (OUT/'hlsl'/f'{name}.hlsl').read_text()
+        assert (OUT/'nx'/f'{name}.hlsl').read_text() == lower_game(particle_vertex(src, name), 'vs')
     if name in SCENE_PIXELS:
         assert (OUT/'nx'/f'{name}.hlsl').read_text() == lower_game(scene_pixel((OUT/'hlsl'/f'{name}.hlsl').read_text()), 'ps')
+    if name in POST_FILTERS:
+        transform, taps = POST_FILTERS[name]
+        assert expected == ['0:0:512'] and text.count('texture(') == taps and 'discard;' in text
+        base = (OUT/'hlsl'/f'{name}.hlsl').read_text()
+        assert (OUT/'nx'/f'{name}.hlsl').read_text() == lower_game(transform(base), 'ps')
     if name == COMPOSITE_PS:
         assert expected == ['0:0:512'] and text.count(' = texture(') == 1
         assert 'max(' not in text and 'isnan(' not in text and 'discard;' in text
@@ -245,12 +284,12 @@ for i, name in enumerate(TONE_INPUTS):
     assert nro[start:start+len(blob)] == blob, name
     check_tone_blob(name, blob)
 print('Checked flat exposure pair, source slots and embedded DKSH')
-for i, name in enumerate(PARTICLE_KEYS):
+for i, name in enumerate(PARTICLE_PROGRAMS):
     blob = (shaders/'nx'/('particle_' + name + '.blob')).read_bytes()
     start = address(f'g_ng2ParticleCode{i}')
     assert nro[start:start+len(blob)] == blob, name
     check_particle_blob(name, blob)
-print('Checked world-particle transforms, flat color and alpha threshold in DKSH')
+print('Checked world-particle transforms, strip fog selection and alpha threshold in DKSH')
 for i, name in enumerate(UNORM_INPUTS):
     blob = (shaders/'nx'/('unorm_' + name + '.blob')).read_bytes()
     start = address(f'g_ng2UnormCode{i}')
@@ -275,7 +314,9 @@ for mode, table in INSTANCE_TABLES:
         assert 'gl_InstanceID' in text and 'gl_VertexID' in text and 'gl_InstanceID' not in generic
         assert 'uvec4 sc[1648];' in text
         assert all(f'Shared.sc[{i}u +' in text for i in range(112, 115))
-        assert ('Shared.sc[111].y & ' in text) == (
+        pair, = re.findall(r'uvec2 (\w+) = Shared\.sc\[92u \+ \w+\]\.xy;', text)
+        assert f'if (({pair}.x & ' in text
+        assert (f'if (({pair}.y & ' in text) == (
             isinstance(mode, InstanceFog) or mode in (VertexMode.DIRECTIONAL, VertexMode.DIRECTIONAL_FULL))
         assert 'BaseInstance' not in text
         assert text.splitlines()[1] == '// banjo-dk ubo=5 ssbo=0 tex=0 texb= vin=0,1'
@@ -328,7 +369,7 @@ for program in GEOMETRY:
 assert native_count == 257 and b'NG2 NX stages attempt_ns=' in nro and b'NG2 NX geometry first=' in nro
 print(f'{native_count} native geometry programs in NRO with original variants retained')
 internal = list((root/'src/gpu/shaders').glob('*.hlsl'))
-assert len(internal) == 12
+assert len(internal) == 13 and any(f.stem == 'copy_7e3_unorm_ps' for f in internal)
 for f in internal:
     start = address('g_'+f.stem)
     blob = (shaders/'nx'/(f.stem+'.blob')).read_bytes()
@@ -400,7 +441,7 @@ for run in sys.argv[1:]:
         # profiling metadata or per-frame records may appear in this run.
         assert not (Path(run)/'perf.flag').exists(), run
         assert 'Show FPS toggled on and off without a launch flag' in (Path(run)/'menu-result').read_text()
-        assert not re.search(r'NG2 NX (?:perf\.flag|calibration |columns |samples |FPS |pipeline|gpu |tail |geometry |stages |draws |resident |preload )', log)
+        assert not re.search(r'NG2 NX (?:perf\.flag|calibration |columns |samples |FPS |pipeline|gpu |tail |geometry |stages |draws |resident |preload |handoff |validation |blocks |jobs |dlc header |opening )', log)
         changes = re.findall(r'NG2 NX: show_fps=(true|false)', log)
         assert changes == ['true', 'false'] and 'NG2 NX: settings closed' in log, run
         print(f'{run}: overlay toggled, no profiling output, no calibration ID expected')
@@ -427,6 +468,8 @@ for run in sys.argv[1:]:
         assert 'NG2 NX resident mismatch' not in log, run
         for line in re.findall(r'NG2 NX geometry (.+)', log):
             counts = dict(re.findall(r'(\w+)=(\d+)', line))
+            if 'small_swaps' in counts:
+                assert int(counts['small_swaps']) + int(counts['rgb_swaps']) <= int(counts['target_swaps']), line
             if 'transform_indices' in counts:
                 assert 0 <= int(counts['transform_fast']) <= int(counts['transform_indices']), line
             if 'exposure' in counts:
@@ -440,6 +483,20 @@ for run in sys.argv[1:]:
                 assert 0 <= curve <= int(counts['directional_used']) - int(counts['point_inputs']), line
             if 'shadow_unorm' in counts:
                 assert 0 <= int(counts['shadow_unorm']) <= int(counts['shadow_texture_tests']) <= int(counts['shadow_used']), line
+            if 'normal_material_tests' in counts:
+                assert 0 <= int(counts['normal_material_used']) <= int(counts['normal_material_tests']), line
+            if 'joint_material_tests' in counts:
+                assert 0 <= int(counts['joint_material_used']) <= int(counts['joint_material_tests']), line
+                assert 0 <= int(counts['joint_color']) <= int(counts['joint_intact']), line
+            if 'normal_joint_tests' in counts:
+                assert 0 <= int(counts['normal_joint_used']) <= int(counts['normal_joint_tests']) <= int(counts['normal_material_used']), line
+            if 'point_checks' in counts:
+                assert 0 <= int(counts['point_bounded']) <= int(counts['point_checks']), line
+            if 'strip_light_tests' in counts:
+                assert 0 <= int(counts['strip_light_used']) <= int(counts['strip_light_tests']) <= int(counts['particle_stream']), line
+            if 'quad_reuses' in counts:
+                assert 0 <= int(counts['quad_reuses']) <= int(counts['particle_unorm']), line
+                assert int(counts['quad_reuses']) <= int(counts['vertex_reuses']), line
             if 'instance_points' in counts:
                 points = int(counts['instance_points'])
                 used = int(counts['instance_curve']) + int(counts['tail_used'])
@@ -447,6 +504,14 @@ for run in sys.argv[1:]:
                 assert int(counts['tail_inputs']) <= points, line
             if 'particle_candidates' in counts:
                 assert 0 <= int(counts['particle_merged']) <= int(counts['particle_candidates']) <= int(counts['particle_greater'])
+            if 'particle_no_fog' in counts:
+                assert 0 <= int(counts['particle_no_fog']) <= int(counts['particle_greater']), line
+            if 'particle_unorm' in counts:
+                assert 0 <= int(counts['particle_unorm']) + int(counts['particle_no_fog']) <= int(counts['particle_greater']), line
+            if 'particle_stream' in counts:
+                assert 0 <= int(counts['particle_stream']) <= int(counts['particle_greater']) - int(counts['particle_unorm']), line
+            if 'particle_ramp' in counts:
+                assert int(counts['particle_ramp']) <= int(counts['particle_unorm']) + int(counts['particle_stream']), line
             for total, hit in (('particle_tests', 'particle_greater'), ('shadow_draws', 'shadow_used'),
                                ('joint_tests', 'joint_intact'), ('shadow_used', 'joint_tests'),
                                ('shadow_draws', 'shadow_inputs'), ('shadow_inputs', 'shadow_used'),
@@ -468,8 +533,12 @@ for run in sys.argv[1:]:
                 assert 'NG2 NX native verified tone-exposure ' in log, 'no eligible tone pair exercised'
             for name in ('compact-fetch', 'quad-index', 'uniform-separate', 'inline-blocks',
                          'mesh-input', 'skin-input', 'geometry-material', 'shadow-pixel', 'tone-map', 'filter-512', 'resolve-exchange',
-                         'filter-overwrite', 'composite-overwrite', 'register-blocks', 'rgb-overwrite'):
+                         'filter-overwrite', 'composite-overwrite', 'register-blocks', 'rgb-overwrite',
+                         'small-overwrite', 'exposure-overwrite', 'depth-replace', 'depth-rotate', 'unorm-resolve',
+                         'direct-depth', 'shadow-replace', 'shadow-rotate'):
                 assert f'NG2 NX native verified {name} ' in log, name
+            if re.search(r'\bdepth_restored=[1-9]', log):
+                assert 'NG2 NX native verified depth-materialize ' in log
         combat = [r for r in capture.frames if r['scenario'] == 61 and r['scene'] == 'gameplay']
         if combat:
             assert capture.meta.get('scene_policy') == 'full', run

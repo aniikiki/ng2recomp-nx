@@ -1,5 +1,6 @@
 # The NRO and the Linux smoke test run these same game hooks.
 include("${CMAKE_CURRENT_LIST_DIR}/mission_reads.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/dlc_headers.cmake")
 set(NG2_CAMERA_RECORDS "${NG2}/mods-builtin/master-edition/camera.bin")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${NG2_CAMERA_RECORDS}")
 file(READ "${NG2_CAMERA_RECORDS}" NG2_CAMERA_HEX HEX)
@@ -17,7 +18,7 @@ set(NG2_FILES
     base_resolution.cpp aspect.cpp frame_wait.cpp storage_prompt.cpp game_fixes.cpp gameplay.cpp menu_mouse.cpp
     extras.cpp mods.cpp camera.cpp cheats.cpp screen_shake.cpp dlc.cpp perf_overlay.cpp rebind.cpp)
 list(TRANSFORM NG2_FILES PREPEND "${NG2}/src/")
-list(APPEND NG2_FILES "${NG2}/packaging/switch/settings.cpp")
+list(APPEND NG2_FILES "${NG2}/packaging/switch/settings.cpp" "${NG2}/packaging/switch/tu3_kernels.cpp")
 
 # Only the boot message and in-game overlay consume the version string.
 set_property(SOURCE "${NG2}/packaging/switch/main.cpp" "${NG2}/src/perf_overlay.cpp"
@@ -34,7 +35,8 @@ set(probe_inputs ${NG2_FILES} ${probe_headers} ${probe_scripts} "${NG2}/packagin
     "${NG2}/packaging/switch/platform.cpp" "${NG2}/packaging/switch/CMakeLists.txt"
     "${NG2}/packaging/switch/host/smoke.cmake" "${NG2}/packaging/switch/host/instance_shaders.py"
     "${NG2}/packaging/switch/host/indirect.cpp"
-    "${NG2}/packaging/switch/visibility.py"
+    "${NG2}/packaging/switch/visibility.py" "${NG2}/packaging/switch/tu3_jobs.py"
+    "${NG2}/packaging/switch/tu3_render.py" "${NG2}/packaging/switch/tu3_instances.py"
     "${NG2}/packaging/switch/native_vmx.py" "${NG2}/packaging/switch/shaders.py" "${NG2}/packaging/switch/cache.py"
     "${NG2}/packaging/ng2-pipelines-seed.bin")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${probe_inputs})
@@ -69,17 +71,19 @@ set(partition_map "${GUEST}/codegen.partition.json")
 if(EXISTS "${partition_map}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${partition_map}")
     set(visibility_parts)
-    set(motion_funcs 823FD810 8247DAC8 82482F80 8371A9A0 8371EE68 83716C68)
-    foreach(fn 837F11C8 837F1918 ${motion_funcs})
+    set(motion_funcs 8235E1A0 837F22B8 837F38D8 823FD810 8247DAC8 82482F80 8371A9A0 8371EE68 83716C68)
+    set(render_funcs 822F0758 822F07C8 822F09D8 82324AD0 82328D98 82327B88 8231D720)
+    foreach(fn 837F11C8 837F1918 837F1120 822F3A98 822F2750 822F2870 822F27B8 ${motion_funcs} ${render_funcs} 82342F30 8234BF58 8235D210 8233F768 8233F5E0)
         file(STRINGS "${partition_map}" line REGEX "\"${fn}\" *: *[0-9]+")
         string(REGEX REPLACE ".*: *([0-9]+).*" "\\1" part "${line}")
         list(APPEND visibility_parts "${GUEST}/ng2_recomp.${part}.cpp")
     endforeach()
     set(visibility "${CMAKE_CURRENT_BINARY_DIR}/visibility.cpp")
     add_custom_command(OUTPUT "${visibility}"
-        COMMAND python3 "${CMAKE_CURRENT_LIST_DIR}/visibility.py" "${visibility}" ${visibility_parts} --motion ${motion_funcs}
+        COMMAND python3 "${CMAKE_CURRENT_LIST_DIR}/visibility.py" "${visibility}" ${visibility_parts} --motion ${motion_funcs} --render ${render_funcs}
         DEPENDS "${CMAKE_CURRENT_LIST_DIR}/visibility.py" "${CMAKE_CURRENT_LIST_DIR}/native_vmx.py"
-                ${visibility_parts} VERBATIM)
+                "${CMAKE_CURRENT_LIST_DIR}/tu3_render.py" "${CMAKE_CURRENT_LIST_DIR}/tu3_jobs.py"
+                "${CMAKE_CURRENT_LIST_DIR}/tu3_instances.py" "${GUEST}/ng2_pch.h" ${visibility_parts} VERBATIM)
     list(APPEND NG2_FILES "${visibility}")
     set_property(SOURCE "${visibility}" APPEND PROPERTY COMPILE_OPTIONS -O3 -ffp-contract=off)
     set(hot_routines

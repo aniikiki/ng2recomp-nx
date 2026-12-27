@@ -18,7 +18,16 @@ SamplerState g_SamplerDescriptorHeap[] : register(s0, space3);
 // scaling filter), interpolate.
 float ApplyGamma(Texture2D<float4> table, float value, uint channel)
 {
+#if defined(NG2_NX_GAMMA_PAIRS) && defined(NG2_PRESENT_SINGLE_TAP)
+    // The presentation pipeline only accepts a finite UNORM sample.
+    // Retain saturation and the original 254/255 endpoint arithmetic.
+    float position = saturate(value) * 255.0;
+#elif defined(NG2_NX_GAMMA_PAIRS)
+    // Only positive inputs reach the lookup. Keep NaN and -0 at +0.
+    float position = select(value > 0.0, saturate(value), 0.0) * 255.0;
+#else
     float position = value > 0.0 ? min(value, 1.0) * 255.0 : 0.0;  // NaN to 0
+#endif
     int index = min(int(position), 254);
 #ifdef NG2_NX_GAMMA_PAIRS
     // One RG16 load supplies both endpoints. Interpolate in the original

@@ -10,6 +10,7 @@
 #include <rex/hook.h>
 #include <rex/memory/utils.h>
 #include "diagnostics.h"
+#include "mission_reads.h"
 #include "settings.h"
 #include "frame_stats.h"
 #include "render_rings.h"
@@ -21,6 +22,7 @@
 #include "movie/movie.h"
 
 #ifdef __SWITCH__
+#include <switch.h>
 #include <plume_deko3d.h>
 extern "C" void* RexGmShadowFor(uint64_t window_address);
 extern "C" void RexSwitchPerfCount(unsigned id);
@@ -41,6 +43,14 @@ std::array<Plane, 12> planes;
 std::atomic<uint32_t> nextPlane{};
 std::atomic<int64_t> fullscreen{};
 std::atomic<uint64_t> logicTicks{};
+std::atomic<int64_t> jobPostNs{}, frameReadyNs{};
+std::atomic<uint32_t> jobPosts{};
+// One maximum per size class per swap. The workers overlap, so adding
+// their elapsed times would overstate the effect on presentation.
+std::atomic<int64_t> shortPlacementNs{}, longPlacementNs{};
+int64_t ClockNs() {
+  return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+}
 std::atomic<uint64_t> displayedFrames{};
 std::atomic<uint32_t> ringReuses{};
 std::atomic<uint32_t> resolveAliases{};
@@ -53,7 +63,7 @@ std::atomic<uint64_t> lateDirectBytes{};
 std::atomic<uint32_t> sceneEvent{};
 std::atomic<uint32_t> scenario{}, buttons{};
 std::atomic<int64_t> logicCpu{-1};
-std::atomic<bool> chapterOne{}, opening{}, preparingChapter{};
+std::atomic<bool> chapterOne{}, opening{}, preparingChapter{}, preparingMission{};
 
 enum class ReadKind { Resolve, Sample, Late };
 #ifdef __SWITCH__
@@ -211,6 +221,28 @@ ng2::controls::Device ng2::controls::ActiveDevice() { return Device::kNintendo; 
 
 // Same game-frame boundary used by the desktop overlay. Pad polling may
 // run more than once per game frame, especially while catching up.
+// Record only the job that actually posts the completion event, never
+// take a timestamp for every callback. No logging on the guest workers.
+void ng2::nx::ObserveJobPost() {
+  const auto now = ClockNs();
+  auto last = jobPostNs.load(std::memory_order_relaxed);
+  while (now > last && !jobPostNs.compare_exchange_weak(last, now, std::memory_order_relaxed)) {}
+  jobPosts.fetch_add(1, std::memory_order_relaxed);
+}
+
+int64_t ng2::nx::StartPlacementBatch() { return ClockNs(); }
+
+void ng2::nx::FinishPlacementBatch(int64_t start, uint32_t count) {
+  const auto elapsed = ClockNs() - start;
+  auto& slot = count > 1024 ? longPlacementNs : shortPlacementNs;
+  auto previous = slot.load(std::memory_order_relaxed);
+  while (elapsed > previous && !slot.compare_exchange_weak(previous, elapsed, std::memory_order_relaxed)) {}
+}
+
+void ng2::nx::ObserveFrameReady() {
+  frameReadyNs.store(ClockNs(), std::memory_order_relaxed);
+}
+
 void ng2::nx::ObserveLogicFrame() {
   logicCpu.store(SampleCpu(CpuRole::Logic), std::memory_order_relaxed);
   logicTicks.fetch_add(1, std::memory_order_relaxed);
@@ -218,6 +250,31 @@ void ng2::nx::ObserveLogicFrame() {
 
 ng2::nx::SwapSample ng2::nx::CaptureSwap(int64_t queuedNs, bool threaded) {
   static uint64_t attempt = 0;
+  // Link events by their times, not by assuming a fixed number of worker
+  // batches per logic tick. A zero means no event in this swap window.
+  struct Entry { uint32_t posts; int64_t job, ready, small, large; };
+  static std::array<Entry, 32> events;
+  static int64_t previous;
+  const auto now = ClockNs();
+  auto age = [now](int64_t t) { return t > previous && t <= now ? now - t : int64_t(0); };
+  events[attempt % events.size()] = {jobPosts.exchange(0, std::memory_order_relaxed),
+      age(jobPostNs.load(std::memory_order_relaxed)), age(frameReadyNs.load(std::memory_order_relaxed)),
+      shortPlacementNs.exchange(0, std::memory_order_relaxed),
+      longPlacementNs.exchange(0, std::memory_order_relaxed)};
+  previous = now;
+  if ((attempt + 1) % events.size() == 0) {
+    std::string data;
+    data.reserve(1024);
+    for (const auto& e : events) fmt::format_to(std::back_inserter(data), "{},{},{}/", e.posts, e.job, e.ready);
+    REXLOG_INFO("NG2 NX jobs first={} last={} count_jobAgeNs_readyAgeNs={}",
+                attempt + 2 - events.size(), attempt + 1, data);
+    if (std::any_of(events.begin(), events.end(), [](const Entry& e) { return e.small || e.large; })) {
+      data.clear();
+      for (const auto& e : events) fmt::format_to(std::back_inserter(data), "{},{}/", e.small, e.large);
+      REXLOG_INFO("NG2 NX placement first={} last={} maxSmallNs_maxLargeNs={}",
+                  attempt + 2 - events.size(), attempt + 1, data);
+    }
+  }
   // Read the final guest control word before the draw worker can lag a
   // frame behind. The SDK keep-alive swap is counted independently.
   const auto decision = pendingScene;
@@ -332,12 +389,23 @@ void ng2::nx::ObservePresent(int64_t nowNs, bool success, bool keepAlive,
 // scenario selection, including on the first run without a profile.
 REX_EXTERN(__imp__sub_82445080);
 REX_HOOK_RAW(sub_82445080) {
-  const bool first = ng2::guest::Load16(0x842B033E) == 9;
+  const auto stage = ng2::guest::Load16(0x842B033E);
+  const bool first = stage == 9;
+  // TU3 missions 01 and 09. End at the first live HUD, independently
+  // of perf.flag and without entering the chapter's cutscene scheduler.
+  preparingMission.store(stage == 62 || stage == 61, std::memory_order_relaxed);
   if (ng2::nx::perfEnabled)
     scenario.store(ng2::guest::Load16(0x842B033E), std::memory_order_relaxed);
   chapterOne.store(first, std::memory_order_relaxed);
   preparingChapter.store(first, std::memory_order_relaxed);
   opening.store(false, std::memory_order_relaxed);
+  if (first) {
+    ng2::nx::missionReads().beginChapter([] {
+#ifdef __SWITCH__
+      svcSetThreadPriority(threadGetCurHandle(), 0x36);
+#endif
+    });
+  }
   REXLOG_INFO("NG2 NX: scenario {} entry {:04X}", ng2::guest::Load16(0x842B033E),
               ng2::guest::Load16(0x842B033C));
   rex::FlushLogging();
@@ -346,6 +414,10 @@ REX_HOOK_RAW(sub_82445080) {
 
 bool ng2::nx::OpeningActive() {
   return opening.load(std::memory_order_relaxed);
+}
+
+bool ng2::nx::PreparingMission() {
+  return preparingMission.load(std::memory_order_relaxed);
 }
 
 bool ng2::nx::PreparingChapter() {
@@ -364,10 +436,19 @@ void ng2::nx::ObserveFrame(bool hud, bool menu, bool cutscene, uint16_t event, u
   if (perfEnabled && (pressed & 0xF0))
     REXLOG_INFO("NG2 NX: guest face={:02X}", pressed & 0xF0);
 #endif
+  static unsigned openingTicks = 0;
+  if (opening.load(std::memory_order_relaxed) && openingTicks < 360 &&
+      ++openingTicks == 360 && cutscene && event == 3)
+    missionReads().allowChapterReads();
   if (changed) {
+    if (hud && !menu && !cutscene) preparingMission.store(false, std::memory_order_relaxed);
     const bool active = chapterOne.load(std::memory_order_relaxed) && cutscene && event == 3;
-    if (opening.exchange(active, std::memory_order_relaxed) && !active)
+    const bool wasOpening = opening.exchange(active, std::memory_order_relaxed);
+    if (active && !wasOpening) openingTicks = 0;
+    if (wasOpening && !active) {
       preparingChapter.store(false, std::memory_order_relaxed);
+      missionReads().cancelChapter();
+    }
     previous = phase;
     previousEvent = event;
     if (!perfEnabled) return;

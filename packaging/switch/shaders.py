@@ -8,6 +8,7 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "out/nx/shaders"
@@ -19,6 +20,9 @@ INSTANCE_VS = f"{INSTANCE_HASH:016x}_vs"
 INSTANCE_PIXEL = 0x1de6b1fa6435a056
 INSTANCE_PS = f"{INSTANCE_PIXEL:016x}_ps"
 COMPOSITE_PS = "eae805c57979c8a5_ps"
+COMPOSITE_VS = "0b63abb6773e1b69_vs"
+BLOOM_PS = "9fcccc0c66a30bc3_ps"
+DOWNSAMPLE_PS = "fa48c7d52e8ebd46_ps"
 GAME_OUTPUTS = frozenset(range(10))
 INSTANCE_OUTPUTS = frozenset((0, 5, 7, 8, 9))
 INSTANCE_MASK, INSTANCE_ENDIAN = 0x1fe2, 2
@@ -73,7 +77,7 @@ SCENE_PIXELS = tuple(f'{v:016x}_ps' for v in (
 ))
 
 
-def join_predicates(main):
+def join_predicates(main, *, color_accumulator=None):
     # Consecutive predicated guest instructions use the same lane mask.
     # Only join simple instructions with no writes to the predicate. A
     # declaration, nested scope, else or side-effecting call ends the run.
@@ -83,6 +87,8 @@ def join_predicates(main):
     spans = []
     for m in block.finditer(main):
         if main[m.end():].lstrip().startswith('else') or re.search(r'\bp0\b|\b(?:clip|discard|memExport)\b', m[2]):
+            continue
+        if color_accumulator and f'{color_accumulator} = ' in m[2]:
             continue
         spans.append(m)
     edits = []
@@ -136,6 +142,127 @@ def scene_pixel(src):
     optimized = scene_math(prefix + 'void main(' + body)
     assert optimized != src
     return optimized
+
+
+def bloom_pixel(src):
+    # The TU3 blur reads twelve RGB samples before the first pair sum.
+    # Finish each pair before starting the next one. The repeated ZXY
+    # rotations in the guest reduce to RGB at the output. The last pair
+    # adds sample 11 to sample 10, with the second operand a MAX(x,x).
+    # Keep every coordinate, weight, mulz and per-channel add in order.
+    start = src.index('r9.xyz = tfetch2D(', src.index('void main('))
+    stop = src.index('oC0.w = 1.0;', start)
+    block = src[start:stop]
+    assert sha256(block.encode()).hexdigest()[:16] == '723f9e6cb56ef9bb'
+    samples = re.findall(r' = (tfetch2D\([^\n]+\.xyz);', block)
+    assert len(samples) == 12
+    terms = []
+    for i, weight in enumerate(('0.yyy', '0.xxx', '0.zzz', '0.www', '1.xxx', '1.yyy')):
+        a, b = 2*i, 2*i+1
+        terms.append(f'precise float3 t{a} = {samples[a]};')
+        terms.append(f'precise float3 t{b} = {samples[b]};')
+        if i == 5:
+            a, b = b, a
+        terms.append(f'precise float3 nxPair{i} = t{a} + t{b};')
+        product = f'mulz(nxPair{i}, WeightParam{weight})'
+        terms.append(f'total = {product} + total;' if i else f'precise float3 total = {product};')
+    terms.append('oC0.xyz = total;\n\t')
+    return src[:start] + '\n\t'.join(terms) + src[stop:]
+
+
+def downsample_pixel(src):
+    # Compute the UVs alongside each pair of samples. This TU3 shader
+    # has one read-only sampler and no intervening control flow. The
+    # first sum uses offsets 1 and 0, followed by 2 through 15. Preserve
+    # the guest's operand order even for the three scalar offset adds.
+    start = src.index('r14.xy = r0.xy + g_avSampleOffsets(0).xy;', src.index('void main('))
+    stop = src.index('oC0.w = 1.0;', start)
+    assert sha256(src[start:stop].encode()).hexdigest()[:16] == '0821e17e673bc617'
+    code = []
+    for pair in range(0, 16, 2):
+        for i in (pair, pair + 1):
+            k = 1 - i if i < 2 else i
+            offset = f'g_avSampleOffsets({k}).xy'
+            coord = f'{offset} + r0.xy' if k in (2, 7, 12) else f'r0.xy + {offset}'
+            code.append(f'precise float2 u{k} = {coord};')
+            code.append(f'precise float3 t{i} = tfetch2D(s0_Texture2DDescriptorIndex, '
+                        f's0_SamplerDescriptorIndex, u{k}, float2(0, 0)).xyz;')
+        for i in (pair, pair + 1):
+            code.append(f'nxSum = nxSum + t{i};' if i else 'precise float3 nxSum = t0;')
+    code.append('oC0.xyz = mulz(nxSum, c255.xxx);')
+    return src[:start] + '\n\t'.join(code) + '\n\t' + src[stop:]
+
+
+POST_FILTERS = {BLOOM_PS: (bloom_pixel, 12), DOWNSAMPLE_PS: (downsample_pixel, 16)}
+
+CLUSTER_TAG = '// ng2:cluster-filter-taps'
+SHADOW_VERTICAL = 'material_1b603bc72ee58a7c_ps'
+
+def schedule_filter(text, name):
+    """Make independent filter taps visible to UAM without regrouping sums."""
+    if name not in (BLOOM_PS, DOWNSAMPLE_PS, SHADOW_VERTICAL):
+        return text
+    assert CLUSTER_TAG not in text and text.count('void main()') == 1
+    if name == DOWNSAMPLE_PS:
+        # These coordinate expressions read only the interpolant and uniforms.
+        # Prepare six, then one more per sum. Avoid keeping all 16 live.
+        lines = text.splitlines(True)
+        coords = [i for i, v in enumerate(lines) if 'precise vec2 ' in v and 'Registers.' in v]
+        assert len(coords) == text.count('texture(') == 16
+        for i, reg in zip(coords, (16, 15, *range(17, 31))):
+            lhs, expr = lines[i].strip().split(' = ')
+            assert re.fullmatch(r'precise vec2 _\d+', lhs)
+            assert sorted(expr.removesuffix(';').split(' + ')) == [
+                f'Registers.regs[{reg}].xy', 'in_var_TEXCOORD0.xy']
+        sums = [i for i, v in enumerate(lines) if 'texture(' in v]
+        assert [lines[i].count('texture(') for i in sums] == [2] + [1] * 14
+        assert sorted(coords + sums) == list(range(coords[0], sums[-1] + 1))
+        order = coords[:6]
+        for i, total in enumerate(sums):
+            order.append(total)
+            if i + 6 < len(coords):
+                order.append(coords[i + 6])
+        lines[coords[0]:sums[-1] + 1] = [lines[i] for i in order]
+        text = ''.join(lines)
+    elif name == SHADOW_VERTICAL:
+        coords = []
+        assert text.count('texture(') == 4 and 'coord0' not in text
+        for i, y in enumerate(('-0.0029296875', '-0.0009765625', '0.0029296875', '0.0009765625')):
+            uv = f'in_var_TEXCOORD0.xy + vec2(0.0, {y})'
+            assert text.count(uv) == 1
+            coords.append(f'    precise vec2 coord{i} = {uv};\n')
+            text = text.replace(uv, f'coord{i}')
+        pos = text.index('    precise vec2 ', text.index('void main()'))
+        text = text[:pos] + ''.join(coords) + text[pos:]
+    return text.replace('void main()', CLUSTER_TAG + '\nvoid main()')
+
+
+def composite_vertex(src):
+    # This TU3 fullscreen vertex reads two float2 values from one
+    # descriptor. Keep the two independent bounds, endian selection,
+    # masked address loads and the multiplication by exp2(0).
+    pos = 'r1.xy = vfetchRaw(vfetchIndex, 95, 4, 0, 37, false, true, 0, false).xy;'
+    uv = 'r0.xy = vfetchRaw(vfetchIndex, 95, 4, 2, 37, false, true, 0, false).xy;'
+    old = ('vfetchIndex = r0.x;\n\t' + pos + '\n\tr1.z = 0.0;\n\tr1.w = 1.0;\n\t' +
+           uv + '\n\toPos.xyzw = max(r1.xyzw, r1.xyzw);\n\toTexCoord0.xy = max(r0.xy, r0.xy);')
+    assert src.count(old) == 1 and src.count('vfetchRaw(vfetchIndex,') == 2
+    assert 'uint size = (constant.y >> 2) & 0xFFFFFFu;' in src
+    assert 'uint endian = constant.y & 3;' in src
+    assert 'v.xy = asfloat(uint2(d0, vfetchLoad(address + 4, endian)));' in src
+    replacement = """uint2 nxStream = g_VertexFetch(95);
+    uint nxEndian = nxStream.y & 3u;
+    uint nxIndex = uint(int(floor(r0.x))) * 4u;
+    uint nxWords = (nxStream.y >> 2u) & 0xFFFFFFu;
+    uint nxAddress = (nxStream.x & 0xFFFFFFFCu) + nxIndex * 4u;
+    oPos.xyzw = float4(0, 0, 0, 1);
+    oTexCoord0.xy = 0.0;
+    if (nxIndex < nxWords)
+        oPos.xy = asfloat(uint2(vfetchLoad(nxAddress, nxEndian),
+                                vfetchLoad(nxAddress + 4u, nxEndian))) * exp2(float(0));
+    if (nxIndex + 2u < nxWords)
+        oTexCoord0.xy = asfloat(uint2(vfetchLoad(nxAddress + 8u, nxEndian),
+                                      vfetchLoad(nxAddress + 12u, nxEndian))) * exp2(float(0));"""
+    return src.replace(old, replacement)
 
 
 def composite_pixel(src):
@@ -231,9 +358,156 @@ SHADOW_VARIANCE = {
 BUMP_SHADOW = (0x5e3a666b748e4ab2, 0xc977b75fe38d1382, 0x7f43728b7abae8fc)
 
 
+# Full bodies after disabling the guest shadow and texture clip gates.
+# These differ from the shadow-enabled programs in SHADOW_VARIANCE.
+BUMP_MATERIAL = {
+    0x5e3a666b748e4ab2: 'd8ce2919b0501129',
+    0xc977b75fe38d1382: '05ccd67fde8b54ca',
+    0x7f43728b7abae8fc: '628547b27e5f1e7a',
+}
+
+
+def reflection_dot(body, ps):
+    # The reflected normal's dot product is the three-lane prefix of
+    # the following four-lane dot. Keep the final multiplication by one.
+    vec, normal, packed = {
+        0x5e3a666b748e4ab2: ('r5', '-r4', 'r9'),
+        0xc977b75fe38d1382: ('r1', 'r4', 'r5'),
+        0x7f43728b7abae8fc: ('r1', 'r4', 'r10'),
+    }[ps]
+    assert f'{packed}.xyzw = select(c255.xxxy == 0.0, {normal}.zxyy, c255.yyyy);' in body
+    assert 'c255 = asfloat(uint4(0x0, 0x3F800000, ' in body
+    assert f'{vec}.w = dotz({normal}.zxy, {vec}.zxy);' in body
+    dot = f'dotz({vec}.zxyw, {packed}.xyzw)'
+    assert body.count(dot) == 1
+    return body.replace(dot, f'{vec}.w + mulz({vec}.w, 1.0)')
+
+
+def shadow_normal(prefix, body, ps):
+    # Both TU3 bodies are fingerprinted before this step. Each draw
+    # checks the bound image and sampler in slot 2.
+    for field, offset, reg, nx in (('Texture2D', 8, 'c0.z', 'nxTexture2'),
+                                   ('Sampler', 520, 'c16.z', 'nxSampler2')):
+        name = f'NormalSampler_{field}DescriptorIndex'
+        raw = f'vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + {offset})'
+        value = nx if 'cbuffer Registers {' in prefix else raw
+        assert prefix.count(f'#define {name} {value}\n') == 1
+        assert prefix.count(f'uint {name} : packoffset({reg});') == 1
+
+    if ps == 0x5e3a666b748e4ab2:
+        tex, unit, scale, twice, dst, view = 'r8', 'r5', 'r0.x', 'r0.x', 'r5.xyz', '-r4.xyz'
+    else:
+        tex = 'r9' if ps == 0xc977b75fe38d1382 else 'r5'
+        unit, scale, twice, dst, view = 'r1', 'r1.x', 'r0.y', 'r1.yzw', 'r4.xyz'
+
+    # Each decoded UNORM component (t+t)-1 is +0 or has magnitude
+    # >= 2^-24. Thus a nonzero ZXY sum is at least 2^-48. Adding
+    # 2^-126 rounds straight back to that sum in binary32 (RN or RZ).
+    # At zero the addition supplies exactly the previous finite floor.
+    length = f'ps = clamp(rsqrt(abs({scale})), FLT_MIN, FLT_MAX);'
+    product = f'{unit}.xyz = mulz({tex}.xyz, {scale}xx);'
+    assert body.count(length) == body.count(product) == 1
+    body = body.replace(length, f'ps = rsqrt({scale} + asfloat(0x00800000));')
+    body = body.replace(product, f'precise float3 nxUnit = ({tex}.xyz * {scale}xx);\n\t{unit}.xyz = nxUnit;')
+
+    # The two light directions feed only dotz followed by max(dot, 0).
+    # A reciprocal square root of a finite length squared cannot be
+    # subnormal. With an infinite sum the inverse is zero. The scaled
+    # components then contribute zeros or NaNs (0 * inf) to dotz, and
+    # the ordered positive test returns +0 in both cases. Keep the tiny
+    # input masks: normalizing a tiny component can make it normal.
+    detail = ps == 0x5e3a666b748e4ab2
+    factor = 'r0.yyy' if detail else 'r1.yyy'
+    for light in ('r2', 'r3'):
+        source = f'mulz({factor}, {light}.xyz)'
+        assert body.count(f'nxLengthSq3({light}.zxy)') == body.count(source) == 1
+        body = body.replace(source, f'select(abs({light}.xyz) < asfloat(0x00800000), '
+                                    f'(float3)0.0, {factor} * {light}.xyz)')
+    # The view inverse has the same range. When it is zero, each
+    # normalized component and reflected component is zero or NaN.
+    # Both final specular dots map to +0. Keep the input mask even
+    # when rsqrt(0) was clamped to the largest finite float.
+    inv = 'r3.w' if ps == 0x7f43728b7abae8fc else 'r2.w'
+    sign = '' if detail else '-'
+    seq = (f'{inv} = nxLengthSq3({sign}r4.zxy);\n\t'
+           f'ps = clamp(rsqrt(abs({inv})), FLT_MIN, FLT_MAX);\n\t{inv} = ps;\n\t')
+    source = f'r4.xyz = mulz({inv}ww, {sign}r4.xyz);'
+    assert body.count(seq + source) == 1
+    body = body.replace(source, f'r4.xyz = select(abs(r4.xyz) < asfloat(0x00800000), '
+                                f'(float3)0.0, {inv}ww * {sign}r4.xyz);')
+
+    # TU3 swaps the two specular lanes before exp2. Save both dots in
+    # light order, including positive subnormals. For the detail shader
+    # the other lanes feed two separately masked diffuse products.
+    source = ('r2.xyzw = max(r0.xyzw, c255.xxxx);' if detail else
+              'r1.xy = max(r1.yx, c255.xx);')
+    assert body.count(source) == 1 and 'c255 = asfloat(uint4(0x0, 0x3F800000,' in body
+    dots = 'r0.yx' if detail else 'r1.yx'
+    diffuse = 'precise float2 nxDiffuse = r0.zw;\n\t' if detail else ''
+    body = body.replace(source, diffuse + f'precise float2 nxBase = {dots};')
+    if detail:
+        for i, (src, lane) in enumerate((('www', 'y'), ('zzz', 'x'))):
+            color = f'DirLightCol{i}.xyz'
+            product = f'nxUniform(r2.{src}, {color})'
+            assert body.count(product) == 1
+            body = body.replace(product, f'(select(nxDiffuse.{lane} >= asfloat(0x00800000), '
+                                         f'nxDiffuse.{lane}, 0.0) * {color})')
+
+    # One intensity feeds all three channels. The draw guard proves
+    # finite normal light colors. Masking that scalar before the product
+    # can change only the sign of zero. Both the detail diffuse sum
+    # and the specular sum feed a tiny-operand mask before any other use.
+    reg = 'r6' if detail else 'r7'
+    for i, value in enumerate(('r0.w', reg + '.x')):
+        color = f'DirLightCol{i}.xyz'
+        product = f'nxUniform({value}{value[-1]*2}, {color})'
+        assert body.count(product) == 1
+        lane = 'xy'[i]
+        body = body.replace(product, f'(select(and(nxBase.{lane} > 0.0, {value} >= asfloat(0x00800000)), '
+                                     f'{value}, 0.0) * {color})')
+    masked = ('mulz(r7.xyz, r9.xyz)' if ps == 0x7f43728b7abae8fc else
+              f'nxUniform({reg}.xyz, BumpFactor.xyz)')
+    assert f'+ {reg}.xyz;\n\t{reg}.xyz = {masked};' in body
+    assert not detail or 'mulz(r1.xyz, r5.xyz) + r6.xyz;' in body
+
+    # If d is tiny, d + mulz(d, 1) is still tiny and the next mulz
+    # returns +0. Test d itself before doubling, even for subnormals
+    # whose double would be normal. Keep both tests and the final add.
+    dot = unit + '.w'
+    old = (f'{twice} = {dot} + mulz({dot}, 1.0);\n\t'
+           f'{dst} = mulz(-{unit}.xyz, {twice}{twice[-1]*2}) + {view};')
+    assert body.count(old) == 1
+    # Both dotz consumers clear either sign of a zero lane.
+    tail = body.split(old)[1]
+    assert tail.startswith('\n\tr0.x = dotz(r3.zxy, r5.zxy);\n\tr0.y = dotz(r2.zxy, r5.zxy);' if detail else
+                           '\n\tr1.x = dotz(r2.zxy, r1.wyz);\n\tr1.y = dotz(r6.zxy, r1.wyz);')
+
+    # Mask the power for an unordered or nonpositive dot at the color
+    # product. The original zero base gave exp2(-inf) = 0 for c8.w > 0.
+    # Positive finite binary32 inputs produce logs in [-149,128].
+    # At either infinity the old clamp to +/-FLT_MAX gave magnitude
+    # > 511 after multiplying by the checked power. exp2 has the same
+    # endpoint there. Only change the two logs feeding BumpFactor.w.
+    region, suffix = tail.split(' * BumpFactor.ww;')
+    for i, lane in enumerate(('r2.y', 'r2.x') if detail else ('r1.x', 'r1.y')):
+        expr = f'clamp(log2(abs({lane})), FLT_MIN, FLT_MAX)'
+        assert region.count(expr) == 1
+        region = region.replace(expr, f'log2(abs(nxBase.{"xy"[i]}))')
+    body = body[:-len(tail)] + region + ' * BumpFactor.ww;' + suffix
+    # The decoded vector has length <= sqrt(3), so every nonzero
+    # normalized component is normal. For the detail profile the original
+    # comparison shares a predicate with the two diffuse dots on Maxwell.
+    empty = f'abs({unit}.xyz) < asfloat(0x00800000)' if detail else f'{unit}.xyz == 0.0'
+    return body.replace(old, f'precise float nxTwice = select(abs({dot}) < asfloat(0x00800000), '
+                        f'0.0, {dot} + {dot});\n\t'
+                        f'precise float3 nxScaled = select({empty}, '
+                        f'(float3)0.0, -{unit}.xyz * nxTwice);\n\t'
+                        f'{dst} = nxScaled + {view};')
+
+
 def shadow_uniforms(prefix, body, ps):
-    # The draw checks c1.y for a finite, normal scale and c1.z for
-    # exactly one. Bump programs additionally check the live lanes in
+    # Shadow-enabled draws check c1.y for a finite, normal scale and
+    # c1.z for exactly one. Both forms check the live light lanes in
     # c8, c10 and c12. Keep the varying-side mulz test and its +0 result.
     names = [('ShadowData', 1)]
     if ps in BUMP_SHADOW:
@@ -242,11 +516,19 @@ def shadow_uniforms(prefix, body, ps):
         expected = {0x5e3a666b748e4ab2: 6, 0xc977b75fe38d1382: 4, 0x7f43728b7abae8fc: 3}
         body, count = re.subn(pattern, r'nxUniform(\1, \2)', body)
         assert count == expected[ps]
+        # All three TU3 bodies have been checked in full. Two clamped
+        # log2 results feed c8.w, then each lane is consumed by exp2.
+        # The CPU checks for a finite positive power >= 2^-119.
+        logs = 'r6.xy' if ps == 0x5e3a666b748e4ab2 else 'r1.xy'
+        scale = f'nxUniform({logs}, BumpFactor.ww)'
+        assert body.count(scale) == 1
+        body = body.replace(scale, f'{logs} * BumpFactor.ww')
+        body = shadow_normal(prefix, body, ps)
     for name, index in names:
         value = (f'regs[{index}]' if 'cbuffer Registers {' in prefix else
                  f'vk::RawBufferLoad<float4>(g_PushConstants.PixelShaderConstants + {index * 16}, 0x10)')
         assert prefix.count(f'#define {name} {value}\n') == 1
-    for width in ('', '2', '3') if ps in BUMP_SHADOW else ('',):
+    for width in ('', '3') if ps in BUMP_SHADOW else ('',):
         t = 'float' + width
         prefix += (f'precise {t} nxUniform({t} x, {t} factor) {{ '
                    f'return select(abs(x) < asfloat(0x00800000), ({t})0.0, x * factor); }}\n')
@@ -268,10 +550,18 @@ def variance_shadow(body, ps):
     start = body.index('oC0.w = mulz(r4.x, r2.w);', sample) if diffuse else body.index('\n', sample) + 1
     gates = list(re.finditer(re.escape(result) + r' = select\([^\n]+;', body[start:end]))
     assert len(gates) == (2 if inside else 3)
-    condition = f'!or({mean} >= {pos}.z, {mean} == {moment})'
-    if not inside:
+    lit = f'or({mean} >= {pos}.z, {mean} == {moment})'
+    # A positive subnormal projection weight makes mulz return +0
+    # even for an infinite operand. Its final factor is therefore 1.
+    # Leave the texture reads under exactly the original predicates.
+    if inside:
+        # The outer p0 has already required a positive weight and a
+        # nonzero mask. Only test for tiny weights after the fetch.
+        assert body.index(f'ps = {pos}.w > 0.0;') < body.index('if (p0)') < sample
+        condition = f'!or({lit}, {pos}.w < asfloat(0x00800000))'
+    else:
         mask = SHADOW_PIXELS[ps][2]
-        condition = f'and({condition}, and({pos}.w > 0.0, {mask} != 0.0))'
+        condition = f'and(!{lit}, and({pos}.w >= asfloat(0x00800000), {mask} != 0.0))'
 
     # Preserve the order of both operands, the tiny-factor test on -x*x,
     # and the guest reciprocal, log2, exp2 and signed bias steps.
@@ -284,11 +574,19 @@ def variance_shadow(body, ps):
         precise float nxBias = saturate({bias});
         precise float nxDelta = {delta};
         precise float nxSum = (nxDelta * nxDelta) + nxBias;
-        precise float nxRatio = mulz(nxBias, clamp(rcp(nxSum), FLT_MIN, FLT_MAX));
-        precise float nxLog = clamp(log2(abs(nxRatio)), FLT_MIN, FLT_MAX);
-        precise float nxPower = select(abs(nxLog) < asfloat(0x00800000), 0.0, nxLog);
-        precise float nxExp = nxUniform(exp2(nxPower), ShadowData.y) + ShadowData.w;
-        nxShadow = mulz({subtract}, {pos}.w) + 1.0;
+        // A non-tiny bias bounds the reciprocal by 2^126. Otherwise
+        // mulz returns zero even for an infinite reciprocal. Preserve
+        // the lower bound (FLT_MIN here means -FLT_MAX).
+        precise float nxRatio = mulz(nxBias, clamp(rcp(nxSum), FLT_MIN, asfloat(0x7f800000)));
+        // Only the variance exponent is fixed at one. The log of a
+        // finite binary32 value cannot exceed 128. Below -128 both
+        // exponentials are tiny and nxUniform selects positive zero.
+        // Keep the clamp between log2 and exp2 to prevent cancellation.
+        precise float nxLog = clamp(log2(abs(nxRatio)), -128.0, 128.0);
+        // The nearest binary32 neighbours of 1 have |log2| above
+        // 8e-8. Only log2(1) reaches zero and exp2(+/-0) is 1.
+        precise float nxExp = nxUniform(exp2(nxLog), ShadowData.y) + ShadowData.w;
+        nxShadow = nxUniform({subtract}, {pos}.w) + 1.0;
 """
     if diffuse:
         # Finish each arm independently. The fully lit arm has a constant
@@ -310,20 +608,20 @@ def variance_shadow(body, ps):
     mixed = '' if inside else body[start:start + last.start()]
     body = (body[:start] + branch + '    }\n\t' + mixed + result + ' = nxShadow;'
             + body[start + last.end():])
-    if bump:
-        # The reflected normal's dot product is the three-lane prefix of
-        # the following four-lane dot. Keep the final multiplication by one.
-        vec, normal, packed = {
-            0x5e3a666b748e4ab2: ('r5', '-r4', 'r9'),
-            0xc977b75fe38d1382: ('r1', 'r4', 'r5'),
-            0x7f43728b7abae8fc: ('r1', 'r4', 'r10'),
-        }[ps]
-        assert f'{packed}.xyzw = select(c255.xxxy == 0.0, {normal}.zxyy, c255.yyyy);' in body
-        assert 'c255 = asfloat(uint4(0x0, 0x3F800000, ' in body
-        assert f'{vec}.w = dotz({normal}.zxy, {vec}.zxy);' in body
-        dot = f'dotz({vec}.zxyw, {packed}.xyzw)'
-        assert body.count(dot) == 1
-        body = body.replace(dot, f'{vec}.w + mulz({vec}.w, 1.0)')
+    if inside:
+        # These two kernels already guard the shadow texture with p0.
+        # Its complement writes max(1, 1). Preserve the two color
+        # assignments in the three-texture shader. Pre-initializing
+        # its packed color register changed NaN payloads on replay.
+        default = ('\tif (!p0)\n\t{\n\t\tps = max(c255.x, c255.x);\n'
+                   f'\t\t{result} = ps;\n\t}}\n')
+        assert 'c255 = asfloat(uint4(0x3F800000, 0x0, 0x0, 0x0))' in body
+        assert body.count('\tif (p0)') == body.count(default) == 1
+        assert body.index('\tif (p0)') < sample < body.index(default)
+        if ps == 0xf7bec68d4b861b81:
+            body = body.replace(default, default.replace('if (!p0)', 'else'))
+        else:
+            body = body.replace(default, '').replace('\tif (p0)', f'\t{result} = 1.0;\n\tif (p0)')
     return body
 
 
@@ -339,6 +637,88 @@ SHADOW_VARIANTS = tuple((ps, False) for ps in SHADOW_PIXELS) + tuple((ps, True) 
 
 def shadow_name(ps, intact=False):
     return ('intact_' if intact else '') + f'shadow_{ps:016x}_ps'
+
+
+JOINT_BUMP_READS = {
+    name: (shadow, ps == 0x7f43728b7abae8fc)
+    for ps in BUMP_SHADOW if ps in JOINT_SHADOW
+    for intact in (False, True)
+    for shadow, name in ((True, shadow_name(ps, intact)),
+                         (False, f'unorm_{ps:016x}' + ('_intact' if intact else '') + '_ps'))
+}
+
+
+PAIRED_READS = {
+    '611f4566c2c280d4_ps': (0, 1),
+    '7298b905cf169af7_ps': (0, 2, 1),
+    'ea0d6bca49ac35f4_ps': (0, 2, 1),
+    'material_f7bec68d4b861b81_ps': (0, 2, 1),
+    'unorm_3a55802bc9c3d94f_ps': (0, 1),
+    'material_c977b75fe38d1382_ps': (0, 2),
+    'material_7f43728b7abae8fc_ps': (0, 2, 3),
+}
+
+
+def schedule_joint_reads(text, name):
+    """Overlap direct interpolant reads within a single basic block."""
+    if name not in JOINT_BUMP_READS and name not in PAIRED_READS:
+        return text
+    shadow, specular = JOINT_BUMP_READS.get(name, (False, False))
+    lines = text.splitlines(True)
+    reads = [i for i, v in enumerate(lines) if 'texture(' in v]
+    slots = PAIRED_READS.get(name) or (
+        ([2, 0] if shadow else [0, 2]) + ([3] if specular else []) + ([14] if shadow else []))
+    assert len(reads) == len(slots)
+    for i, slot in zip(reads, slots):
+        uv = {0: '0.xy', 1: '0.zw', 2: '1.xy', 3: '1.zw', 14: '7.xy'}[slot]
+        assert re.fullmatch(r'    vec[34] _\d+ = texture\(SPIRV_Cross_CombinednxTexture'
+                            + f'{slot}nxSampler{slot}, in_var_TEXCOORD' + re.escape(uv)
+                            + r'\)(?:\.[xyzw]{3})?;\n', lines[i])
+    lo, hi = reads[0], reads[-1] + 1
+    assert all(re.match(r'    (?:(?:precise )?(?:[bui]?vec[234]|float|bool|uint|int) )?_\d+\b', v)
+               and v.endswith(';\n') and v.count(';') == 1 for v in lines[lo:hi])
+    if name == 'material_7f43728b7abae8fc_ps':
+        # Keep 31 registers by delaying sampler 3 until the normal swizzle.
+        anchors = [i for i in range(reads[1] + 1, reads[2])
+                   if re.fullmatch(r'    vec3 _\d+ = mix\(.*\)\.zxy;\n', lines[i])]
+        assert len(anchors) == 2
+        lines.insert(anchors[0], lines.pop(reads.pop()))
+        hi = reads[-1] + 1
+    elif specular and not shadow:
+        # A third live sample here would push UAM from 23 to 32 registers.
+        # Issue it just before the reflection vector feeds the two dot products.
+        anchors = [i for i in range(reads[1] + 1, reads[2])
+                   if re.match(r'    precise vec3 _\d+ = mix\(.*equal\(.*\) \+ ', lines[i])]
+        assert len(anchors) == 1
+        lines.insert(anchors[0], lines.pop(reads.pop()))
+        hi = reads[-1] + 1
+    group = reversed(reads) if shadow and specular else reads
+    lines[lo:hi] = [lines[i] for i in group] + [lines[i] for i in range(lo, hi) if i not in reads]
+    return ''.join(lines)
+
+
+# Only the paired mesh programs below consume COLOR0.w plus an extra
+# opacity from TEXCOORD5.w. Their geometry shaders write zero to that
+# lane. Retain the actual texture reads, color lanes and alpha addition.
+ZERO_DETAIL_ALPHA = {
+    0x3a55802bc9c3d94f: 0xe70e22c9b3ad0486,
+    0x5d68da19b900e295: 0xd03a50e8a124940e,
+    0x6b73ef334f5b4ae3: 0xcf9def7451f09e23,
+    0x6a0b41f22f54ebfd: 0xcf9def7451f09e23,
+}
+
+
+def check_detail_alpha(shader):
+    writes = re.findall(r'\boTexCoord5(?:\.[xyzw]*w[xyzw]*)?\s*=(?!=)[^;]*;', shader)
+    assert writes == ['oTexCoord5 = 0.0;', 'oTexCoord5.w = 0.0;']
+
+
+def paired_detail_alpha(body, ps):
+    programs = [p[0] for p in GEOMETRY_PIXELS if p[1] == ps]
+    assert programs == [ZERO_DETAIL_ALPHA[ps]]
+    load = 'float4 r1 = iTexCoord5;'
+    assert body.count(load) == 1
+    return body.replace(load, 'float4 r1 = float4(iTexCoord5.xyz, 0.0);')
 
 
 def shadow_pixel(src, ps, intact=False):
@@ -366,6 +746,8 @@ def shadow_pixel(src, ps, intact=False):
         if mask & bit:
             main = main.replace(f'g_Booleans(4) & {bit}u', f'{bit & 1}u')
     main = variance_shadow(main, ps)
+    if ps in BUMP_SHADOW:
+        main = reflection_dot(main, ps)
     prefix, main = shadow_uniforms(prefix, main, ps)
     if intact:
         assert ps in JOINT_SHADOW
@@ -378,7 +760,59 @@ def shadow_pixel(src, ps, intact=False):
         test = rf'clip\(any\(c255\.(?:xxxx|yyyy) > {reg}\.xyzw\) \? -1 : 1\);'
         main, count = re.subn(test, '', main)
         assert count == 1 and main.count('clip(') == 1
+        main = joint_color(prefix, main, ps)
+    elif ps in ZERO_DETAIL_ALPHA:
+        main = paired_detail_alpha(main, ps)
+    if ps in BUMP_SHADOW:
+        main = shadow_albedo(main, ps, intact)
+    if ps == 0x5e3a666b748e4ab2:
+        main = detail_color(main, unorm=False)
     return prefix + 'void main(' + main
+
+
+def detail_color(body, *, unorm):
+    # The detail mode is uniform for this draw. Exactly one arm
+    # multiplies RGB, with the doubling still rounded before the product.
+    flag = '(g_Booleans(4) & 1024u)'
+    product = 'r1.xzw = mulz(r1.xzw, r0.zyx);'
+    double = 'r1.xzw = r1.xzw + r1.xzw;'
+    single = f'{{\n\t\t\t{product}\n\t\t}}'
+    bright = f'{{\n\t\t\t{double}\n\t\t\t{product}\n\t\t}}'
+    source = (f'if (({flag} != 0) == true)\n\t\t{single}\n\t\t'
+              f'if (({flag} != 0) == false)\n\t\t{bright}')
+    assert body.count(source) == 1 and body.count(flag) == 2
+    if unorm:
+        result = (f'if ({flag} == 0) {double}\n\t\t'
+                  'r1.xzw = select(abs(r0.zyx) < asfloat(0x00800000), (float3)0.0, r1.xzw * r0.zyx);')
+    else:
+        # Keep the full mulz in each arm here. Hoisting the masked
+        # product increases the live register count on Maxwell.
+        result = f'if ({flag} == 0)\n\t\t{bright}\n\t\telse\n\t\t{single}'
+    return body.replace(source, result)
+
+
+def shadow_albedo(body, ps, intact):
+    # The product is consumed only by another mulz. Defer the +0
+    # selection until after the second multiply, keeping each tiny
+    # factor test, the rounded intermediate and the original sum.
+    rgb, light = ('r1.xzw', 'r6') if ps == 0x5e3a666b748e4ab2 else ('r0.xzw', 'r7')
+    first = f'vectorResult.xyz = mulz({rgb}, {light}.xyz);'
+    second = f'mulz(r0.xyz, {light}.www)'
+    assert body.count(first) == body.count(second) == 1
+    through = body.split(first)[1].split(second)[0]
+    assert re.findall(r'\br0\.[xyzw]*[xyz][xyzw]* = [^;]+;', through) == ['r0.xyz = vectorResult.xyz;']
+    tiny = 'asfloat(0x00800000)'
+    empty = f'abs(nxAlbedo) < {tiny}'
+    if intact:
+        # joint_color verified the UNORM albedo. A tiny color factor
+        # cannot grow to a normal product with this sample.
+        assert ps in JOINT_SHADOW
+    else:
+        empty = f'or({empty}, abs({light}.xyz) < {tiny})'
+    body = body.replace(first, f'precise float3 nxAlbedo = {rgb};\n\tbool3 nxEmpty = {empty};\n\t'
+                               f'vectorResult.xyz = nxAlbedo * {light}.xyz;')
+    return body.replace(second, f'select(or(abs(r0.xyz) < {tiny}, or(abs({light}.www) < {tiny}, nxEmpty)), '
+                                f'(float3)0.0, r0.xyz * {light}.www)')
 
 
 def check_shadow_layout(ps, text, base, intact=False):
@@ -391,6 +825,8 @@ def check_shadow_layout(ps, text, base, intact=False):
     for pattern in (r'^// banjo-dk .*$', r'^layout\(location = \d+\) in .*$', r'texture\(\w+'):
         assert sorted(re.findall(pattern, base, re.M)) == sorted(re.findall(pattern, text, re.M))
     assert 'nxTexture14nxSampler14' in text and 'g_SpecConstants & 2u' in text
+    if ps in BUMP_SHADOW:
+        assert 'nxTexture2nxSampler2' in text
 
 
 def check_shadow_blob(ps, blob, intact=False):
@@ -448,7 +884,8 @@ def tone_vertex(src):
 	precise float nxExposure = mulz({gray}, nxScale);
 	precise float nxLevel = mulz(nxExposure, nxWhite);
 	precise float nxInverse = clamp(rcp(nxLevel * nxLevel), FLT_MIN, FLT_MAX);
-	oTexCoord1 = float4(nxExposure, nxInverse, 0.0, 0.0);''')
+	precise float nxWhiteFactor = select(abs(nxInverse) < asfloat(0x00800000), 0.0, nxInverse);
+	oTexCoord1 = float4(nxExposure, nxWhiteFactor, 0.0, 0.0);''')
 
 
 def tone_pixel(src):
@@ -480,6 +917,30 @@ def tone_pixel(src):
     tail = src[end:]
     alpha = 'oC0.w = mulz(r0.w, g_fMiddleGray.y) + r1.w;'
     assert source_key(tail[1:tail.index(alpha)]) == 0x7e58ee643ad0201e
+    assert src.count('float4 c255 = asfloat(uint4(0x3A83126F, 0x3F800000, 0x0, 0x0));') == 1
+    # The flat interpolant already masks a tiny inverse. With finite t
+    # the sign of t * 0 disappears in 1 + t * 0. For infinite t the
+    # reciprocal of 1 + t is zero and the numerator is masked below.
+    # NaN t still produces a NaN numerator. Keep the test on t itself.
+    tail = tail.replace('r2.z = mulz(r2.y, r0.z);',
+                        'r2.z = select(abs(r2.y) < asfloat(0x00800000), 0.0, r2.y * r0.z);')
+    # The numerator t * (1 + mulz(t, inverse)) feeds only another mulz.
+    # Tiny t makes the factor 1. A tiny factor can only be exact zero
+    # (the closest binary32 gap at 1 is 2^-24), requiring a finite t.
+    # Either product is masked to +0 by the next mulz before any use.
+    tail = tail.replace('vectorResult.w = mulz(r2.y, r3.z);',
+                        'precise float nxNumerator = r2.y * r3.z;\n\tvectorResult.w = nxNumerator;')
+    # The masked quotient cannot have a nonzero subnormal magnitude.
+    # For |t| < 2^-26 the divisor 1+t rounds to 1 (or its lower
+    # neighbour under RTZ). Otherwise |1+t*inverse| is zero or at
+    # least 2^-24 and |t| / |1+t| is bounded below by 2^-27.
+    # If rcp(.001+t) is tiny both sums round identically and the
+    # first reciprocal already masks the quotient. Both reciprocals
+    # are clamped, and the following RGB select masks signed zeros.
+    tail = tail.replace('r0.w = mulz(r0.z, r0.w);', 'r0.w = r0.z * r0.w;')
+    tail = tail.replace('r0.z = r0.z > r2.y;', 'bool nxLimit = r0.z > r2.y;')
+    tail = tail.replace('p0 = r0.z == 0.0;\n\tps = p0 ? 0.0 : 1.0;\n\tr2.xyz = vectorResult.xyz;\n\tif (!p0)',
+                        'r2.xyz = vectorResult.xyz;\n\tif (nxLimit)')
     tail = tail.replace('vectorResult.xyz = mulz(r0.www, r1.xyz);',
                         'vectorResult.xyz = select(or(nxTiny, abs(r0.www) < asfloat(0x00800000)), '
                         '(float3)0.0, r0.www * r1.xyz);')
@@ -499,9 +960,148 @@ def tone_shader(src, name):
     return tone_vertex(src) if name.endswith('_vs') else tone_pixel(src)
 
 
+def tone_limit(text):
+    # Only the ordered (mapped > t) arm executes min. A scene NaN
+    # propagates to t, or makes t=0 when exposure is tiny. Neither
+    # enters the arm. Both scalars are ordered here and mulz masks
+    # zero times infinity, so the scaled RGB is also free of NaNs.
+    # Keep the original min, including its operand order at +/-0.
+    segment = text[text.index('void main()'):text.index('texture(SPIRV_Cross_CombinednxTexture1')]
+    assert source_key(segment) == 0x5200681d10a5179c
+    choice = 'mix(mix(min(_135, _86), _86, isnan(_135)), _135, isnan(_86))'
+    assert segment.count(choice) == text.count(choice) == 1
+    text = text.replace(choice, 'min(_135, _86)')
+    # The bloom coordinate is a copy of the scene UV. Only .w is
+    # overwritten by the tone curve. Both reads run on every path,
+    # so issue them together before the luminance and highlight math.
+    scene = '    vec4 _85 = texture(SPIRV_Cross_CombinednxTexture0nxSampler0, _79.xy);\n'
+    bloom = '    vec4 _143 = texture(SPIRV_Cross_CombinednxTexture1nxSampler1, _124.xy);\n'
+    assert 'vec4 _124 = _79;\n    _124.w = _24;' in segment
+    assert text.count(scene) == text.count(bloom) == 1 and 'discard;' not in segment
+    return text.replace(bloom, '').replace(scene, scene + bloom.replace('_124.xy', '_79.xy'))
+
+
 UNORM_SHADOWS = (0xf7bec68d4b861b81, 0x855d739ccff31104, 0x6a0b41f22f54ebfd,
                  INSTANCE_PIXEL, 0x981c9e8b0411260c)
-UNORM_INPUTS = ('45fbd24ec456f394_ps', 'f4ed35005ad35885_ps') + tuple(f'{ps:016x}_ps' for ps in UNORM_SHADOWS)
+UNORM_NORMALS = tuple(f'{ps:016x}_ps' for ps in BUMP_SHADOW)
+JOINT_MATERIAL = {0x3a55802bc9c3d94f: 'a969e94bf9b14b90', 0x5d68da19b900e295: 'e878ca6e06be3a05'}
+UNORM_JOINTS = tuple(f'{ps:016x}_ps' for ps in JOINT_MATERIAL)
+UNORM_INTACT = {f'{ps:016x}_intact_ps': f'{ps:016x}_ps' for ps in BUMP_SHADOW if ps in JOINT_SHADOW}
+UNORM_INPUTS = (('45fbd24ec456f394_ps', 'f4ed35005ad35885_ps') +
+                tuple(f'{ps:016x}_ps' for ps in UNORM_SHADOWS) + UNORM_NORMALS + UNORM_JOINTS + tuple(UNORM_INTACT))
+
+
+def joint_color(prefix, body, ps, shadow=True):
+    # Both uses require a checked UNORM albedo texture in slot 0.
+    # Their complete bodies have already passed the TU3 fingerprints.
+    assert ps in JOINT_SHADOW
+    for label, reg, offset in (('Texture2D', 'nxTexture0', 0), ('Sampler', 'nxSampler0', 512)):
+        raw = f'vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + {offset})'
+        value = reg if 'cbuffer Registers {' in prefix else raw
+        assert prefix.count(f'#define TextureSampler_{label}DescriptorIndex {value}\n') == 1
+    if ps in BUMP_SHADOW:
+        # shadow_albedo handles this pair after the descriptor checks.
+        return body
+    assert ps in JOINT_MATERIAL
+    detail = ps == 0x3a55802bc9c3d94f
+    if detail:
+        body = body.replace('vectorResult.xyzw = mulz(r0.xyzw, r1.wxyz);',
+                            'vectorResult.x = 0.0;\n\tvectorResult.yzw = mulz(r0.yzw, r1.xyz);')
+    else:
+        body = body.replace('oC0.w = r4.x + r1.w;', 'oC0.w = r4.x + 0.0;')
+
+    # A UNORM albedo cannot promote a tiny vertex color. Keep its own
+    # mask through the next multiply and preserve opacity separately.
+    first = 'vectorResult.xyzw = mulz(r2.yxzw, r4.wxyz);'
+    rgb = 'r2.yzw' if detail else 'r4.yzw'
+    last = f'mulz({rgb}, r4.xxx)'
+    assert body.count(first) == body.count(last) == 1
+    through = body.split(first)[1].split(last)[0]
+    assert f'{rgb[:2]}.xyzw = vectorResult.xyzw;' in through
+    body = body.replace(first, 'vectorResult.x = mulz(r2.y, r4.w);\n\t'
+                               'bool3 nxDark = abs(r2.xzw) < asfloat(0x00800000);\n\t'
+                               'vectorResult.yzw = r2.xzw * r4.xyz;')
+    product = f'abs({rgb}) < asfloat(0x00800000)'
+    if not shadow:
+        # The guest shadow factor is one in this program.
+        return body.replace(last, f'select(or({product}, nxDark), (float3)0.0, {rgb})')
+    assert 'r4.x = nxShadow;' in through
+    # In the detail shader comparing the shadow term first avoids
+    # two extra live registers on Maxwell.
+    intensity = 'abs(r4.xxx) < asfloat(0x00800000)'
+    mask = f'or({intensity}, or(nxDark, {product}))' if detail else f'or({product}, or({intensity}, nxDark))'
+    return body.replace(last, f'select({mask}, (float3)0.0, {rgb} * r4.xxx)')
+
+
+def unorm_joint(src, ps):
+    # These paired, skinned programs have no active shadow, no texture
+    # clip and four unused SupDel lanes. The vertex contract below also
+    # proves TEXCOORD5.w is zero, including the detail opacity factor.
+    program, = (m for m in GEOMETRY_PIXELS if m[:2] == (JOINT_SHADOW[ps], ps))
+    # joint_color already folds the same lane after checking the hash.
+    prefix, body = material_pixel(src, program, joint=True).split('void main(')
+    assert sha256(body.encode()).hexdigest()[:16] == JOINT_MATERIAL[ps]
+    sup = ('regs[30]' if 'cbuffer Registers {' in prefix else
+           'vk::RawBufferLoad<float4>(g_PushConstants.PixelShaderConstants + 480, 0x10)')
+    assert prefix.count(f'#define SupDel {sup}\n') == 1
+    body = body.replace('clip(any(c255.yyyy > r2.xyzw) ? -1 : 1);', '')
+    assert body.count('clip(') == 1
+    body = joint_color(prefix, body, ps, shadow=False)
+    return prefix + 'void main(' + body
+
+
+def unorm_normal(src, ps, intact=False):
+    program, = (m for m in GEOMETRY_PIXELS if m[1] == ps)
+    prefix, body = material_pixel(src, program).split('void main(')
+    if intact:
+        assert JOINT_SHADOW[ps] == program[0]
+        # BUMP_MATERIAL verifies the complete TU3 body, including the
+        # TEXCOORD6.y comparison. Only the unused-ID program loses it.
+        sup = ('regs[30]' if 'cbuffer Registers {' in prefix else
+               'vk::RawBufferLoad<float4>(g_PushConstants.PixelShaderConstants + 480, 0x10)')
+        assert prefix.count(f'#define SupDel {sup}\n') == 1
+        test = 'clip(any(c255.xxxx > r5.xyzw) ? -1 : 1);'
+        assert body.count(test) == 1 and body.count('clip(') == 2
+        body = body.replace(test, '')
+    prefix, body = shadow_uniforms(prefix, body, ps)
+    detail = ps == 0x5e3a666b748e4ab2
+    slot = int(detail)
+    sampler = 'TextureSampler2' if detail else 'TextureSampler'
+    for field, offset, nx in (('Texture2D', 4*slot, 'nxTexture'), ('Sampler', 512+4*slot, 'nxSampler')):
+        raw = f'vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + {offset})'
+        value = nx + str(slot) if 'cbuffer Registers {' in prefix else raw
+        assert prefix.count(f'#define {sampler}_{field}DescriptorIndex {value}\n') == 1
+
+    # In these fingerprinted no-shadow programs, the last shadow
+    # select writes exactly one. Preserve mulz(x, 1)'s tiny-value
+    # check and the independent fog multiply in the following lines.
+    lane, light = ('z', 'r6') if detail else ('y', 'r7')
+    zero = f'r0.{lane} = 0.0;'
+    one = f'{light}.w = select(r0.{lane} == 0.0, c255.y, {light}.w);'
+    assert body.count(zero) == body.count(one) == 1
+    between, tail = body.split(zero)[1].split(one)
+    assert not re.search(rf'\br0(?:\.[xyzw]*{lane}[xyzw]*)? = ', between)
+    assert not re.search(rf'\b{light}(?:\.[xyzw]*w[xyzw]*)? = ', tail)
+    assert 'c255 = asfloat(uint4(0x0, 0x3F800000,' in body
+    # Each result feeds another mulz. A UNORM sample cannot promote a
+    # tiny factor into a nonzero Xenos operand. Keep the sample test.
+    if detail:
+        body = detail_color(body, unorm=True)
+        for rgb in ('r1.xzw', 'r0.xyz'):
+            product = f'mulz({rgb}, r6.www)'
+            assert tail.count(product) == 1
+            body = body.replace(product, f'select(abs({rgb}) < asfloat(0x00800000), (float3)0.0, {rgb})')
+    else:
+        # Both masks select +0. Evaluate the unmasked product once and
+        # apply the sample and product tests together at accumulation.
+        old = 'vectorResult.xyz = mulz(r0.xzw, r7.xyz);'
+        final = 'mulz(r0.xyz, r7.www)'
+        assert tail.count(old) == tail.count(final) == 1
+        assert tail.split(old)[1].split(final)[0].count('r0.xyz = vectorResult.xyz;') == 1
+        body = body.replace(old, 'precise float3 nxAlbedo = r0.xzw;\n\tvectorResult.xyz = nxAlbedo * r7.xyz;')
+        body = body.replace(final, 'select(or(abs(r0.xyz) < asfloat(0x00800000), '
+                                   'abs(nxAlbedo) < asfloat(0x00800000)), (float3)0.0, r0.xyz)')
+    return prefix + 'void main(' + body
 
 
 def unorm_shadow(src, ps):
@@ -524,17 +1124,38 @@ def unorm_shadow(src, ps):
         rgb = 'xzw' if ps == 0x981c9e8b0411260c else 'xyzw'
         assert not re.search(rf'\b{reg}(?:\.[xyzw]*[{rgb}][xyzw]*)?\s*=', before)
 
-    def mix(left, right, texture):
-        a = f'mulz({left}, {right})'
-        assert src.count(a) == (2 if ps == 0x855d739ccff31104 else 1)
-        b = f'select(abs({texture}) < asfloat(0x00800000), (float3)0.0, {left} * {right})'
-        return src.replace(a, b)
+    # In these TU3 blocks the unmasked RGB products have no other
+    # consumers. Carry the original per-channel tests to the final
+    # multiplication. Leave alpha, sample placement and addition order
+    # untouched. The two 855d branches need distinct local masks.
+    def small(x):
+        return f'abs({x}) < asfloat(0x00800000)'
+
+    def masked(a, b):
+        return (f'select(or({small(a)}, or({small(b)}, nxDark)), '
+                f'(float3)0.0, {a} * {b})')
+
+    def layers(dst, base, sample, intermediate, color, shadow):
+        count = 2 if ps == 0x855d739ccff31104 else 1
+        sep = '\n        ' if count == 2 else '\n\t'
+        old = sep.join((f'{dst} = mulz({base}, {sample});',
+                        f'{intermediate} = mulz({dst}, {color});',
+                        f'{color} = mulz({intermediate}, {shadow})'))
+        assert src.count(old) == count
+        new = sep.join((f'bool3 nxDark = {small(sample)};',
+                        f'{dst} = {base} * {sample};',
+                        f'nxDark = or({small(color)}, or(nxDark, {small(dst)}));',
+                        f'{intermediate} = {dst} * {color};',
+                        f'{color} = select(or({small(shadow)}, or(nxDark, {small(intermediate)})), '
+                        f'(float3)0.0, {intermediate} * {shadow})'))
+        return src.replace(old, new)
+
     if ps == 0xf7bec68d4b861b81:
         check_input('r7', True, 'r1.xyz = mulz(r1.xyz, r7.xyz);')
-        return mix('r1.xyz', 'r7.xyz', 'r7.xyz')
+        return layers('r1.xyz', 'r1.xyz', 'r7.xyz', 'r4.xyz', 'r4.xyz', 'r4.www')
     if ps == 0x855d739ccff31104:
         check_input('r5', True, 'r5.yzw = mulz(r6.yzw, r5.yzw);')
-        return mix('r6.yzw', 'r5.yzw', 'r5.yzw')
+        return layers('r5.yzw', 'r6.yzw', 'r5.yzw', 'r0.xyz', 'r2.xyz', 'nxShadow.xxx')
     if ps == 0x6a0b41f22f54ebfd:
         # In the default mode both blend bits are off. The first RGB
         # has already been doubled, so only the second texture is bounded.
@@ -544,16 +1165,24 @@ def unorm_shadow(src, ps):
         assert source_key(src[start:stop]) == 0x97463bed08c810c9
         src = (src[:start] + '\tr5.xzw = r5.xzw + r5.xzw;\n\tr5.xzw = mulz(r5.xzw, r0.zyx);\n' + src[stop:])
         check_input('r0', True, 'r5.xzw = mulz(r5.xzw, r0.zyx);')
-        return mix('r5.xzw', 'r0.zyx', 'r0.zyx')
+        src = src.replace('r5.xzw = mulz(r5.xzw, r0.zyx);',
+                          f'bool3 nxDark = {small("r0.zyx")};\n\tr5.xzw = r5.xzw * r0.zyx;')
+        old = 'mulz(r5.yxzw, r3.wxyz)'
+        assert src.count(old) == 1
+        return src.replace(old, 'float4(mulz(r5.y, r3.w), ' + masked('r5.xzw', 'r3.xyz') + ')')
     if ps == 0x981c9e8b0411260c:
-        check_input('r0', False, 'vectorResult.xyz = mulz(r0.xzw, r2.xyz);')
-        return mix('r0.xzw', 'r2.xyz', 'r0.xzw')
+        first = 'vectorResult.xyz = mulz(r0.xzw, r2.xyz);'
+        check_input('r0', False, first)
+        src = src.replace(first, f'bool3 nxDark = {small("r0.xzw")};\n\tvectorResult.xyz = r0.xzw * r2.xyz;')
+        assert src.count('mulz(r0.xyz, r2.xxx)') == 1
+        return src.replace('mulz(r0.xyz, r2.xxx)', masked('r0.xyz', 'r2.xxx'))
     assert ps == INSTANCE_PIXEL
-    check_input('r5', False, 'vectorResult.xyzw = mulz(r5.yxzw, r3.wxyz);')
-    a = 'mulz(r5.yxzw, r3.wxyz)'
-    assert src.count(a) == 1
-    return src.replace(a, 'float4(mulz(r5.y, r3.w), select(abs(r5.xzw) < asfloat(0x00800000), '
-                          '(float3)0.0, r5.xzw * r3.xyz))')
+    first = 'vectorResult.xyzw = mulz(r5.yxzw, r3.wxyz);'
+    check_input('r5', False, first)
+    src = src.replace(first, f'bool3 nxDark = {small("r5.xzw")};\n\t'
+                             'vectorResult.xyzw = float4(mulz(r5.y, r3.w), r5.xzw * r3.xyz);')
+    assert src.count('mulz(r5.yzw, r3.xxx)') == 1
+    return src.replace('mulz(r5.yzw, r3.xxx)', masked('r5.yzw', 'r3.xxx'))
 
 
 def unorm_pixel(src, name):
@@ -562,6 +1191,10 @@ def unorm_pixel(src, name):
     # be Inf), then test the product before the next Xenos multiply.
     # Both selects still produce +0 for either sign of a tiny input.
     assert name in UNORM_INPUTS
+    if name in UNORM_JOINTS:
+        return unorm_joint(src, int(name[:16], 16))
+    if name in UNORM_NORMALS or name in UNORM_INTACT:
+        return unorm_normal(src, int(name[:16], 16), name in UNORM_INTACT)
     if name in UNORM_INPUTS[2:]:
         return unorm_shadow(src, int(name[:16], 16))
     if name == UNORM_INPUTS[0]:
@@ -579,17 +1212,35 @@ def unorm_pixel(src, name):
     sample = ('r1.xyz = tfetch2D(TextureSampler2_Texture2DDescriptorIndex, '
               'TextureSampler2_SamplerDescriptorIndex, r0.zw, float2(0, 0)).xyz;')
     old = 'r0.xyz = mulz(r0.xyz, r1.xyz);\n\tr2.xyz = mulz(r0.xyz, r2.xyz);'
+    if 'cbuffer Registers {' in src:
+        assert '#define TextureSampler2_Texture2DDescriptorIndex nxTexture1\n' in src
+        assert '#define TextureSampler2_SamplerDescriptorIndex nxSampler1\n' in src
     assert src.count(sample) == src.count(old) == 1
-    return src.replace(old, 'precise float3 nxMix = r0.xyz * r1.xyz;\n\t'
-                            'r0.xyz = select(abs(r1.xyz) < asfloat(0x00800000), (float3)0.0, nxMix);\n\t'
-                            'r2.xyz = mulz(r0.xyz, r2.xyz);')
+    # A masked intermediate is +0, which also masks the second
+    # product. Carry the detail test to that select. Test the raw
+    # product too, since the first texture can contain Inf or NaN.
+    # Keep the three ordered comparisons separate, and finish one
+    # component at a time to keep the live ranges short.
+    rgb = []
+    for x in 'xyz':
+        checks = ', '.join(f'abs({v}) < asfloat(0x00800000)' for v in (f'r1.{x}', f'nxMix{x}', f'r2.{x}'))
+        rgb.extend((
+            f'precise float nxMix{x} = r0.{x} * r1.{x};',
+            f'precise float nxLit{x} = nxMix{x} * r2.{x};',
+            f'r2.{x} = select(any(bool3({checks})), 0.0, nxLit{x});',
+        ))
+    return src.replace(old, '\n\t'.join(rgb))
 
 
 def unorm_table(lines, symbols):
-    assert len(symbols) == len(UNORM_INPUTS) == 7
+    assert len(symbols) == len(UNORM_INPUTS) == 14
     lines.append(f'static_assert(ng2::nx::MaterialPixel::unormCount == {len(symbols)});')
     for i, name in enumerate(UNORM_INPUTS):
-        slot = (0, 1, 1, 1, 1, 0, 0)[i]
+        if name in UNORM_INTACT:
+            ps = int(name[:16], 16)
+            lines.append(f'static_assert(ng2::nx::MaterialPixel::intactNormal({JOINT_SHADOW[ps]:#x}ULL, {ps:#x}ULL) == {i});')
+            continue
+        slot = (0, 1, 1, 1, 1, 0, 0, 1, 0, 0, 0, 0)[i]
         lines.append(f'static_assert(ng2::nx::MaterialPixel::unormProgram(0x{name[:16]}ULL) == {i});')
         lines.append(f'static_assert(ng2::nx::MaterialPixel::unormSlot(0x{name[:16]}ULL) == {slot});')
     lines.append('extern const ng2::nx::InstanceProgram g_ng2Unorm[] = {')
@@ -606,8 +1257,30 @@ def check_unorm_blob(name, raw):
     assert raw[16+size:20+size] == b'DKSH' and raw[16+size:] == path.with_suffix('.dksh').read_bytes()
     text = raw[16:16+size].decode()
     assert text == path.with_suffix('.glsl').read_text()
-    src = (OUT/'hlsl'/(name + '.hlsl')).read_text()
+    source = UNORM_INTACT.get(name, name)
+    src = (OUT/'hlsl'/(source + '.hlsl')).read_text()
     assert path.with_suffix('.hlsl').read_text() == unorm_pixel(lower_game(src, 'ps'), name)
+    if name in UNORM_JOINTS:
+        ps = int(name[:16], 16)
+        program, = (m for m in GEOMETRY_PIXELS if m[1] == ps)
+        check_material_layout(program, text, (OUT/'nx'/(name+'.glsl')).read_text())
+        assert 'Registers;' not in text and 'TEXCOORD6' not in text
+        assert 'nxTexture0nxSampler0' in text and text.count('discard;') == 1
+        base = (OUT/'nx'/('material_'+name+'.glsl')).read_text()
+        def inputs(code):
+            return {line for line in code.splitlines() if line.startswith('layout(location = ') and ' in ' in line}
+        assert inputs(text) == inputs(base) - {'layout(location = 6) in vec4 in_var_TEXCOORD6;'}
+        check_shared_reads(text, name, fetch=False)
+        return
+    if source in UNORM_NORMALS:
+        program, = (m for m in GEOMETRY_PIXELS if m[1] == int(name[:16], 16))
+        check_material_layout(program, text, (OUT/'nx'/(source+'.glsl')).read_text())
+        assert 'nxTexture2nxSampler2' in text
+        if name in UNORM_INTACT:
+            assert 'TEXCOORD6' not in text and 'regs[30]' not in text
+            assert text.count('discard;') == 1
+        check_shared_reads(text, source, fetch=False)
+        return
     if slot >= 2:
         ps = int(name[:16], 16)
         check_shadow_layout(ps, text, (OUT/'nx'/(name+'.glsl')).read_text())
@@ -653,6 +1326,8 @@ def check_tone_blob(name, raw):
         assert text.count(' out vec4 ') == 2 and 'gl_Position =' in text
     else:
         assert text.count('texture(') == 2 and text.count(' in vec4 ') == 2
+        assert text.count('min(_135, _86)') == 1 and 'isnan(' not in text
+        assert text.count('if (_121 > _103)') == 1
         check_inputs(text, path.name)
 
 
@@ -714,7 +1389,7 @@ def vertical_moments(src):
 	oC0.zw = 0.0;''')
 
 
-def material_pixel(src, program):
+def material_pixel(src, program, *, joint=False):
     assert program in MATERIAL_PIXELS
     main = src.split("void main(", 1)[1]
     if program[0] == POST_VS:
@@ -730,6 +1405,10 @@ def material_pixel(src, program):
             offsets = (["2, 0", "0, 0", "-1, 0", "1, 0", "-2, 0"] if program[2] == "horizontal"
                        else ["0, 0.5", "0, 1.5", "0, -1.5", "0, -0.5"])
             assert taps == [("Sampler0", v) for v in offsets]
+            if program[2] == "horizontal":
+                # DirectShadowDepth substitutes a depth view. Only the
+                # red channel is common to the two views.
+                assert len(re.findall(r'tfetch2D\([^\n]+?\)\)\.x;', main)) == 5
             src = src.replace(query, "texCoord + offset * (1.0 / 512.0));")
         # x*x yields +0 for either zero and underflows to +0 for every
         # subnormal. It never needs the emulated zero-times-NaN guard.
@@ -780,7 +1459,17 @@ def material_pixel(src, program):
         last = 'r2.xyz = mulz(r2.yzw, r2.xxx);'
         assert src.count(one + '\n\t' + last) == 1
         return src.replace(last, 'r2.xyz = select(abs(r2.yzw) < asfloat(0x00800000), (float3)0.0, r2.yzw);')
-    return scene_math(src) if program in GEOMETRY_PIXELS + STRIP_PIXELS else src
+    if program in GEOMETRY_PIXELS + STRIP_PIXELS:
+        src = scene_math(src)
+        ps = program[1]
+        if ps in ZERO_DETAIL_ALPHA and not joint:
+            assert program[0] == ZERO_DETAIL_ALPHA[ps]
+            src = paired_detail_alpha(src, ps)
+        if ps in BUMP_SHADOW:
+            prefix, body = src.split('void main(')
+            assert sha256(body.encode()).hexdigest()[:16] == BUMP_MATERIAL[ps], f'changed TU3 reflection {ps:x}'
+            return prefix + 'void main(' + reflection_dot(body, ps)
+    return src
 
 
 def check_material_layout(program, text, base):
@@ -850,9 +1539,26 @@ def vertex_outputs(src):
 # the same three fetches and advances 24 bytes to the next vertex.
 MESH20 = (0x18161e8508c7fb4d, 0x628d7474badf8c87, 0x776907c0bbff3a2c)
 MESH_UV = MESH20 + (0x9373e6b1b65c15fb,)
+MESH_ACCUMULATOR = {
+    0x18161e8508c7fb4d: 'r8.xyz', 0x628d7474badf8c87: 'r3.xyz',
+    0x776907c0bbff3a2c: 'r8.xyz', 0x9373e6b1b65c15fb: 'r4.xyz',
+}
+
+
+def group_mesh_lights(src, vs):
+    # The directional and point lights add to the same register.
+    # Keep each such addition in its own block to preserve COLOR0's
+    # NaN payload. Only group the calculations feeding the addition.
+    if vs in MESH_ACCUMULATOR:
+        return join_predicates(src, color_accumulator=MESH_ACCUMULATOR[vs])
+    return src
 
 
 def lighting_vertex(src, program, three=False):
+    return group_mesh_lights(lighting_source(src, program, three), program[0])
+
+
+def lighting_source(src, program, three):
     _, _, flags, matrix = program
     mask = THREE_LIGHT_MASK if three else LIGHT_MASK
     if three:
@@ -880,9 +1586,8 @@ def lighting_vertex(src, program, three=False):
     assert seen == expected and not flags & ~mask
     for bit in ((1, 4096) if three else (1, 512, 1024)):
         assert f"g_Booleans(0) & {bit}u" in src
-    # On these TU3 mesh shaders, joining p0 blocks can change which
-    # NaN reaches COLOR0 when both operands are exceptional. Retain the
-    # separate predicates and keep the original operation order.
+    # UV mesh specializations match the ungrouped instruction sequence.
+    # Group eligible predicates only after each variant is complete.
     return scene_math(vertex_outputs(src), merge_predicates=program[0] not in MESH_UV)
 
 
@@ -914,7 +1619,13 @@ SKIN_STRIDES = {
 }
 
 
+STRIP_LAYOUT = (0x192d3813b5783765, 0, 0, False)
+LIT_STRIP_LAYOUT = (0x683d2523aedf6e8e, 0xc7f64b7edffa560e, 0x1ee2, False)
+
+
 def geometry_stride(program):
+    if program in (STRIP_LAYOUT, LIT_STRIP_LAYOUT):
+        return 20
     if program in COLOR_STRIPS:
         return 20 if program == COLOR_STRIPS[0] else 24
     if program in STATIC_DEPTH:
@@ -1062,12 +1773,13 @@ def projection_profile(vs):
         return 29, 'AxisY', True
     if vs in (0x7d7b9634653fdb27, 0xc0a01b9997dac5c8):
         return 29, 'Dynamic', True
-    if vs in (0x50fbc464c050f4dc, 0x63dba211f09cfa2e, 0x736d6a13f0311afd):
-        return 21, 'Identity', True
-    if vs in MESH_UV:
-        return 21, 'Dynamic', True
-    assert vs in (0xcf9def7451f09e23, 0xd7a4920fb48702d3)
-    return 21, 'Dynamic', vs == 0xcf9def7451f09e23
+    if vs in (0x50fbc464c050f4dc, 0x63dba211f09cfa2e, 0x736d6a13f0311afd,
+              0x776907c0bbff3a2c, 0xd7a4920fb48702d3):
+        return 21, 'Identity', vs != 0xd7a4920fb48702d3
+    if vs in (0x628d7474badf8c87, 0xcf9def7451f09e23):
+        return 21, 'Upright', True
+    assert vs in MESH_UV
+    return 21, 'Dynamic', True
 
 
 PROJECT_HELPERS = """
@@ -1083,13 +1795,21 @@ precise float4 nxProjectY(float4 a, float4 b) {
 def projected_light(body, projection, hemi, ambient):
     # Retain the original order and zero additions. Only the uniform
     # operand of mulz has been checked by the render worker.
-    if hemi == 'Identity':
+    if hemi in ('Identity', 'Upright'):
         def axis(m):
+            if hemi == 'Upright' and m[3] != '1':
+                # Keep both XZ products in the guest order, including
+                # tiny coefficients on quarter-turn rotations.
+                return (f'float4(mulz({m[1]}{m[2]}, HemisphereMat({m[3]}).xz), '
+                        '0.0, 0.0).xzyw')
             components = ['0.0'] * 4
             components[int(m[3])] = f'mulz({m[1]}, 1.0)'
             return 'float4(' + ', '.join(components) + ')'
         body, n = re.subn(r'mulz\((r\d+\.([xyzw]))\2\2\2, HemisphereMat\(([012])\)\.xyzw\)', axis, body)
         assert n == 3
+        if hemi == 'Upright':
+            assert body.count('HemisphereMat(2).xz') == body.count('HemisphereMat(0).xz') == 1
+            assert body.count('HemisphereMat(') == 2
     if hemi == 'AxisY':
         for i, pattern in enumerate((r'mulz\(r\d+\.[xyzw], HemisphereMat\(0\)\.y\)',
                                      r'HemisphereMat\(1\)\.y',
@@ -1209,9 +1929,11 @@ def fog_ramps(distance, out):
         {out}.w = nxX * FogNearMiddleFar.w;
     }} else {{
         bool nxMiddle = FogNearMiddleFar.z > nxD;
-        precise float nxY = nxColor((nxD + -FogNearMiddleFar.y).xxx, FogNMFdist.yyy).x;
-        precise float3 nxMid = nxColor(nxY.xxx, -FogMiddleCol.xyz) + FogMiddleCol.xyz;
-        precise float nxFarFog = mulz(nxY, -FogNearMiddleFar.w + 1.0) + FogNearMiddleFar.w;
+        // InstanceFog::ramps bounds c44.y. The middle weight is
+        // zero or normal and finite whenever nxMiddle is true.
+        precise float nxY = (nxD + -FogNearMiddleFar.y) * FogNMFdist.y;
+        precise float3 nxMid = nxY * -FogMiddleCol.xyz + FogMiddleCol.xyz;
+        precise float nxFarFog = nxY * (-FogNearMiddleFar.w + 1.0) + FogNearMiddleFar.w;
         {out}.xyz = select(nxMiddle, nxMid, (float3)0.0);
         {out}.w = select(nxMiddle, nxFarFog, 1.0);
     }}"""
@@ -1235,18 +1957,68 @@ MESH_FOG = {
 }
 
 
-def mesh_fog(decl, body, vs):
+def mesh_fog_span(body, vs):
+    start = body.index('vectorResult.', body.index('\tif (((2u) != 0) == true)'))
+    end = body.index('\n\t}', body.index('.yw = select(', body.index('FogNearMiddleFar'))) + 3
+    assert source_key(body[start:end]) == MESH_FOG[vs][0], f'unexpected fog block {vs:016x}'
+    return start, end
+
+
+def check_fog_registers(decl):
     for name, i in (('FogNearMiddleFar', 43), ('FogNMFdist', 44),
                     ('FogMiddleCol', 45), ('FogFarCol', 46)):
         value = (f'regs[{i}]' if 'cbuffer Registers {' in decl else
                  f'vk::RawBufferLoad<float4>(g_PushConstants.VertexShaderConstants + {i * 16}, 0x10)')
         assert decl.count(f'#define {name} {value}\n') == 1
-    key, distance, out = MESH_FOG[vs]
-    start = body.index('vectorResult.', body.index('\tif (((2u) != 0) == true)'))
-    end = body.index('\n\t}', body.index('.yw = select(', body.index('FogNearMiddleFar'))) + 3
-    assert source_key(body[start:end]) == key, f'unexpected fog block {vs:016x}'
+
+
+def mesh_fog(decl, body, vs):
+    check_fog_registers(decl)
+    _, distance, out = MESH_FOG[vs]
+    start, end = mesh_fog_span(body, vs)
     fog = '\n' + fog_ramps(distance, out) + '\n    }'
     return body[:start] + fog + body[end:]
+
+
+# Dynamic fog without the c43..46 restrictions of fog_ramps. For
+# non-mesh programs identify the block from the three ordered tests
+# through the final RGB mulz. The distance and opacity paths stay live.
+FOG_SELECT = {
+    INSTANCE_HASH: 0x15dae843c618631b,
+    0x1cac2faf8846cce2: 0x146eb389e90d758d,
+    0xe3244ed80d7d3656: 0xe979687f872ef76f,
+    0xc28f5e6d180958a2: 0x57fae99869fc0782,
+    0x683d2523aedf6e8e: 0x893776f9ff438f5c,
+    0x192d3813b5783765: 0x0949f5941f85f584,
+}
+
+
+def fog_selection(shader, vs):
+    decl, body = shader.split('void main(')
+    flag, = re.findall(r'(r\d+)\.xyz = FogNearMiddleFar\.xyz > ', body)
+    if vs in MESH_FOG:
+        start, end = mesh_fog_span(body, vs)
+    else:
+        start = body.index(f'{flag}.xyz = FogNearMiddleFar.xyz > ')
+        weight = body.index(f' = select({flag}.xx ==', start)
+        end = body.index('\n', body.index(' = mulz(', weight))
+        assert source_key(body[start:end]) == FOG_SELECT[vs]
+    block = body[start:end]
+    # Inside the near plane the weight is +0. Xenos mulz returns +0
+    # even for an infinite or NaN color difference, so the destination
+    # color needs no near mask. The base color is +0 on either test.
+    cx, cy = re.search(r'float4 c255 = asfloat\(uint4\((\w+), (\w+),', body).groups()
+    zero = 'x' if cx == '0x0' else 'y'
+    assert (cx, cy) in (('0x0', '0x3F800000'), ('0x3F800000', '0x0'))
+    assert re.search(rf'select\({flag}\.xx == 0\.0, \w+\.\w+, c255\.{zero * 2}\);', block)
+    for test, order in (('x', 'yxz'), ('y', 'xzy')):
+        pattern = rf'select\({flag}\.{test * 3} == 0\.0, (r\d+\.{order}), c255\.{zero * 3}\)'
+        block, count = re.subn(pattern, r'\1', block)
+        assert count == 1
+    near = f'select({flag}.xxx == 0.0,'
+    assert block.count(near) == 1
+    block = block.replace(near, f'select(({flag}.x == 0.0) && ({flag}.y == 0.0),')
+    return decl + 'void main(' + body[:start] + block + body[end:]
 
 
 MESH_LIGHTS = {
@@ -1299,10 +2071,10 @@ def mesh_lights(body, vs):
     # normal. As for instances, the diffuse color test or specular abs
     # makes the sign of a zero product unobservable.
     for index, block in enumerate(blocks):
-        # Keep the original diffuse products on the two tangent-space
-        # programs. Their TEXCOORD outputs also consume the basis.
-        if index == 0 and vs in (0x7d7b9634653fdb27, 0xc0a01b9997dac5c8):
-            continue
+        # The tangent basis also feeds TEXCOORD2/3/4. Share only the
+        # tiny mask for its diffuse dots. Selecting before the multiply
+        # changed NaN payloads in those outputs on malformed poses.
+        mask_only = index == 0 and vs in (0x7d7b9634653fdb27, 0xc0a01b9997dac5c8)
         dot = r'(r\d+\.[xyzw] = )nxDot\((r\d+\.([xyzw]+)), -DirLightVec\(([0-3])\)\.([xyzw]+)\);'
         assert [m[3] for m in re.findall(dot, block)] == list('0123')
         var = f'nxLightVector{index}'
@@ -1311,19 +2083,526 @@ def mesh_lights(body, vs):
             dst, src, swizzle, light, direction = m.groups()
             product = f'nxProduct{index}_{light}'
             init = ''
-            if light == '0':
+            if mask_only:
+                assert swizzle == direction == 'xyz'
+                if light == '0':
+                    init = f'nxMask = abs({src}) < asfloat(0x00800000);\n\t\t'
+                rhs = f'select(nxMask, (float3)0.0, {src} * -DirLightVec({light}).xyz)'
+            else:
                 xyz = src.split('.')[0] + '.' + swizzle[:3]
-                init = f'{var} = select(abs({xyz}) < asfloat(0x00800000), (float3)0.0, {xyz});\n\t\t'
-            scale = f'precise float3 {product} = {var} * -DirLightVec({light}).{direction[:3]};\n\t\t'
+                if light == '0':
+                    init = f'{var} = select(abs({xyz}) < asfloat(0x00800000), (float3)0.0, {xyz});\n\t\t'
+                rhs = f'{var} * -DirLightVec({light}).{direction[:3]}'
+            scale = f'precise float3 {product} = {rhs};\n\t\t'
             last = ' + 0.0' if len(swizzle) == 4 else ''
             return init + scale + dst + f'{product}.x + {product}.y + {product}.z{last};'
 
-        code = f'\tprecise float3 {var} = 0.0;\n' + re.sub(dot, share, block)
+        local = 'bool3 nxMask = false;' if mask_only else f'precise float3 {var} = 0.0;'
+        code = f'\t{local}\n' + re.sub(dot, share, block)
         body = body.replace(block, code)
     return body
 
 
-def directional_vertex(src, vs, fog=False, curve=False):
+# Exact TU3 light blocks with quadratic-only and full attenuation. For
+# these skin and strip programs only the accumulated color stays live.
+POINT_DIRECTIONS = {
+    LIT_STRIP_LAYOUT[0]: (0xb61eca45afe6a705,),
+    0x7d7b9634653fdb27: (0x7cca9acc873c4345, 0xac6e70d69a0c5cc1),
+    0xc0a01b9997dac5c8: (0x7d76ff9d349a8128, 0xae31f8e0c3df318e),
+    0xd03a50e8a124940e: (0xcdaa217c0c1bbea5, 0xef8a6ba3702c6421),
+    0xe70e22c9b3ad0486: (0xe9cc8f117cc201a1, 0xba617c3f3f33d075),
+}
+
+
+# Static meshes use reciprocal distance after adding the TU3 epsilon.
+MESH_POINTS = {
+    0x50fbc464c050f4dc: (0x8eaf6e205d6b3288, 0x5eae2ddeebe83c4d),
+    0x63dba211f09cfa2e: (0x21518646ce88d73d, 0xb6e5a94142b70b89),
+    0xcf9def7451f09e23: (0x90ee8cb47f7b4e58, 0xc8e843010e93e03b),
+    0x736d6a13f0311afd: (0x0432546f407bcca1, 0x91b6dab493b70791),
+    0x18161e8508c7fb4d: (0x2a9c8030c77cb9c0, 0x02eea2ebee3b9857),
+    0x628d7474badf8c87: (0x43bf6e830fbb1f4b, 0x497950fe67206403),
+    0x776907c0bbff3a2c: (0x8546165af53dbe94, 0x2f7510c1dfd919fd),
+    0x9373e6b1b65c15fb: (0x2f01803b53f8c25c, 0x8e0a6ef00b99604b),
+    0xd7a4920fb48702d3: (0xf47f7a7fd93252a1, 0x0f9a8ee747ac8f75),
+}
+
+
+def mesh_points(body, vs, curve):
+    assert body.count('float4 c255 = asfloat(uint4(0x0, 0x3F800000, 0x358637BD, 0x0));') == 1
+    blocks = []
+    for i in range(4):
+        start = body.index(f'PointLightPos({i})')
+        blocks.append(body[body.rindex('\n', 0, start):body.index('\n\t}', start)])
+    assert source_key(''.join(blocks)) == MESH_POINTS[vs][curve]
+    for block in blocks:
+        lines = block.split('\n')
+        inverse, flag, scale, multiply, predicate, state, direction, gate, brace = lines[8:17]
+        assert 'rcp(' in inverse and 'mulz(' in multiply and 'if (p0)' in gate
+        assert 'ps = c255.z +' in lines[5]
+        # The ordered radius comparison excludes NaN and infinity. The
+        # original distance includes a positive 1e-6 bias. A finite
+        # square root is at most 2^64, so neither the reciprocal nor
+        # the distance squared can be tiny. Keep the delta tests.
+        inverse = inverse.replace('clamp(rcp(', 'rcp(').replace('), FLT_MIN, FLT_MAX)', ')')
+        # The scratch lanes are overwritten before any subsequent
+        # unguarded use. Preserve the final RGB accumulation gate.
+        inside = (inverse, scale, multiply.replace('mulz(', 'nxNonzero('), direction)
+        code = lines[:8] + [flag, predicate, state, gate, brace]
+        code.extend('\t' + line for line in inside)
+        result = '\n'.join(code + lines[17:])
+        # Full attenuation keeps both coefficient tests in the same
+        # multiply order. Quadratic draws have a normal X and tiny Y
+        # checked in DirectionalLight::attenuation.
+        if curve:
+            result, n = re.subn(r'mulz\((r\d+\.[xyzw]), (PointLightAtt\(\d\)\.[xy])\)',
+                                r'select(abs(\2) < asfloat(0x00800000), 0.0, \1 * \2)', result)
+        else:
+            result, n = re.subn(r'nxNonzero\((r\d+\.[xyzw]), (PointLightAtt\(\d\)\.x)\)', r'(\1 * \2)', result)
+        assert n == (2 if curve else 1)
+        assert result.count('p0 =') == 1
+        if vs in MESH_UV:
+            # The final color accumulation must retain its own predicate.
+            # Merging it too can change the NaN payload in COLOR0.
+            assert result.count('if (p0)') == 7
+            # The two packed RGB results need no incoming r0.yzw.
+            # Isolate them from the direction temporary on other lights.
+            if vs in (0x18161e8508c7fb4d, 0x776907c0bbff3a2c):
+                assert result.count('r0.yzw = mulz(r0.yyy, PointLightCol(') == 1
+                assert result.count('mulz(r0.wzy, r0.xxx)') == 1
+                result = result.replace('\t\tif (p0)', '\t\tprecise float3 nxPointRGB = 0.0;\n\t\tif (p0)', 1)
+                result = result.replace('r0.yzw = mulz(r0.yyy, PointLightCol(', 'nxPointRGB = mulz(r0.yyy, PointLightCol(')
+                result = result.replace('mulz(r0.wzy, r0.xxx)', 'mulz(nxPointRGB.zyx, r0.xxx)')
+            result = result.replace('\n\t\t}\n\t\tif (p0)\n\t\t{', '', 5)
+        assert result.count('if (p0)') == (2 if vs in MESH_UV else 1)
+        body = body.replace(block, result)
+    return body
+
+
+def point_inverse(sq):
+    # Only after radius > sqrt(abs(sq)). A positive finite binary32
+    # squared length has an inverse length in [2^-64, 2^74.5].
+    # Both signs of zero give +infinity before the original clamp.
+    return f'({sq} > 0.0) ? rsqrt(abs({sq})) : FLT_MAX'
+
+
+def point_directions(body, vs, curve):
+    if vs not in POINT_DIRECTIONS:
+        return body
+    blocks = []
+    for i in range(4):
+        start = body.index(f'PointLightPos({i})')
+        blocks.append(body[body.rindex('\n', 0, start):body.index('\n\t}', start)])
+    assert source_key(''.join(blocks)) == POINT_DIRECTIONS[vs][curve]
+    for block in blocks:
+        # Keep the original radius > sqrt(abs(distanceSquared)) test.
+        # If it passes, the squared length is finite. Its clamped rsqrt
+        # is at least 2^-64, including FLT_MAX at distance zero. Only
+        # the delta lanes can require the Xenos zero-factor check here.
+        lines = block.split('\n')
+        inverse, flag, scale, multiply, predicate, state, direction, gate, brace = lines[6:15]
+        assert 'rsqrt(' in inverse and 'mulz(' in multiply and 'if (p0)' in gate
+        if vs != LIT_STRIP_LAYOUT[0]:
+            sq, = re.findall(r'ps = sqrt\(abs\((r\d+\.[xyzw])\)\);', lines[3])
+            assert inverse.strip() == f'ps = clamp(rsqrt(abs({sq})), FLT_MIN, FLT_MAX);'
+            inverse = f'\t\tps = {point_inverse(sq)};'
+        # Move normalization to the first guarded block. Keep every
+        # later p0 block separate to preserve the existing NaN selection.
+        inside = (inverse, scale, multiply.replace('mulz(', 'nxNonzero('), direction)
+        code = lines[:6] + [flag, predicate, state, gate, brace]
+        code.extend('\t' + line for line in inside)
+        body = body.replace(block, '\n'.join(code + lines[15:]))
+    return body
+
+
+BOUNDED_DIRECTION = """
+precise float3 nxPointDirection(float3 delta, float3 scale) {
+    precise float3 p = delta * scale;
+    p.x = select(abs(delta.x) < asfloat(0x00800000), 0.0, p.x);
+    return p;
+}
+"""
+
+# Only in DirectionalLight::points' bounded path, inside the radius.
+# a = (squared distance, sqrt(abs(squared distance))). A nonzero root
+# is at least 2^-75. If the square is subnormal, the two products are
+# bounded by 2^-110 and 2^-47, so their sum cannot affect the following
+# addition of c >= 2^-16 in either nearest-even or round-toward-zero.
+# Keep the same two multiplies and addition order. No FMA contraction.
+BOUNDED_DOT = """
+precise float nxPointDot(float2 a, float2 b) {
+    precise float2 v = a * b;
+    return v.x + v.y;
+}
+"""
+
+
+MESH_DOT = """
+precise float nxMeshDotZXY(float3 light, float3 normal) {
+    precise float3 p = light * normal;
+    p.y = select(abs(light.y) < asfloat(0x00800000), 0.0, p.y);
+    return p.x + p.y + p.z;
+}
+"""
+
+
+def mesh_normal(body):
+    # Packed 11/11/10 normals are zero or normal, finite and <= 1 in
+    # magnitude. Check both the register and its lifetime before using it.
+    source = (r'(r\d+)\.xyz = \(nxDecodeNormal\((?:nxFetchSwap|memExportSwap32)\(packed0\.w, 2u\)\)\.'
+              r'(xyz|zxy) \* exp2\(float\(0\)\)\);')
+    fetch, = re.finditer(source, body)
+    normal = fetch[1] + ('.zxy' if fetch[2] == 'xyz' else '.xyz')
+    span = body[fetch.end():body.index('FogNearMiddleFar.')]
+    assert 'PointLightPos(3).xyz' in span
+    assert not re.search(r'\b' + fetch[1] + r'(?:\.[xyzw]*[xyz][xyzw]*)?\s*=(?!=)', span)
+    return fetch[1], normal
+
+
+def mesh_reflection(body, vs, reg, normal):
+    # The reflection uses the packed normal again in XYZ order. The
+    # scalar is d + mulz(d,1), so a tiny d stays tiny. Test it before
+    # doubling. Two equal non-tiny terms cannot cancel to a tiny sum.
+    xyz = reg + ('.yzx' if normal.endswith('.xyz') else '.xyz')
+    pattern = (
+        rf'vectorResult\.w = dotz\((r\d+)\.zxy, {re.escape(normal)}\);\n\t'
+        r'ps = max\(r0\.x, r0\.x\);\n\t\1\.w = vectorResult\.w;\n\t'
+        r'vectorResult\.x = \1\.w \+ mulz\(\1\.w, 1\.0\);\n\t'
+        r'ps = mulz\((r\d+\.[xyzw]), ps\);\n\tr0\.x = vectorResult\.x;\n\t\2 = ps;\n\t'
+        rf'\1\.xyz = mulz\(r0\.xxx, {re.escape(xyz)}\) \+ -\1\.xyz;')
+    match = re.search(pattern, body)
+    assert match and match[2] != 'r0.x'
+    eye = match[1]
+    assert eye != reg and match[2] != eye + '.w'
+    # Some shaders compute the reflection before fog and some after.
+    span = body[body.index('nxDecodeNormal('):match.start()]
+    assert span and not re.search(r'\b' + reg + r'(?:\.[xyzw]*[xyz][xyzw]*)?\s*=(?!=)', span)
+    before = match[0]
+    product = (f'select(or(abs({eye}.w) < asfloat(0x00800000), {xyz} == 0.0), '
+               f'(float3)0.0, ({eye}.w + {eye}.w) * {xyz})')
+    after = before.replace(f'mulz(r0.xxx, {xyz})', product)
+    # Packed components are zero or at least 1/1023 in magnitude. On
+    # d7a4 the separate product vector would cost an extra register.
+    if vs != 0xd7a4920fb48702d3:
+        view = (f'precise float3 nxView = select(or(abs({eye}.zxy) < asfloat(0x00800000), '
+                f'{normal} == 0.0), (float3)0.0, {eye}.zxy * {normal});\n\t'
+                'vectorResult.w = nxView.x + nxView.y + nxView.z;')
+        after = after.replace(before.split('\n', 1)[0], view)
+    return body.replace(before, after)
+
+
+def mesh_normal_products(body, vs, hemi, bounded):
+    reg, normal = mesh_normal(body)
+    if 'oTexCoord7.xyzw =' in body:
+        # A projected mesh already checked c150.xyz on the worker.
+        # The packed normal and direction are bounded, so nonzero
+        # products are normal and finite. Adding +0 restores the sign
+        # of a zero sum when all three products would have been -0.
+        term = f'dotz({normal}, ShadowDirection.zxy)'
+        assert body.count('ShadowDirection.') == 1 and body.count(term) == 1
+        gate = 'if (((g_Booleans(0) & 1u) != 0) == true)\n\t{'
+        assert term in body.split(gate)[1].split('\n\t}', 1)[0]
+        start = body.index(term)
+        span = body[body.index('nxDecodeNormal('):start]
+        assert span and not re.search(r'\b' + reg + r'(?:\.[xyzw]*[xyz][xyzw]*)?\s*=(?!=)', span)
+        line = body[body.rindex('\n', 0, start)+1:start] + term + ';'
+        assert body.count(line) == 1
+        body = body.replace(line, f'\t\tprecise float3 nxShadowDot = {normal} * ShadowDirection.zxy;\n' +
+                            line.replace(term, 'nxShadowDot.x + nxShadowDot.y + nxShadowDot.z + 0.0'))
+    if vs in (0x63dba211f09cfa2e, 0x736d6a13f0311afd, 0xcf9def7451f09e23, 0xd7a4920fb48702d3):
+        body = mesh_reflection(body, vs, reg, normal)
+    # Decoding zero already yields +0. A nonzero component has magnitude
+    # at least 1/1023. The identity matrix and the four directional lights
+    # can use the normal as-is.
+    if hemi == 'Upright':
+        assert normal == reg + '.zxy'
+        term = f'mulz({reg}.y, 1.0)'
+        assert body.count(term) == 1
+        body = body.replace(term, f'{reg}.y')
+    if hemi == 'Identity':
+        for axis in 'xyz':
+            term = f'mulz({reg}.{axis}, 1.0)'
+            assert body.count(term) == 1
+            body = body.replace(term, f'{reg}.{axis}')
+        # The identity transform above contributes only positive zeros
+        # to the other lanes. Length squared is finite and at most 3.
+        # A nonzero 11/11/10 normal has length >= 1/1023, so rsqrt is
+        # finite and normal. Use 1 for the all-zero vector to keep Y
+        # at +0. Keep the WZXY sum order and the signed RGB mask.
+        z, x, y = normal.split('.')[1]
+        # d7a4 unpacks ZXY into XYZ, then copies the inverse length to
+        # another register. Check the whole chain before folding it.
+        sequence = (
+            rf'(r\d+)\.xyzw = float4\(0\.0, 0\.0, {reg}\.{z}, 0\.0\);\n\t'
+            rf'\1\.xyzw = float4\(0\.0, {reg}\.{y}, 0\.0, 0\.0\) \+ \1\.xyzw;\n\t'
+            rf'\1\.xyzw = float4\({reg}\.{x}, 0\.0, 0\.0, 0\.0\) \+ \1\.xyzw;\n\t'
+            r'(r\d+\.[xyzw]) = nxLengthSq4\(\1\.wzxy\);\n\t'
+            r'ps = clamp\(rsqrt\(abs\(\2\)\), FLT_MIN, FLT_MAX\);\n\t'
+            r'(r\d+\.[xw]) = ps;\n\t(?:r\d+|vectorResult)\.[xw] = mulz\(\1\.y, \3\);')
+        matches = list(re.finditer(sequence, body))
+        assert len(matches) == 1, f'Unexpected identity transform for {vs:016x}'
+        match = matches[0]
+        temp, length, scale = match.groups()
+        assert temp + '.y' not in (length, scale)
+        old = match[0]
+        new = old.replace(f'clamp(rsqrt(abs({length})), FLT_MIN, FLT_MAX)',
+                          f'rsqrt(select({length} > 0.0, {length}, 1.0))')
+        if vs == 0xd7a4920fb48702d3:
+            # Avoid extending all three temporaries across the preceding
+            # branch. Each packed zero is +0, so the additions are exact.
+            new = (f'{temp}.xyzw = float4({reg}.{x+y+z}, 0.0);\n\t' +
+                   new.split('\n\t', 3)[3])
+        body = body.replace(old, new.replace(f'mulz({temp}.y, {scale})', f'({temp}.y * {scale})'))
+    if vs != 0xd7a4920fb48702d3:
+        term = f'nxLightVector0 = select(abs({normal}) < asfloat(0x00800000), (float3)0.0, {normal});'
+        assert body.count(term) == 1
+        body = body.replace(term, f'nxLightVector0 = {normal};')
+    if bounded:
+        return mesh_point_products(body)
+    # Even without the constant bounds, passing the ordered radius test
+    # guarantees finite distance. Adding TU3's 1e-6 bias bounds the
+    # reciprocal. Keep the tiny mask on all three light components.
+    # The sign of any zero product is lost at the positive comparison.
+    for i in range(4):
+        start = body.index(f'PointLightPos({i}).xyz')
+        end = body.index('\n\t}', start)
+        block = body[start:end]
+        radius = f'PointLightPos({i}).w > '
+        assert block.index('sqrt(abs(') < block.index('ps = c255.z +') < block.index(radius)
+        assert block.index(radius) < block.index('if (p0)') < block.index('r0.x = dotz(')
+        assert block.count('vectorResult.x = select(r0.x > 0.0, r0.x, 0.0);') == 1
+        dot = r'r0\.x = dotz\((r\d+\.(?:zxy|wyz|wxz)), ' + re.escape(normal) + r'\);'
+        block, n = re.subn(dot, r'r0.x = nxDot(\1, ' + normal + ');', block)
+        assert n == 1
+        body = body[:start] + block + body[end:]
+    return body
+
+
+def mesh_point_products(body):
+    # Only for the fingerprinted mesh_points blocks with the CPU bounds.
+    _, normal = mesh_normal(body)
+    for i in range(4):
+        start = body.index(f'PointLightPos({i}).xyz')
+        end = body.index('\n\t}', start)
+        block = body[start:end]
+        move, = re.finditer(r'vectorResult\.(xyz|xzw|yzw) = nxPointDirection\([^\n]+;\n'
+                            r'\s*(r\d+)\.\1 = vectorResult\.\1;', block)
+        lanes = move[1]
+        light = move[2] + '.' + lanes[2] + lanes[:2]
+        dot = f'dotz({light}, {normal})'
+        assert block.count('r0.x = ' + dot + ';') == 1
+        pos = block.index('r0.x = ' + dot)
+        assert move.end() < pos
+        writes = r'\b' + move[2] + r'(?:\.[xyzw]*[' + lanes + r'][xyzw]*)?\s*=(?!=)'
+        assert not re.search(writes, block[move.end():pos])
+        # Distance includes the positive epsilon and is below 2^16.
+        # Y and Z deltas are zero or >= 2^-40 in magnitude. Multiplying
+        # by inverse distance cannot make them subnormal. Keep X's test
+        # after the multiply too. Both signs of zero map to +0 below.
+        block = block.replace(dot, f'nxMeshDotZXY({light}, {normal})')
+        assert block.count('vectorResult.x = select(r0.x > 0.0, r0.x, 0.0);') == 1
+        # The dot is finite. Attenuated RGB is +0 or normal and positive
+        # (factor > 2^-51, nonzero color >= 2^-16). Mask the dot once.
+        block, n = re.subn(r'mulz\(((?:r\d+|nxPointRGB)\.(?:zyx|wzy)), r0\.xxx\)',
+                           r'(\1 * select(r0.x >= asfloat(0x00800000), r0.x, 0.0))', block)
+        assert n == 1
+        body = body[:start] + block + body[end:]
+    return body
+
+
+INSTANCE_POINT_RGB = ('select(or(abs(r0.wzy) < asfloat(0x00800000), '
+                      '!(r0.x >= asfloat(0x00800000))), (float3)0.0, r0.wzy * r0.xxx)')
+
+
+def bounded_points(body, vs, curve):
+    # DirectionalLight::points checks every enabled radius, coefficient
+    # and RGB lane. For d below the radius, positive constant attenuation
+    # bounds the denominator below by 2^-16. The other terms sum to less
+    # than 2^51, so the reciprocal is finite and normal. A +0 color gives
+    # the same +0 product. Keep the final RGB add in place.
+    assert vs in MESH_POINTS or vs in POINT_DIRECTIONS or vs == INSTANCE_HASH
+    for i in range(4):
+        start = body.index(f'PointLightPos({i}).xyz')
+        end = body.index('\n\t}', start)
+        block = body[start:end]
+        # Checked |Y| and |Z| are >= 2^-16. Adjacent binary32 values
+        # there differ by at least 2^-40. A zero difference stays zero
+        # with a finite reciprocal, and dotz masks either sign of zero.
+        # Keep the full tiny-input rule on X, including lights at X=0.
+        delta, = re.findall(r'(r\d+\.\w{3}) = -r\d+\.\w{3} \+ $', body[body.rfind('\n', 0, start):start])
+        direction = f'nxNonzero({delta}, '
+        assert block.count(direction) == 1 and ('nxDot(' if vs == INSTANCE_HASH else 'dotz(') in block
+        block = block.replace(direction, f'nxPointDirection({delta}, ')
+        block, count = re.subn(r'clamp\(rcp\((r\d+\.[xyzw])\), FLT_MIN, FLT_MAX\)', r'rcp(\1)', block)
+        assert count == 1
+        block, count = re.subn(r'mulz\((r\d+\.[xyzw]{3}), (PointLightCol\(\d\)\.[xyz]{3})\)', r'(\1 * \2)', block)
+        assert count == 1
+        if vs == INSTANCE_HASH:
+            # Attenuated RGB is either +0 or positive normal. Retain the
+            # zero-channel selection for infinite or NaN intensities.
+            rgb = INSTANCE_POINT_RGB
+            assert block.count(rgb) == 1
+            block = block.replace(rgb, 'select(r0.wzy > 0.0, r0.wzy * '
+                                  'select(r0.x >= asfloat(0x00800000), r0.x, 0.0), (float3)0.0)')
+            if not curve:
+                # A subnormal squared distance times the largest allowed
+                # coefficient is below 2^-110. With the linear term zero
+                # it cannot change the following sum with c >= 2^-16,
+                # under either nearest-even or truncation.
+                sq = 'r0.x' if i else 'r2.x'
+                att = f'PointLightAtt({i}).x'
+                term = f'mulz({sq}, {att}) + 0.0) + PointLightAtt({i}).z'
+                assert block.count(term) == 1
+                block = block.replace(f'mulz({sq}, {att})', f'({sq} * {att})')
+        if curve:
+            if vs in MESH_POINTS:
+                block, count = re.subn(r'select\(abs\((PointLightAtt\(\d\)\.[xy])\) < asfloat\(0x00800000\), 0.0, (r\d+\.[xyzw]) \* \1\)', r'(\2 * \1)', block)
+                assert count == 2
+            else:
+                block, count = re.subn(r'dotz\((r\d+\.[xyzw]{2}), (PointLightAtt\(\d\)\.xy)\)', r'nxPointDot(\1, \2)', block)
+                assert count == 1
+        body = body[:start] + block + body[end:]
+    return body
+
+
+def skinned_point_products(body, vs, bounded):
+    # point_directions has already matched the complete TU3 light blocks.
+    # The tangent programs also export the basis. Keep their dotz order
+    # and masks so exceptional poses cannot change other interpolants.
+    assert vs in POINT_DIRECTIONS and vs != LIT_STRIP_LAYOUT[0]
+    start = body.rindex('\n\tif (', 0, body.index('PointLightPos(0).xyz'))
+    end = body.index('\n\t}', body.index('PointLightCol(3).xyz'))
+    block = body[start:end]
+    shared = vs in (0xd03a50e8a124940e, 0xe70e22c9b3ad0486)
+    if shared:
+        # Each normalized light is finite inside its ordered radius
+        # test. For abs(delta) <= 1 the clamped inverse is sufficient.
+        # Larger deltas give a squared length >= 1. Mask tiny normal
+        # lanes once. nxDot still masks the light (including zero
+        # times a NaN normal). The positive test discards either zero.
+        assert not re.search(r'\br1(?:\.\w+)?\s*=(?!=)', block)
+        assert block.count('vectorResult.x = select(r0.z > 0.0, r0.z, 0.0);') == 4
+        light = 'r2.zxy' if vs == 0xd03a50e8a124940e else 'r3.zxy'
+        source = f'r0.z = dotz(r1.xyz, {light});'
+        assert block.count(source) == 4
+        block = ('\n\tprecise float3 nxLightNormal = select(abs(r1.xyz) < asfloat(0x00800000), '
+                 '(float3)0.0, r1.xyz);') + block.replace(source, f'r0.z = nxDot({light}, nxLightNormal);')
+    if bounded:
+        # The guarded, attenuated colors are +0 or positive normal.
+        # Test the intensity once, retaining the zero-channel selection
+        # even for an infinite intensity. Other attenuation paths keep mulz.
+        def scale(m):
+            rgb, light = m.groups()
+            return (f'select({rgb} > 0.0, {rgb} * select({light} >= asfloat(0x00800000), '
+                    f'{light}, 0.0), (float3)0.0)')
+        if shared:
+            pattern = r'mulz\((r\d+\.[xyzw]{3}), (r\d+\.[xyzw]{3})\)'
+        else:
+            pattern = (r'select\(or\(abs\((r\d+\.xyz)\) < asfloat\(0x00800000\), '
+                       r'!\(nxPositive >= asfloat\(0x00800000\)\)\), \(float3\)0\.0, \1 \* (nxPositive)\)')
+        block, count = re.subn(pattern, scale, block)
+        assert count == 4
+    return body[:start] + block + body[end:]
+
+
+def positive_lighting(body, vs):
+    # TU3 clamps diffuse, point and specular dot products before fog.
+    # Validate the +0 lane. Never touch the later shadow coordinate.
+    zero = 'y' if vs in POINT_DIRECTIONS else 'x'
+    literal = ('0x3F800000, 0x0, 0x3DCCCCCD' if zero == 'y' else '0x0, 0x3F800000, 0x358637BD')
+    assert body.count(f'float4 c255 = asfloat(uint4({literal}, 0x0));') == 1
+    end = body.index('FogNearMiddleFar.')
+    light = body[:end]
+
+    # If the immediate consumer is a color multiply, the max with +0
+    # and the Xenos tiny test combine to x >= 2^-126. Keep the clamped
+    # register write for later users. Only nxLightColor has a positive
+    # RGB guard. For signed inputs, select +0 *after* multiplication.
+    start = (r'(?P<clamp>(?P<v>r\d+\.(?P<c>[xyzw])) = max\((?P=v), c255\.' + zero +
+             r'\);)(?P<store>\s+r\d+\.[xyzw]{3} = )')
+    finish = r'(?P<end> \+ r\d+\.[xyzw]{3};|;)'
+
+    def product(m):
+        factor = m['b']
+        if m['op'] == 'nxLightColor':
+            assert vs not in SIGNED_LIGHT_RGB
+            result = f'(select(nxPositive >= asfloat(0x00800000), nxPositive, 0.0) * {factor})'
+        elif m['op'] == 'nxColor':
+            assert vs in SIGNED_LIGHT_RGB
+            result = f'select(nxPositive >= asfloat(0x00800000), (nxPositive * {factor}), (float3)0.0)'
+        else:
+            # Point colors also need the original per-channel mask.
+            result = (f'select(or(abs({factor}) < asfloat(0x00800000), !(nxPositive >= asfloat(0x00800000))), '
+                      f'(float3)0.0, {factor} * nxPositive)')
+        return ('{ precise float nxPositive = ' + m['v'] + '; ' + m['clamp'] +
+                m['store'] + result + m['end'] + ' }')
+
+    repeated = r'(?P=v)(?P=c)(?P=c)'
+    diffuse = r'(?P<op>nxLightColor|nxColor)\(' + repeated + r', (?P<b>DirLightCol\([0-3]\)\.xyz)\)'
+    point = r'(?P<op>mulz)\((?P<b>r\d+\.[xyzw]{3}), ' + repeated + r'\)'
+    if vs in SIGNED_LIGHT_RGB:
+        # Three optional diffuse lights in these programs predicate the
+        # dot, clamp and accumulation separately. Match exactly one dot
+        # and its consumers under the unchanged predicate.
+        step = r'\s+\}\s+if \(p0\)\s+\{\s+'
+        dot = (r'(?P<dot>if \(p0\)\s+\{\s+precise float3 (?P<p>nxProduct0_(?P<i>[1-3])) = '
+               r'nxLightVector0 \* -DirLightVec\((?P=i)\)\.zxy;\s+'
+               r'(?P<v>r0\.(?P<c>[xyz])) = (?P=p)\.x \+ (?P=p)\.y \+ (?P=p)\.z;)')
+        limit = r'(?P<limit>(?P=v) = max\((?P=v), c255\.x\);)'
+        store = (r'(?P<store>(?P<dst>r\d+\.xyz) = nxColor\(' + repeated +
+                 r', DirLightCol\((?P=i)\)\.xyz\) \+ (?P=dst);)')
+        light, n = re.subn(dot + step + limit + step + store, r'\g<dot>\n\t\t\g<limit>\n\t\t\g<store>', light)
+        assert n == 3
+    light, n = re.subn(start + diffuse + finish, product, light)
+    assert n == (2 if vs == 0xd7a4920fb48702d3 else 4)
+    light, n = re.subn(start + point + finish, product, light)
+    assert n == (4 if vs in (0x7d7b9634653fdb27, 0xc0a01b9997dac5c8) else 0)
+
+    # All remaining magnitudes feed abs(log input) or a masked product.
+    # Keep positive subnormals here. The ordered test also maps NaN to 0.
+    light, n = re.subn(r'max\((r\d+\.[xyzw]), c255\.' + zero + r'\)',
+                       r'select(\1 > 0.0, \1, 0.0)', light)
+    assert n in (8, 10, 12)
+    return light + body[end:]
+
+
+def mesh_specular(body, vs):
+    # As in the instance path, c67.w is strictly positive. A nonpositive
+    # or unordered dot used to give exp2(-inf) = 0. Fold that test into
+    # the tiny-color guard. Only the accumulated color leaves these TU3
+    # blocks (checked against MESH_LIGHTS before rewriting).
+    # Some programs predicate each instruction separately. Only coalesce
+    # the same predicate, with no writes to p0 in between.
+    gap = r'(?P<gap>\s+(?:\}\s+if \(p0\)\s+\{\s+)?)'
+    clamp = r'r0\.x = (?:select\(r0\.x > 0\.0, r0\.x, 0\.0\)|max\(r0\.x, c255\.[xy]\));'
+    expr = (r'(?P<dot>r0\.x = (?P<p>nxProduct\d_(?P<i>[0-3]))\.x \+ (?P=p)\.y \+ (?P=p)\.z(?: \+ 0\.0)?;)' +
+            gap + clamp + r'(?P=gap)ps = log2\(abs\(r0\.x\)\);\s+r0\.x = ps;'
+            r'(?P=gap)ps = SpeqObjCol\.w \* r0\.x;\s+r0\.x = ps;'
+            r'(?P=gap)ps = exp2\(r0\.x\);\s+r0\.x = ps;'
+            r'(?P<store>(?:(?P=gap)|\s+\}\s+if \(\(\(32u\) != 0\) == true\)\s+\{\s+)r\d+\.(?:xyz|yzw) = )'
+            r'(?P<op>nxLightColor|nxColor)\(r0\.xxx, (?P<rgb>DirLightCol\((?P=i)\)\.xyz)\)')
+    assert [m['i'] for m in re.finditer(expr, body)] == list('0123')
+
+    def fold(m):
+        signed = vs in SIGNED_LIGHT_RGB
+        assert (m['op'] == 'nxColor') == signed
+        store = m['store']
+        if m['gap'].strip():
+            assert signed and m['i'] != '0'
+            store = '\n\t\t' + store[len(m['gap']):]
+        test = 'and(nxBase > 0.0, r0.x >= asfloat(0x00800000))'
+        rgb = m['rgb']
+        color = (f'select({test}, r0.x * {rgb}, (float3)0.0)' if signed else
+                 f'(select({test}, r0.x, 0.0) * {rgb})')
+        return (m['dot'] + '\n\t\tnxBase = r0.x;\n\t\tps = log2(abs(nxBase));\n\t\tr0.x = ps;'
+                '\n\t\tps = SpeqObjCol.w * r0.x;\n\t\tr0.x = ps;\n\t\tps = exp2(r0.x);\n\t\tr0.x = ps;' +
+                store + color)
+
+    assert 'nxBase' not in body
+    return re.sub(expr, fold, body).replace('{', '{\n\tprecise float nxBase = 0.0;', 1)
+
+
+def directional_vertex(src, vs, fog=False, curve=False, points=None):
     decl, body = src.split('void main(')
     assert vs == INSTANCE_HASH or any(vs == g[0] for g in GEOMETRY)
     native = 'cbuffer Registers { float4 regs[256]; };' in decl
@@ -1415,17 +2694,75 @@ def directional_vertex(src, vs, fog=False, curve=False):
     body = reuse_view_math(body, vs)
     if vs != INSTANCE_HASH:
         body = mesh_lights(body, vs)
+        if vs in MESH_POINTS:
+            # Zero-light programs already discard every point block.
+            # The two fixed one-light programs below grew or used more
+            # registers on Maxwell. Keep those forms unchanged.
+            if points is None or (points and vs not in (0x628d7474badf8c87, 0x9373e6b1b65c15fb)):
+                body = mesh_points(body, vs, curve)
+        else:
+            body = point_directions(body, vs, curve)
+        if vs not in DIFFUSE_ONLY:
+            power = 'select(abs(r0.x) < asfloat(0x00800000), 0.0, SpeqObjCol.w * r0.x)'
+            # The ordered max before log2 bounds the base below by zero.
+            # DirectionalLight checks c67.w >= 2^-119 and finite. Both
+            # +/-FLT_MAX and +/-inf therefore saturate exp2 identically
+            # after scaling. A finite binary32 log2 cannot be subnormal.
+            flat = ' '.join(body.split())
+            log = 'ps = clamp(log2(abs(r0.x)), FLT_MIN, FLT_MAX); r0.x = ps;'
+            scale = f'ps = {power}; r0.x = ps;'
+            exp = 'ps = exp2(r0.x); r0.x = ps;'
+            assert sum(flat.count(gate.join((log, scale, exp)))
+                       for gate in (' ', ' } if (p0) { ')) == 4
+            assert len(re.findall(r'r0.x = max\(r0.x, c255\.[xy]\);(?: \} if \(p0\) \{)? ' +
+                                  re.escape(log), flat)) == 4
+            body = body.replace(log.split(';')[0] + ';', 'ps = log2(abs(r0.x));')
+            body = body.replace(power, 'SpeqObjCol.w * r0.x')
         if vs not in SIGNED_LIGHT_RGB:
             body = positive_rgb(body, colors)
     if fog:
         body = mesh_fog(decl, body, vs)
     helpers = DIRECTIONAL_HELPERS + PROJECT_HELPERS
+    if vs != INSTANCE_HASH and fog and points is None:
+        constant('PointLightPos', 96)
+        constant('PointLightCol', 100)
+        helpers += BOUNDED_DIRECTION
+        if curve and vs not in MESH_POINTS:
+            helpers += BOUNDED_DOT
+        body = bounded_points(body, vs, curve)
     if vs != INSTANCE_HASH:
         helpers = POINT_HELPERS + helpers.lstrip('\n')
     if 'oTexCoord7.xyzw =' in body:
+        if vs in MESH_POINTS:
+            direction = ('regs[150]' if native else
+                         'vk::RawBufferLoad<float4>(g_PushConstants.VertexShaderConstants + 2400, 0x10)')
+            assert decl.count('#define ShadowDirection ' + direction) == 1
         constant('ShadowMat_WLPB' if vs == INSTANCE_HASH else 'ShadowMat_LPB', 8)
         body = project_shadow(body, vs == INSTANCE_HASH)
+        if vs == 0xc0a01b9997dac5c8 or (vs == 0xd7a4920fb48702d3 and points != 0):
+            # Both arms overwrite TEXCOORD7.z. Make this explicit before
+            # eliminating temporaries from light directions outside range.
+            enabled = 'if (((g_Booleans(0) & 1u) != 0) == true)'
+            disabled = enabled.replace('true', 'false')
+            first, second = body.split(enabled)[1].split('\n\t}', 1)
+            dst = 'r0' if vs == 0xc0a01b9997dac5c8 else 'r1'
+            assert f'{dst}.xyz = nxColor(' in first
+            assert second.startswith('\n\t' + disabled + '\n\t{\n\t\t' + dst + '.yzw = ')
+            assert body.count(disabled) == 1
+            body = body.replace(disabled, 'else')
         helpers += SHADOW_HELPERS
+    if vs != INSTANCE_HASH:
+        body = positive_lighting(body, vs)
+        if vs not in DIFFUSE_ONLY:
+            body = mesh_specular(body, vs)
+        if vs in POINT_DIRECTIONS and points is None:
+            body = skinned_point_products(body, vs, fog)
+        if vs in MESH_POINTS:
+            assert PACKED_NORMAL in decl
+            bounded = fog and points is None
+            if bounded:
+                helpers += MESH_DOT
+            body = mesh_normal_products(body, vs, hemi, bounded)
     return decl + helpers + 'void main(' + body
 
 
@@ -1454,6 +2791,13 @@ def zero_mesh_color(src):
     color = r'mulz\(r\d+\.[xyzw]{3}, PointLightCol\(0\)\.[xyz]{3}\)'
     src, n = re.subn(color, '(float3)0.0', src)
     assert n == 1
+    # Some UV programs put the zero assignment and its only consumer
+    # behind two consecutive tests of the same radius predicate. Join
+    # just those statements so DXC sees the constant at the multiply.
+    pair = re.compile(r'\t\tif \(p0\)\n\t\t\{\n\t\t\t(r\d+)\.xyz = \(float3\)0\.0;\n'
+                      r'\t\t\}\n\t\tif \(p0\)\n\t\t\{\n'
+                      r'\t\t\t(r\d+\.xyz) = mulz\(\1\.zyx, r0\.xxx\) \+ \2;\n\t\t\}')
+    src = pair.sub(lambda m: join_predicates(m[0]), src)
     return src
 
 
@@ -1464,7 +2808,7 @@ def vertex_mode(src, vs, mode):
         src = paired_vertex(src)
         if mode == VertexMode.PAIRED:
             return src
-    result = directional_vertex(src, vs, mode.fog, mode.curve)
+    result = directional_vertex(src, vs, mode.fog, mode.curve, mode.points)
     if mode.points is not None:
         result = fixed_points(result, mode.points)
         if mode.dark:
@@ -1516,6 +2860,96 @@ def geometry_inputs(program):
     return {20: (4, 1), 24: (4, 2), 28: (4, 3), 32: (4, 4), 36: (4, 4), 44: (4, 4, 2), 48: (4, 4, 3)}[geometry_stride(program)]
 
 
+# TU3 format 16 is signed 11:11:10. Move each sign bit to bit 31
+# before the arithmetic shift. Keep the divisions from vfetchNormalize.
+# These three lanes are finite, so the lower clamp needs no NaN path.
+PACKED_NORMAL = """
+float3 nxDecodeNormal(uint word) {
+    int3 raw = asint(word.xxx << uint3(21, 10, 0)) >> int3(21, 21, 22);
+    precise float3 value = float3(raw) / float3(1023.0, 1023.0, 511.0);
+    return select(value < -1.0, (float3)-1.0, value);
+}
+"""
+
+
+def strip_color(word):
+    # The ZYXW swizzle after a big-endian fetch is byte order 1,2,3,0.
+    # Decode those bytes directly, preserving the original normalization.
+    return f'vfetchNormalize(uint4({word} >> 8, {word} >> 16, {word} >> 24, {word}) & 0xFF, 8, false, false)'
+
+
+def normal_lanes(text):
+    """Use signed Maxwell bit fields for the three finite SNORM lanes."""
+    # Restrict the match to nxDecodeNormal. Its two leading components
+    # occupy 11 bits each, unlike the trailing 10-bit component.
+    scale = 'vec3(1023.0, 1023.0, 511.0)'
+    lanes = re.findall(r'precise vec3 (_\d+) = vec3\((_\d+)\) / ' + re.escape(scale) + ';', text)
+    assert lanes and len(lanes) == text.count(scale)
+    for value, raw in lanes:
+        pattern = (rf'ivec3 {raw} = ivec3\(uvec3\((_\d+|param_var_mesh\.w|(?:param_var_packed|in_var_TEXCOORD)[12]\.[xyzw])\) << '
+                   r'uvec3\(21u, 10u, 0u\)\) >> ivec3\(21, 21, 22\);')
+        match = re.search(pattern, text)
+        assert match
+        fields = ', '.join(f'bitfieldExtract(int({match[1]}), {start}, {width})'
+                           for start, width in ((0, 11), (11, 11), (22, 10)))
+        text = text.replace(match[0], f'ivec3 {raw} = ivec3({fields});')
+        # The input is an integer and each divisor is positive. max
+        # therefore has the same result as this ordered select, even at
+        # the two encodings of -1. Leave the precise division intact.
+        clamp = f'mix({value}, vec3(-1.0), lessThan({value}, vec3(-1.0)))'
+        assert text.count(clamp) == 1
+        text = text.replace(clamp, f'max({value}, vec3(-1.0))')
+    return text
+
+
+# Number of packed pairs and the zero-based slots where reading the
+# upper half directly saves instructions. Some UAM allocations insert
+# extra MOVs on the other slots. Instances use a single native pair.
+HALF_HIGH = {
+    0x50fbc464c050f4dc: (2, (0, 1)),
+    0x63dba211f09cfa2e: (2, (0, 1)),
+    0x736d6a13f0311afd: (3, (1, 2)),
+    0x7d7b9634653fdb27: (4, (0, 1, 2, 3)),
+    0xc0a01b9997dac5c8: (5, (4,)),
+    0xcf9def7451f09e23: (2, (0, 1)),
+    0xd03a50e8a124940e: (2, (1,)),
+    0xd7a4920fb48702d3: (3, (0, 1, 2)),
+    0xe70e22c9b3ad0486: (3, (0, 2)),
+}
+
+
+def native_skin_halves(text, count):
+    # The converted stream has no lane swap. Read both halves directly
+    # from the same immutable input word on Maxwell.
+    pair = re.compile(r'vec2\(unpackHalf2x16\((param_var_packed[12]\.[xyzw])\)\.x, unpackHalf2x16\((_\d+)\)\.x\)')
+    def convert(m):
+        source, high = m.groups()
+        assert text.count(f'uint {high} = {source} >> 16u;') == 1
+        return f'unpackHalf2x16({source})'
+    text, n = pair.subn(convert, text)
+    assert n == count
+    return text
+
+
+def half_pairs(text, count, slots):
+    """Read F16.H1 from the same source as the unsigned right shift."""
+    pair = r'vec2\(unpackHalf2x16\((?:_\d+|in_var_TEXCOORD1)\)\.x, (unpackHalf2x16\((_\d+)\)\.x)\)'
+    matches = list(re.finditer(pair, text))
+    assert len(matches) == count
+    # Work backwards to preserve offsets. The low lane, byte swaps,
+    # final swizzle and multiplication all remain at their original sites.
+    for i in reversed(slots):
+        match = matches[i]
+        before = text[:match.start()]
+        shift = re.findall(rf'\buint {match[2]} = (_\d+|in_var_TEXCOORD1) >> 16u;', before)
+        assert len(shift) == 1
+        source = shift[0]
+        assert before.count(f'{match[2]} = ') == 1
+        assert source == 'in_var_TEXCOORD1' or before.count(f'{source} = ') == 1
+        text = text[:match.start(1)] + f'unpackHalf2x16({source}).y' + text[match.end(1):]
+    return text
+
+
 def geometry_stream(decl, main, program):
     # Slot 95 uses the original vertex ID before any joint lookup. Fail
     # generation if it ever comes from arithmetic or a modified register.
@@ -1534,14 +2968,24 @@ def geometry_stream(decl, main, program):
         vertex += f'\n    [[vk::location({i})]] in {kind} packed{i} : TEXCOORD{i},'
         words += [f'{swap}(packed{i}.{c}, 2u)' for c in 'xyzw'[:width]]
     main = main.replace('in uint iVertexId : SV_VertexID,', vertex)
-    fields = [(0, '57, false, true', 'xyz', 'asfloat(uint3('+','.join(words[:3])+'))')]
+    position = 'asfloat(uint3('+','.join(words[:3])+'))'
+    if program == STRIP_LAYOUT:
+        fields = [(0, '57, false, true', 'yzx', position + '.yzx')]
+    else:
+        fields = [(0, '57, false, true', 'xyz', position)]
     if program in STATIC_DEPTH:
         normals, uvs = (), ()
+    elif program == STRIP_LAYOUT:
+        # The half pair needs the opposite order after swapping each half.
+        normals, uvs = (), ()
+        fields.append((3, '6, false, false', 'zyxw', strip_color('packed0.w')))
+        w = f'{swap}(packed1.x, 1u)'
+        fields.append((4, '31, false, true', 'xy', f'f16tof32(uint2({w}, {w} >> 16)).yx'))
     elif program in COLOR_STRIPS:
         normals, uvs = ([3] if n == 6 else []), [n - 1]
-        w = words[n - 2]
-        fields.append((n - 2, '6, false, false', 'zyxw',
-                       f'vfetchNormalize(uint4({w}, {w} >> 8, {w} >> 16, {w} >> 24) & 0xFF, 8, false, false).zyxw'))
+        w = 'packed0.w' if n == 5 else 'packed1.x'
+        assert n in (5, 6) and words[n - 2] == f'{swap}({w}, 2u)'
+        fields.append((n - 2, '6, false, false', 'zyxw', strip_color(w)))
     elif program[3]:
         # Joint IDs are unsigned bytes. The final fetch uses only xy of a
         # four-half attribute, so the last dword is never consumed.
@@ -1559,17 +3003,23 @@ def geometry_stream(decl, main, program):
         order = ('zxy' if i == 3 else 'yzx') if n == 8 and not program[3] else 'xyz'
         if program in COLOR_STRIPS:
             order = 'xzy'
-        fields.append((i, '16, true, false', order,
-                       f'vfetchNormalize(uint4({w} & 0x7FF, ({w} >> 11) & 0x7FF, {w} >> 22, 0), '
-                       f'uint4(11,11,10,1), true, false).{order}'))
+        if program == LIT_STRIP_LAYOUT:
+            order = 'zyx'
+        fields.append((i, '16, true, false', order, f'nxDecodeNormal({w}).{order}'))
     for i in uvs:
         if i in normals:
             continue
         swizzle = 'yx' if (not program[3] and program[0] not in MESH_UV and i == 4) or (n == 12 and i == 5) else 'xy'
         if program in COLOR_STRIPS:
             swizzle = 'yx'
+        if program == LIT_STRIP_LAYOUT:
+            swizzle = 'xy'
         fmt = 32 if program[3] and i == n - 2 else 31
-        fields.append((i, f'{fmt}, false, true', swizzle, f'f16tof32(uint2({words[i]}, {words[i]} >> 16)).{swizzle}'))
+        # Swap bytes inside each half. Reverse the final swizzle to
+        # recover the Xenos lane order without rotating the whole word.
+        w = words[i].replace(', 2u)', ', 1u)')
+        assert w != words[i]
+        fields.append((i, f'{fmt}, false, true', swizzle, f'f16tof32(uint2({w}, {w} >> 16)).{swizzle[::-1]}'))
     for i, args, swizzle, value in fields:
         old = f'vfetchRaw(vfetchIndex, 95, {n}, {i}, {args}, 0, false).{swizzle}'
         assert main.count(old) == 1, old
@@ -1578,6 +3028,12 @@ def geometry_stream(decl, main, program):
         elif not (program[3] and i == 3):
             value = f'({value} * exp2(float(0)))'
         main = main.replace(old, value)
+    if program[3]:
+        # Paired with SkinStream::pack. The original byte-index field
+        # stays untouched. Every float, normal and half pair is already
+        # in the native order. Never change the generic guest fetch.
+        main, count = re.subn(rf'\b{swap}\((packed[0-2]\.[xyzw]), [12]u\)', r'\1', main)
+        assert count == 3 + len(normals) + 2 * len(set(uvs) - set(normals))
     assert 'vfetchRaw(' not in main
     return main
 
@@ -1605,14 +3061,12 @@ SKIN_BLOCKS = {
 }
 
 
-SKIN_PRODUCT = """
-precise float3 nxBoneProduct(float a, float3 b) {
-    return select(abs(a) < asfloat(0x00800000), (float3)0.0, a * b);
-}
-"""
+# These three TU3 layouts use regular joints after an exceptional one
+# in the captured draws. Avoid the extra comparison on the other two.
+SECOND_JOINT_RUN = (0x7d7b9634653fdb27, 0xc0a01b9997dac5c8, 0xe70e22c9b3ad0486)
 
 
-def skin_block(main, program, joint, row, limit):
+def skin_block(main, program, joint, row, limit, second_limit):
     expected, weight, vectors, last, outputs = SKIN_BLOCKS[program[0]]
     end = main.index(last) + len(last)
     block = main[main.index('\tvfetchIndex = r0.x;'):end]
@@ -1626,7 +3080,7 @@ def skin_block(main, program, joint, row, limit):
     def load(index, addr):
         values = []
         for i, reg in enumerate(regs[index:index + 3]):
-            expr = row.replace('INDEX', f'3u * {addr} + {i}u')
+            expr = row.format(joint=addr, lane=i)
             values.append(f'{reg}.xyzw = ({expr} * exp2(float(0))).xyzw;')
         return values
 
@@ -1651,7 +3105,7 @@ def skin_block(main, program, joint, row, limit):
             name = f'nx{target}{tag}'
             lines.append(f'precise float3 {name};')
             if tag == 'P':
-                terms = [col('w')] + [f'nxBoneProduct({vec}.{c}, {col(c)})' for c in 'zxy']
+                terms = [col('w')] + [f'nxPosition.{c} * {col(c)}' for c in 'zxy']
             else:
                 # Signed normalized 11:11:10 lanes are zero or >= 2^-10
                 # in magnitude. With coefficients in [2^-48, 2^10] the
@@ -1661,20 +3115,49 @@ def skin_block(main, program, joint, row, limit):
                 terms = [f'{vec}.{c} * {col(c)}' for c in 'zxy'] + ['(float3)0.0']
             fast.append(f'{name} = ' + ' + '.join(terms) + ';')
             ordinary.append(f'{name} = {transform(index, vec)};')
-        lines += [f'[branch] if ({byte} < nxRegularJoints)', '{']
+        # The prefix ends at the first exceptional joint. A second run
+        # can still use the checked products, up to the next exception.
+        valid = f'{byte} < nxRegularJoints'
+        if program[0] in SECOND_JOINT_RUN:
+            valid = f'and({byte} != nxRegularJoints, {byte} < {second_limit})'
+        lines += [f'[branch] if ({valid})', '{']
         lines += ['\t' + line for line in fast] + ['}', 'else', '{']
         return lines + ['\t' + line for line in ordinary] + ['}']
 
-    primary = [f'uint nxRegularJoints = {limit};'] + joint_rows(0, '(packed0.w >> 24u)', 'A')
+    # Both checked joints use the same XYZ. Mask the input once, before
+    # multiplication by the finite, nonzero coefficients. A masked
+    # product may now be -0. W starts normal (magnitude >= 2^-48),
+    # exact cancellation yields +0, and adding either zero to +0
+    # gives +0. Keep W, Z, X, Y order and the raw inputs to dotz for
+    # joints outside the checked prefix, including non-finite matrices.
+    primary = [f'precise float3 nxPosition = select(abs({vectors[0]}.xyz) < asfloat(0x00800000), '
+               f'(float3)0.0, {vectors[0]}.xyz);', f'uint nxRegularJoints = {limit};']
+    primary += joint_rows(0, '(packed0.w >> 24u)', 'A')
     second = joint_rows(3, '((packed0.w >> 16u) & 255u)', 'B')
-    final = []
-    for tag, vec in zip('PNT', vectors):
-        primary.append(f'precise float3 nxD{tag} = 0.0;')
+    # In the compact skin and depth programs the zero-weight branch
+    # can finish the vertex directly. The upload always places +0 in
+    # boneMeta.z. Using that operand preserves the final FADD, including
+    # signed zero, without materializing three zero registers per vector.
+    # Keep the original merge for tangent programs (NaN propagation)
+    # and the host raw-address path.
+    split = limit == 'boneMeta.x' and len(vectors) < 3
+    final, zero = [], []
+    for tag in 'PNT'[:len(vectors)]:
+        primary.append(f'precise float3 nx{tag};' if split else f'precise float3 nxD{tag} = 0.0;')
         second.append(f'precise float3 diff{tag} = nxB{tag} + -nxA{tag};')
-        second.append(f'nxD{tag} = select(abs(diff{tag}) < asfloat(0x00800000), float3(0,0,0), diff{tag} * {weight});')
+        decl = 'precise float3 ' if split else ''
+        second.append(f'{decl}nxD{tag} = select(abs(diff{tag}) < asfloat(0x00800000), float3(0,0,0), diff{tag} * {weight});')
         # Keep the guest order and the final addition even at zero weight.
         operands = f'nxA{tag} + nxD{tag}' if program == SKIN_DEPTH else f'nxD{tag} + nxA{tag}'
-        final.append(f'precise float3 nx{tag} = {operands};')
+        if split:
+            final.append(f'nx{tag} = {operands};')
+            positive_zero = operands.replace(f'nxD{tag}', 'asfloat(boneMeta.z)')
+            zero.append(f'nx{tag} = {positive_zero};')
+        else:
+            final.append(f'precise float3 nx{tag} = {operands};')
+    if split:
+        second += final
+        final = ['else', '{'] + ['\t' + line for line in zero] + ['}']
     lines = primary + [f'[branch] if ((asuint({weight}) << 1u) != 0u)', '{']
     lines.extend('\t' + line for line in second)
     lines += ['}'] + final + list(outputs)
@@ -1709,6 +3192,12 @@ def color_strip(src, program):
     src = re.sub(r'g_Booleans\(0\) & (\d+)u', fold, src)
     assert seen == mask and program[2] == 2
     assert 'g_Booleans(0) & 4u' in src and 'g_Booleans(0) & 1u' in src
+    if program[0] == 0x1cac2faf8846cce2:
+        # Preserve the seven standalone color additions. The first light
+        # has a single block. Coalescing the rest can change which NaN reaches
+        # COLOR0 when several exceptional inputs are present.
+        src = join_predicates(src, color_accumulator='r1.xyz')
+        assert len(re.findall(r'if \(p0\)\n\s*\{\n\s*r1\.xyz = mulz\([^\n]+ \+ r1\.xyz;', src)) == 7
     return src
 
 
@@ -1742,6 +3231,8 @@ def check_joint_output(shader, program):
     # Check the source, every register transfer, and the varying itself.
     vs, ps = program[:2]
     assert program[3] and JOINT_SHADOW[ps] == vs
+    if ps in JOINT_MATERIAL:
+        check_detail_alpha(shader)
     src = shader.split('void main(')[1]
     assert src.count('float4 c255 = asfloat(uint4(0x3F800000, 0x0, 0x3DCCCCCD, 0x0));') == 1
     first = re.search(r'(r\d+)\.xw = float2\(\(packed0.w >> 16u\) & 255u, packed0.w >> 24u\);', src)
@@ -1773,7 +3264,7 @@ def geometry_vertex(src, program, three, mode=VertexMode.FULL):
     elif program in COLOR_STRIPS:
         src = color_strip(src, program)
     elif program != SKIN_DEPTH:
-        src = lighting_vertex(src, program, three)
+        src = lighting_source(src, program, three)
     else:
         assert not three
         check_raw_fetch(src, "depth", 0xc0000000)
@@ -1795,21 +3286,31 @@ def geometry_vertex(src, program, three, mode=VertexMode.FULL):
         span = main.split(f'{dst}.{mask} = ', 1)[1].rsplit('vfetchIndex = '+second+';', 1)[0]
         assert not re.search(rf'\b{dst}(?:\.[xyzw]*[{mask}][xyzw]*)? = ', span)
         if 'cbuffer Shared {' in decl:
-            decl += '[[vk::binding(3)]] cbuffer Palette { uint4 boneRow[768]; uint4 boneMeta; };\n'
-            row = 'asfloat(boneRow[INDEX])'
-            limit = 'boneMeta.x'
+            # std140 still packs 48 bytes per joint. A single dynamic
+            # address now feeds all three rows using constant LDC offsets.
+            decl += '[[vk::binding(3)]] cbuffer Palette { uint4 boneRow[256][3]; uint4 boneMeta; };\n'
+            row = 'asfloat(boneRow[{joint}][{lane}])'
+            limit, second_limit = 'boneMeta.x', 'boneMeta.y'
         else:
             addr = 'vk::RawBufferLoad<uint64_t>(g_PushConstants.SharedConstants + 1472u, 8)'
-            row = f'vk::RawBufferLoad<float4>({addr} + 16u * (INDEX), 16)'
+            row = f'vk::RawBufferLoad<float4>({addr} + 16u * (3u * {{joint}} + {{lane}}u), 16)'
             limit = f'vk::RawBufferLoad<uint>({addr} + 12288u, 4)'
-        decl += SKIN_PRODUCT
-        main = skin_block(main, program, first, row, limit)
+            second_limit = f'vk::RawBufferLoad<uint>({addr} + 12292u, 4)'
+        main = skin_block(main, program, first, row, limit, second_limit)
         assert 'vfetchRaw(vfetchIndex, 94,' not in main
     main = geometry_stream(decl, main, program)
+    if 'nxDecodeNormal(' in main:
+        decl += PACKED_NORMAL
     shader = decl + 'void main(' + main
     result = vertex_mode(shader, program[0], mode)
-    if program[1] in JOINT_SHADOW and (mode == VertexMode.DIRECTIONAL_FULL or (mode.fog and not mode.paired)):
+    if not mode.fog and (program in LIGHT_PROGRAMS or program in COLOR_STRIPS):
+        result = fog_selection(result, program[0])
+    if program[1] in JOINT_SHADOW and (mode == VertexMode.DIRECTIONAL_FULL or mode.fog):
         check_joint_output(result, program)
+    if program[0] in ZERO_DETAIL_ALPHA.values():
+        check_detail_alpha(result)
+    if mode in (VertexMode.FULL, VertexMode.PAIRED) or mode.points == 1:
+        result = group_mesh_lights(result, program[0])
     return result
 
 
@@ -1826,6 +3327,7 @@ def geometry_table(lines, embed):
     for vs in [INSTANCE_HASH] + [g[0] for g in LIGHT_PROGRAMS]:
         first, hemi, ambient = projection_profile(vs)
         cfg = f'ng2::nx::ProjectionLight::profile({vs:#x}ULL)'
+        lines.append(f'static_assert({cfg}.packedShadow() == {str(vs in MESH_POINTS).lower()});')
         lines.append(f'static_assert({cfg}.first == {first} && {cfg}.ambient == {str(ambient).lower()} && '
                      f'{cfg}.hemi == ng2::nx::ProjectionLight::Hemisphere::{hemi});')
     lines.append('static_assert(ng2::nx::DepthProjection::first == 29);')
@@ -1893,7 +3395,7 @@ def check_geometry(text, program, mode=VertexMode.FULL):
     assert re.findall(r'layout\(location = (\d+)\) in (\w+) ', text) == [
         (str(i), 'uint' if width == 1 else f'uvec{width}') for i, width in enumerate(locations)]
     if program[3]:
-        assert 'uvec4 boneRow[768];\n    uvec4 boneMeta;' in text
+        assert 'uvec4 boneRow[256][3];\n    uvec4 boneMeta;' in text
         # Keep each joint ID test after the three matching loads and the
         # entire second transform inside the exact nonzero-weight branch.
         # A float comparison would also skip NaN weights.
@@ -1903,9 +3405,12 @@ def check_geometry(text, program, mode=VertexMode.FULL):
         indices = ('(param_var_packed0.w >> 24u)', '((param_var_packed0.w >> 16u) & 255u)')
         for part, index in zip((text[:guard.start()], guard[1]), indices):
             test = f'if ({index} < Palette.boneMeta.x)'
+            if program[0] in SECOND_JOINT_RUN:
+                test = f'if (({index} != Palette.boneMeta.x) && ({index} < Palette.boneMeta.y))'
             before, after = part.split(test)
             rows = [line for line in before.splitlines() if 'Palette.boneRow[' in line]
-            assert len(rows) == 3 and all(index in line for line in rows)
+            assert len(rows) == 3 and all(f'Palette.boneRow[{index[1:-1]}][{i}]' in line
+                                          for i, line in enumerate(rows))
             assert after.lstrip().startswith('{') and '    else' in after
     if program[0] in LIGHT_ALTERNATES:
         for suffix in ('.glsl', '.alpha.glsl'):
@@ -2055,6 +3560,19 @@ def lower_game(src, stage):
     return src
 
 def lower_internal(src, name):
+    if name == "copy_7e3_unorm_ps":
+        include = '#include "copy_7e3_ps.hlsl"'
+        assert src.splitlines() == ['#define NG2_NX_7E3_UNORM', include]
+        src = src.replace(include, (ROOT/'src/gpu/shaders/copy_7e3_ps.hlsl').read_text())
+        name = "copy_7e3_ps"
+    if name in ("copy_7e3_ps", "copy_7e3_ms_ps"):
+        # Keep the rounding before averaging. A filtered sample would
+        # not have the input precision required by the fast path.
+        load = ("Round7e3(source.Load(texel, i))" if name == "copy_7e3_ms_ps" else
+                "Round7e3(g_Texture2DDescriptorHeap[g_PushConstants.TextureIndex].Load(int3(texel, 0)))")
+        assert src.count(load) == src.count('Round7e3(') == 1
+        assert src.count('#include "float7e3.hlsli"') == 1
+        src = "#define NG2_NX_FP16_7E3\n" + src
     if name == "present_single_ps":
         # Expand the shared body before translating its descriptor heaps.
         include = '#include "present_ps.hlsl"'
@@ -2116,54 +3634,393 @@ GREATER_NAMES = tuple(f'{p:016x}_ps' for p in GREATER_PIXELS)
 # Adjacent TU3 world-space quads share the texture and fog constants.
 # Pass each instance's original c20 to the pixel shader without interpolation.
 PARTICLE_VS = 'c28f5e6d180958a2_vs'
+STRIP_NO_FOG = ('192d3813b5783765_vs', GREATER_NAMES[2])
 PARTICLE_KEYS = {PARTICLE_VS: 0x21ace7f331147703, '3fbfe20cd1cca7f5_ps': 0x74ef6687ddbda201,
-                 '6f7368cce12b52a9_ps': 0x0e4d51ec0ae97d8b}
+                 '6f7368cce12b52a9_ps': 0x0e4d51ec0ae97d8b,
+                 STRIP_NO_FOG[0]: 0xa733d0f8150565ac, STRIP_NO_FOG[1]: 0xeaaf39e704273729}
+FADE_QUAD = 'fade_' + PARTICLE_VS
+FADE_BATCH = 'fade_batch_' + PARTICLE_VS
+FADE_STRIP = 'fade_' + STRIP_NO_FOG[0]
+FADE_VERTICES = {FADE_QUAD: PARTICLE_VS, FADE_BATCH: PARTICLE_VS, FADE_STRIP: STRIP_NO_FOG[0]}
+PARTICLE_SINGLE = {'unorm_' + ps: ps for ps in GREATER_NAMES[:2]}
+PARTICLE_BATCH = {'unorm_batch_' + ps: ps for ps in GREATER_NAMES[:2]}
+PARTICLE_UNORM = PARTICLE_SINGLE | PARTICLE_BATCH
+QUAD_COLOR, QUAD_TINT, QUAD_BATCH_COLOR, QUAD_BATCH_TINT = (
+    tag + PARTICLE_VS for tag in ('quad_color_', 'quad_tint_', 'quad_batch_color_', 'quad_batch_tint_'))
+QUAD_VERTICES = {QUAD_COLOR: FADE_QUAD, QUAD_TINT: None, QUAD_BATCH_COLOR: FADE_BATCH, QUAD_BATCH_TINT: PARTICLE_VS}
+STRIP_PLAIN, STRIP_FADE, STRIP_TINT = (tag + STRIP_NO_FOG[0] for tag in ('strip_plain_', 'strip_fade_', 'strip_tint_'))
+STRIP_VERTICES = {STRIP_PLAIN: STRIP_NO_FOG[0], STRIP_FADE: FADE_STRIP, STRIP_TINT: None}
+LIT_STRIP_VS = f'{LIT_STRIP_LAYOUT[0]:016x}_vs'
+LIT_STRIP = 'strip_lit_' + LIT_STRIP_VS
+BOUNDED_STRIP = 'strip_lights_' + LIT_STRIP_VS
+STRIP_STREAMS = (*STRIP_VERTICES, LIT_STRIP, BOUNDED_STRIP)
+PARTICLE_PROGRAMS = ({name: name for name in PARTICLE_KEYS} | FADE_VERTICES | PARTICLE_UNORM |
+                     dict.fromkeys(QUAD_VERTICES, PARTICLE_VS) | dict.fromkeys(STRIP_VERTICES, STRIP_NO_FOG[0]) |
+                     {LIT_STRIP: LIT_STRIP_VS, BOUNDED_STRIP: LIT_STRIP_VS})
+PARTICLE_INSTANCED = (PARTICLE_VS, FADE_BATCH, QUAD_BATCH_COLOR, QUAD_BATCH_TINT)
+PARTICLE_RAMPS = {
+    QUAD_COLOR: 0x53a1ef5b2d5f12cc, QUAD_TINT: 0x902a7a776591031d,
+    QUAD_BATCH_COLOR: 0x53a1ef5b2d5f12cc, QUAD_BATCH_TINT: 0x902a7a776591031d,
+    STRIP_FADE: 0xe02b40ea9c1c22e4, STRIP_TINT: 0x7ff566120a843d04,
+    BOUNDED_STRIP: 0xea3014923fdb0524,
+}
+RAMP_PARTICLES = {'ramp_' + key: key for key in PARTICLE_RAMPS}
+PARTICLE_PROGRAMS.update({key: PARTICLE_PROGRAMS[base] for key, base in RAMP_PARTICLES.items()})
+
+
+# These four TU3 programs use the same three consecutive fog blocks.
+# c255 supplies the zero in the disabled branch (x on the quad, y on
+# the strips). The guard covers the complete unmodified vertex body.
+FOG_VERTICES = {
+    PARTICLE_VS: PARTICLE_KEYS[PARTICLE_VS],
+    STRIP_NO_FOG[0]: PARTICLE_KEYS[STRIP_NO_FOG[0]],
+    '0cb02484ca8c4f77_vs': 0xa6e657eaff287b30,
+    '79a2268a4f83cd72_vs': 0xb622ed170da86e2a,
+}
+
+
+def particle_vertex(src, name):
+    assert source_key(src.split('void main(')[1]) == FOG_VERTICES[name]
+    src = scene_math(src)
+    enabled = 'if (((g_Booleans(0) & 2u) != 0) == true)'
+    split = '\t}\n\t' + enabled + '\n\t{\n'
+    start = src.index(enabled)
+    fog = src[start:]
+    assert fog.count(split) == 2 and fog.count('nxLengthSq3(r0.xzy)') == 1
+    fog = fog.replace(split, '')
+    zero = 'x' if name == PARTICLE_VS else 'y'
+    # Ordered -abs(x) > 0 is false even for NaN. Both paths still
+    # write all four fog components before the vertex outputs.
+    disabled = enabled.replace('true', 'false')
+    blank = f'r0.xyzw = -abs(r0.xxxx) > c255.{zero * 4};'
+    assert fog.count(blank) == fog.count(disabled) == 1
+    return src[:start] + fog.replace(disabled, 'else').replace(blank, 'r0.xyzw = 0.0;')
+
+
+def particle_alpha_first(body, fixed=False):
+    # All four programs sample once. The alpha chain reads no RGB result,
+    # and the remaining instructions have no derivatives or side effects.
+    # Keep the texture fetch and every mulz in their original precision.
+    key = source_key(body)
+    assert key in (PARTICLE_KEYS[GREATER_NAMES[0]], PARTICLE_KEYS[GREATER_NAMES[1]],
+                   PARTICLE_KEYS[STRIP_NO_FOG[1]], 0x5f8f42222bd2756a)
+    start = body.index('\tr0.xyzw = tfetch2D(')
+    test = body.index('\t[branch] if (g_SpecConstants()', start)
+    end = body.index('\tmemExport(eA,', test)
+    compare = body[test:end]
+    assert 'if (!alphaTestPasses(oC0.w)) discard;' in compare
+    if fixed:
+        compare = '\tif (!(oC0.w > g_AlphaThreshold)) discard;'
+    # The two fade programs write RGB immediately before the last alpha
+    # operation. The two fog programs compute all RGB after writing alpha.
+    if 'oC0.xyz = mulz(r0.yzw,' in body:
+        rgb = body.index('\toC0.xyz =', start)
+        alpha = body.index('\toC0.w =', rgb)
+        return body[:rgb] + body[alpha:test] + compare + '\n' + body[rgb:alpha] + body[end:]
+    rgb = body.index('\n', body.index('\toC0.w =', start)) + 1
+    return body[:rgb] + compare + '\n' + body[rgb:test] + body[end:]
+
+
+def particle_unorm(src, name):
+    ps = PARTICLE_UNORM[name]
+    if name in PARTICLE_BATCH:
+        code = particle_shader(src, ps)
+        color = 'iColor0'
+    else:
+        decl, body = src.split('void main(')
+        assert source_key(body) == PARTICLE_KEYS[ps]
+        assert 'case 4: return alpha > reference;' in decl and 'float reference = g_AlphaThreshold;' in decl
+        code = decl + 'void main(' + particle_alpha_first(body, fixed=True)
+        color = 'ColorParam'
+    # c20 is checked on the producer. RGB is normal or +0. The sampler
+    # returns nonnegative, finite colors, so a +0 factor still gives +0.
+    # Keep the Xenos zero guard for tiny texture samples.
+    fade = ps == GREATER_NAMES[0]
+    rgb = 'r0.yzw' if fade else 'r0.xyz'
+    product = f'mulz({rgb}, {color}.xyz)'
+    lhs = 'oC0.xyz' if fade else 'r0.xyz'
+    old = f'{lhs} = {product};'
+    assert code.count(old) == 1
+    code = code.replace(old, f'precise float3 nxTint = {rgb} * {color}.xyz;\n\t'
+                        f'{lhs} = select(abs({rgb}) < asfloat(0x00800000), (float3)0.0, nxTint);')
+    # 0 < c20.w <= 1, with a positive normal GREATER reference. A tiny
+    # input alpha stays tiny. The fade's second mulz still returns +0 in
+    # that case, so neither path can pass the comparison.
+    a, b = (color + '.w', 'r0.x') if fade else ('r0.w', color + '.w')
+    dst = 'ps' if fade else 'oC0.w'
+    old = f'{dst} = mulz({a}, {b});'
+    assert code.count(old) == 1
+    if fade:
+        # c20.w and the texture alpha are both nonnegative. Test the
+        # magnitude of the fog input first so Maxwell can combine both
+        # comparisons into predicates without an intermediate integer.
+        # Keep the negative product and subsequent addition separate.
+        fog = 'oC0.w = mulz(-r0.x, r1.w) + r0.x;'
+        assert code.count(fog) == 1 and old + '\n\tr0.x = ps;\n\t' + fog in code
+        code = code.replace(fog, 'precise float nxFalloff = select(or(abs(r1.w) < asfloat(0x00800000), '
+                            'r0.x < asfloat(0x00800000)), 0.0, -r0.x * r1.w);\n\t'
+                            'oC0.w = nxFalloff + r0.x;')
+    return code.replace(old, f'precise float nxOpacity = {a} * {b};\n\t{dst} = nxOpacity;')
+
+
+def particle_quad(src, name):
+    parent = QUAD_VERTICES[name]
+    code = particle_shader(src, parent) if parent else particle_vertex(src, PARTICLE_VS)
+    # The CPU checks the implicit 0..3 index range and the complete
+    # 32-byte endian-2 record. The original .yx cancels the half-word
+    # exchange, leaving a byte swap within each half. Hardware fetches
+    # the two words from the same guest range at execution time.
+    fetch = ('\tvfetchIndex = r0.x;\n'
+             '\tr1.zw = vfetchRaw(vfetchIndex, 95, 2, 0, 31, false, true, 0, false).yx;\n'
+             '\tr1.xy = vfetchRaw(vfetchIndex, 95, 2, 1, 31, false, true, 0, false).yx;')
+    assert code.count(fetch) == 1 and code.count('float4(iVertexId, 0.0, 0.0, 0.0)') == 1
+    vertex = 'in uint iVertexId : SV_VertexID,'
+    assert code.count(vertex) == 1 and code.count('iVertexId') == 2
+    code = code.replace(vertex, vertex + '\n    [[vk::location(0)]] in uint2 packedQuad : TEXCOORD0,')
+    swap = 'nxFetchSwap' if 'cbuffer Shared {' in code else 'memExportSwap32'
+    return code.replace(fetch, f'''	uint nxPos = {swap}(packedQuad.x, 1u);
+	uint nxUv = {swap}(packedQuad.y, 1u);
+	r1.zw = f16tof32(uint2(nxPos, nxPos >> 16));
+	r1.xy = f16tof32(uint2(nxUv, nxUv >> 16));''')
+
+
+STRIP_DOT = """
+precise float nxStripDot(float3 a, float3 b) {
+    precise float3 v = nxNonzero(a, b);
+    return 0.0 + v.x + v.y + v.z;
+}
+"""
+
+
+def strip_light_products(body, bounded):
+    # The transformed strip normal is arbitrary. At each color product
+    # max(dot, +0) survives the Xenos tiny test iff dot >= 2^-126.
+    # Keep the clamped register for later users and select positive zero
+    # after multiplication, including for signed or unordered colors.
+    assert body.count('float4 c255 = asfloat(uint4(0x3F800000, 0x0, 0x0, 0x0));') == 1
+    tiny = 'asfloat(0x00800000)'
+    for i, c in enumerate('zyx'):
+        scalar = f'r1.{c}'
+        color = f'DirLightCol({i}).xyz'
+        op = 'nxColor' if bounded else 'mulz'
+        clamp = f'{scalar} = max({scalar}, c255.y);'
+        old = clamp + f'\n\t\tr5.xyz = {op}(r1.{c*3}, {color}) + r5.xyz;'
+        assert body.count(old) == 1
+        product = f'nxPositive * {color}'
+        if bounded:
+            rgb = f'select(nxPositive >= {tiny}, {product}, (float3)0.0)'
+        else:
+            rgb = f'select(or(abs({color}) < {tiny}, !(nxPositive >= {tiny})), (float3)0.0, {product})'
+        body = body.replace(old, f'{{ precise float nxPositive = {scalar}; {clamp}\n\t\tr5.xyz = {rgb} + r5.xyz; }}')
+
+    # Point attenuation can still produce tiny RGB in the bounded path.
+    start = 'vectorResult.w = max(r0.w, c255.y);'
+    end = 'r5.xyz = mulz(r1.zyx, r0.www) + r5.xyz;'
+    assert body.count(start) == body.count(end) == 4
+    body = body.replace(start, 'precise float nxScale = r0.w; ' + start)
+    body = body.replace(end, f'r5.xyz = select(or(abs(r1.zyx) < {tiny}, !(nxScale >= {tiny})), '
+                             '(float3)0.0, r1.zyx * nxScale) + r5.xyz;')
+    body, n = re.subn(r'max\((r\d+\.[xyzw]), c255\.y\)', r'select(\1 > 0.0, \1, 0.0)', body)
+    assert n == 8
+    return body
+
+
+def particle_lit_strip(src, bounded=False):
+    # This exact lit strip has three directional lights, four point
+    # lights, fog and no scroll. Radii, directions and colors stay live.
+    assert source_key(src.split('void main(')[1]) == 0xf043841b351864f8
+    check_raw_fetch(src, LIT_STRIP_VS, 0x80000000)
+    decl, body = scene_math(src).split('void main(')
+    bits = re.findall(r'g_Booleans\(0\) & (\d+)u', body)
+    assert len(bits) == body.count('g_Booleans(') and sum(set(map(int, bits))) == 0x1fe6
+    decl += DIRECTIONAL_HELPERS.split('precise float nxDot(')[0]
+    body = point_directions(body, LIT_STRIP_LAYOUT[0], False)
+    if bounded:
+        # The lit strip uses the same c96..107 layout as skinned meshes.
+        # Its flags select the full attenuation curve for all four lights.
+        for index, name in ((71, 'DirLightVec'), (75, 'DirLightCol'), (96, 'PointLightPos'), (100, 'PointLightCol'), (104, 'PointLightAtt')):
+            limit = 256 - index
+            offset = f'({index} + min(INDEX, {limit-1}))'
+            reg = (f'regs[{offset}]' if 'cbuffer Registers {' in decl else
+                   f'vk::RawBufferLoad<float4>(g_PushConstants.VertexShaderConstants + {offset} * 16, 0x10)')
+            assert decl.count(f'#define {name}(INDEX) select((INDEX) < {limit}, {reg}, 0.0)') == 1
+        decl += POINT_HELPERS + BOUNDED_DIRECTION + BOUNDED_DOT + STRIP_DOT
+        decl += DIRECTIONAL_HELPERS[DIRECTIONAL_HELPERS.index('precise float nxDot('):]
+        # A tiny direction W contributes +0 before the ZXY sum. Retain
+        # the order and both guest predicates, including unordered inputs.
+        for i in range(3):
+            old = f'dotz(r3.wzxy, -DirLightVec({i}).wzxy)'
+            assert body.count(old) == 1
+            body = body.replace(old, f'nxStripDot(r3.zxy, -DirLightVec({i}).zxy)')
+            col = rf'mulz\((r1\.[xyz]{{3}}, DirLightCol\({i}\)\.xyz)\)'
+            body, n = re.subn(col, r'nxColor(\1)', body)
+            assert n == 1
+        body = bounded_points(body, LIT_STRIP_LAYOUT[0], True)
+    body = strip_light_products(body, bounded)
+    body = body.replace('g_Booleans(0)', f'0x{LIT_STRIP_LAYOUT[2]:x}u')
+    shader = decl + PACKED_NORMAL + 'void main(' + geometry_stream(decl, body, LIT_STRIP_LAYOUT)
+    return fog_selection(shader, LIT_STRIP_LAYOUT[0])
+
+
+def particle_row(decl, i):
+    index = f'{48+i}u + 7u * iInstanceId'
+    if 'cbuffer Shared {' in decl:
+        return f'regs[{index}]'
+    return f'vk::RawBufferLoad<float4>(g_PushConstants.VertexShaderConstants + 16u * ({index}), 16)'
+
+
+def quad_transform(decl, body, batch):
+    # A half converted to binary32 is zero or has magnitude at least
+    # 2^-24, or is non-finite. Only zero needs the Xenos tiny-input
+    # mask. QuadTransform checks all live factors except c21.y.
+    world = ('WorldMtx(0)', 'WorldMtx(1)')
+    projection = ('WorldViewProj(0)', 'WorldViewProj(1)')
+    if batch:
+        world = tuple(particle_row(decl, i) for i in (0, 1))
+        projection = tuple(particle_row(decl, i) for i in (3, 4))
+    start = 'r1.zw = f16tof32(uint2(nxPos, nxPos >> 16));'
+    assert body.count(start) == 1
+    region = body.split(start)[1].split(' + r0.zyx;', 1)[0]
+    assert 'r1.xy = f16tof32(uint2(nxUv, nxUv >> 16));' in region
+    assert not re.search(r'\br1(?:\.[xyzw]*[zw][xyzw]*)?\s*=(?!=)', region)
+    for v, row, swizzle in (('www', world[1], 'xyz'), ('wwww', projection[1], 'xyzw'),
+                            ('zzzz', projection[0], 'xyzw'), ('zzz', world[0], 'zyx')):
+        source = f'mulz(r1.{v}, {row}.{swizzle})'
+        assert body.count(source) == region.count(source) == 1
+        mask = f'r1.{v[0]} == 0.0'
+        if row == projection[0]:
+            mask = f'or({mask}, bool4(false, abs({row}.y) < asfloat(0x00800000), false, false))'
+        body = body.replace(source, f'select({mask}, 0.0, r1.{v} * {row}.{swizzle})')
+    return body
+
+
+def particle_ramp(shader, name):
+    # Keep the original distance and the dynamic enable/scroll bits. Lit
+    # strips have already folded the flag in all three fog blocks.
+    decl, body = shader.split('void main(')
+    check_fog_registers(decl)
+    start, = re.finditer(r'vectorResult\.[zw] = -FogNearMiddleFar\.w \+ c255\.[xy];', body)
+    end, = re.finditer(r'r0\.xyz = mulz\(r[23]\.xyz, r0\.xxx\) \+ r[12]\.xyz;', body[start.start():])
+    lo, hi = start.start(), start.start() + end.end()
+    assert source_key(body[lo:hi]) == PARTICLE_RAMPS[name], name
+    body = body[:lo] + fog_ramps('r0.x', 'r0') + body[hi:]
+    if name in QUAD_VERTICES:
+        body = quad_transform(decl, body, name in PARTICLE_INSTANCED)
+        # GeometryDraw::particleFog requires bit 1 on every member of
+        # this batch. The distance, both ramps and the fade remain live.
+        enabled = 'if (((g_Booleans(0) & 2u) != 0) == true)\n\t{'
+        disabled = '\n\telse\n\t{\n\t\tr0.xyzw = 0.0;\n\t}'
+        assert body.count(enabled) == body.count(disabled) == 1
+        assert body.index(enabled) < body.index('precise float nxD') < body.index(disabled)
+        body = body.replace(enabled, '{').replace(disabled, '')
+    return decl + 'void main(' + body
 
 
 def particle_shader(src, name):
+    if name in RAMP_PARTICLES:
+        parent = RAMP_PARTICLES[name]
+        return particle_ramp(particle_shader(src, parent), parent)
+    if name in (LIT_STRIP, BOUNDED_STRIP):
+        return particle_lit_strip(src, name == BOUNDED_STRIP)
+    if name in STRIP_VERTICES:
+        parent = STRIP_VERTICES[name]
+        vs = STRIP_NO_FOG[0]
+        assert int(vs[:16], 16) == STRIP_LAYOUT[0]
+        code = particle_shader(src, parent) if parent else particle_vertex(src, vs)
+        check_raw_fetch(code, name, 0x80000000)
+        decl, main = code.split('void main(')
+        # Only position is needed for the world, projection and fog
+        # blocks. Decode color and UV just before the outputs. r1 is
+        # overwritten by the projection, r3 and r4 are not read there.
+        color, uv, tint = re.findall(r'^\t(?:r1.xyzw = vfetchRaw|r3.xy = vfetchRaw|r4.xyzw = mulz\(r1.xyzw).*\n',
+                                     main, re.M)
+        scroll = ('\tif (((g_Booleans(0) & 4u) != 0) == true)\n\t{\n'
+                  '\t\tr3.xy = r3.xy + Scroll0.yx;\n\t}\n')
+        assert main.count(scroll) == 1 and main.count(color + uv + tint) == 1
+        main = main.replace(color + uv + tint, '').replace(scroll, '')
+        pos = main.index('\toPos.xyzw = max(r5.xyzw')
+        main = main[:pos] + color + tint + uv + scroll + main[pos:]
+        shader = decl + 'void main(' + geometry_stream(decl, main, STRIP_LAYOUT)
+        return fog_selection(shader, STRIP_LAYOUT[0]) if name == STRIP_TINT else shader
+    if name in QUAD_VERTICES:
+        shader = particle_quad(src, name)
+        return fog_selection(shader, int(PARTICLE_VS[:16], 16)) if name in (QUAD_TINT, QUAD_BATCH_TINT) else shader
+    if name in PARTICLE_UNORM:
+        return particle_unorm(src, name)
+    if name in FADE_VERTICES:
+        # These two TU3 fragment programs read only COLOR1.w. Keep the
+        # full distance/opacity calculation, including the dynamic fog bit.
+        vs = FADE_VERTICES[name]
+        code = particle_shader(src, vs) if name == FADE_BATCH else particle_vertex(src, vs)
+        out = 'oColor1.xyzw = max(r0.xyzw, r0.xyzw);'
+        assert code.count(out) == code.count('oColor1 = 0.0;') == 1
+        return code.replace(out, 'oColor1.w = max(r0.w, r0.w);')
     decl, body = src.split('void main(')
     assert source_key(body) == PARTICLE_KEYS[name]
+    if name == STRIP_NO_FOG[0]:
+        # Only selected when this draw has the TU3 FogFlg bit clear.
+        # Scroll and both texture and vertex colors remain dynamic.
+        code = particle_vertex(src, name)
+        assert code.count('g_Booleans(0) & 2u') == 1
+        assert code.count('oColor1 = 0.0;') == 1
+        out = 'oColor1.xyzw = max(r0.xyzw, r0.xyzw);'
+        assert code.count(out) == 1
+        return code.replace('g_Booleans(0) & 2u', '0u').replace(out, '')
+    if name == STRIP_NO_FOG[1]:
+        # The paired vertex program emits +0 in COLOR1.w. Xenos mulz
+        # therefore returns +0 even for a NaN first operand.
+        assert 'case 4: return alpha > reference;' in decl and 'float reference = g_AlphaThreshold;' in decl
+        fade = 'oC0.w = mulz(-r0.x, r2.w) + r0.x;'
+        assert body.count(fade) == 1
+        # DXC folds +0 away. An underflowing product can be -0 even if
+        # neither input was tiny. Reproduce the sign of the original sum.
+        body = particle_alpha_first(body, fixed=True).replace(
+            fade, 'oC0.w = (asuint(r0.x) == 0x80000000u) ? 0.0 : r0.x;')
+        return decl + 'void main(' + body
     if name == PARTICLE_VS:
+        decl, body = particle_vertex(src, name).split('void main(')
         # Vertex c48..159 hold up to 16 sets of two three-row
         # transforms and one color. Camera and fog stay at c16, c43..46.
         assert 'float4 WorldMtx[4] : packoffset(c0);' in decl
         assert 'float4 WorldViewProj[4] : packoffset(c21);' in decl
-        uniform = 'cbuffer Shared {' in decl
-        def row(i):
-            index = f'{48+i}u + 7u * iInstanceId'
-            if uniform:
-                return f'regs[{index}]'
-            return f'vk::RawBufferLoad<float4>(g_PushConstants.VertexShaderConstants + 16u * ({index}), 16)'
         for base, matrix in ((0, 'WorldMtx'), (3, 'WorldViewProj')):
             for i, slot in enumerate((0, 1, 3)):
-                body = body.replace(f'{matrix}({slot})', row(base+i))
+                body = body.replace(f'{matrix}({slot})', particle_row(decl, base+i))
             assert matrix not in body
         body = body.replace('in uint iVertexId : SV_VertexID,',
                             'in uint iVertexId : SV_VertexID,\n\tin uint iInstanceId : SV_InstanceID,')
         body = body.replace('precise out float4 oColor0 : COLOR0,',
                             'nointerpolation out float4 oColor0 : COLOR0,')
-        body = body.replace('oColor0 = 0.0;', 'oColor0 = ' + row(6) + ';')
+        body = body.replace('oColor0 = 0.0;', 'oColor0 = ' + particle_row(decl, 6) + ';')
         assert body.count('iInstanceId') == 8 and 'nointerpolation out' in body
     else:
         assert 'float4 ColorParam : packoffset(c20);' in decl
+        # Instanced quads use only GREATER. The threshold stays dynamic.
+        assert 'case 4: return alpha > reference;' in decl and 'float reference = g_AlphaThreshold;' in decl
+        body = particle_alpha_first(body, fixed=True)
         body = body.replace('in float4 iColor0 : COLOR0,', 'nointerpolation in float4 iColor0 : COLOR0,')
         assert 'nointerpolation in' in body and body.count('iColor0') == 1
         body = body.replace('ColorParam.', 'iColor0.')
         assert 'ColorParam' not in body and body.count('iColor0') == 3
-        # This pair is built only for single-sample GREATER. The
-        # threshold remains a dynamic word in the shared uniform.
-        assert 'case 4: return alpha > reference;' in decl and 'float reference = g_AlphaThreshold;' in decl
-        test = body[body.index('[branch] if (g_SpecConstants()'):body.index('memExport(eA,')]
-        assert 'if (!alphaTestPasses(oC0.w)) discard;' in test
-        body = body.replace(test, 'if (!(oC0.w > g_AlphaThreshold)) discard;\n\t')
     return decl + 'void main(' + body
 
 
 def particle_table(lines, symbols):
-    assert len(symbols) == len(PARTICLE_KEYS) == 3
+    assert len(symbols) == len(PARTICLE_PROGRAMS) == 28
+    assert tuple(PARTICLE_PROGRAMS)[3:8] == STRIP_NO_FOG + (FADE_QUAD, FADE_BATCH, FADE_STRIP)
+    assert tuple(PARTICLE_PROGRAMS.values())[8:12] == tuple(PARTICLE_KEYS)[1:3] * 2
+    assert tuple(PARTICLE_PROGRAMS)[12:16] == (QUAD_COLOR, QUAD_TINT, QUAD_BATCH_COLOR, QUAD_BATCH_TINT)
+    assert tuple(PARTICLE_PROGRAMS)[16:21] == (STRIP_PLAIN, STRIP_FADE, STRIP_TINT, LIT_STRIP, BOUNDED_STRIP)
+    assert tuple(RAMP_PARTICLES.values()) == tuple(PARTICLE_PROGRAMS)[12:16] + (STRIP_FADE, STRIP_TINT, BOUNDED_STRIP)
+    assert tuple(PARTICLE_PROGRAMS)[21:] == tuple(RAMP_PARTICLES)
     lines.append('#include "packaging/switch/native_bank.h"')
     for field, name in zip(('world', 'color', 'tint'), PARTICLE_KEYS):
         lines.append(f'static_assert(ng2::nx::ColorRegister::{field} == 0x{name[:16]}ULL);')
+    lines.append('#include "packaging/switch/material_pixel.h"')
+    vs, ps, flags, _ = LIT_STRIP_LAYOUT
+    lines.append(f'static_assert(ng2::nx::AlphaGreater::litStrip(0x{vs:016x}ULL, 0x{ps:016x}ULL));')
+    lines.append(f'static_assert(ng2::nx::AlphaGreater::litFlags(0x{flags:x}u));')
+    lines.append(f'static_assert(ng2::nx::AlphaGreater::stripPair(0x{STRIP_NO_FOG[0][:16]}ULL, 0x{STRIP_NO_FOG[1][:16]}ULL));')
     lines.append('extern const ng2::nx::InstanceProgram g_ng2Particles[] = {')
     for symbol, size in symbols:
         lines.append(f'  {{{symbol}, {size}}},')
@@ -2171,30 +4028,49 @@ def particle_table(lines, symbols):
 
 
 def check_particle_blob(name, raw):
-    assert name in PARTICLE_KEYS
-    vs = name == PARTICLE_VS
-    path = OUT/'nx'/('particle_' + name)
+    assert name in PARTICLE_PROGRAMS
+    program = name
+    name = RAMP_PARTICLES.get(name, name)
+    vs = name.endswith('_vs')
+    strip = name in STRIP_NO_FOG or name == STRIP_PLAIN
+    stream = name in STRIP_STREAMS
+    quad = name in QUAD_VERTICES
+    path = OUT/'nx'/('particle_' + program)
     magic, stage, size, code_size = struct.unpack_from('<4I', raw)
     assert magic == 0x334b4442 and stage == (0 if vs else 4) and len(raw) == 16 + size + code_size
     assert raw[16+size:20+size] == b'DKSH' and raw[16+size:] == path.with_suffix('.dksh').read_bytes()
     text = raw[16:16+size].decode()
     assert text == path.with_suffix('.glsl').read_text()
-    src = (OUT/'hlsl'/(name + '.hlsl')).read_text()
-    assert path.with_suffix('.hlsl').read_text() == particle_shader(lower_game(src, name[-2:]), name)
-    expected = 'ubo=5 ssbo=8000 tex=0 texb=' if vs else 'ubo=4 ssbo=0 tex=1 texb=0:0:512'
-    assert text.splitlines()[1] == '// banjo-dk ' + expected + ' vin='
+    src = (OUT/'hlsl'/(PARTICLE_PROGRAMS[name] + '.hlsl')).read_text()
+    assert path.with_suffix('.hlsl').read_text() == particle_shader(lower_game(src, name[-2:]), program)
+    slot = 6 if name in PARTICLE_SINGLE else 4
+    expected = 'ubo=5 ssbo=8000 tex=0 texb=' if vs else f'ubo={slot} ssbo=0 tex=1 texb=0:0:512'
+    if stream or quad:
+        expected = 'ubo=5 ssbo=0 tex=0 texb='
+        if quad:
+            assert 'layout(location = 0) in uvec2 ' in text and 'layout(location = 1) in ' not in text
+        else:
+            assert 'layout(location = 0) in uvec4 ' in text and 'layout(location = 1) in uint ' in text
+        assert 'Guest' not in text
+    assert text.splitlines()[1] == '// banjo-dk ' + expected + ' vin=' + ('0,1' if stream else '0' if quad else '')
     assert 'SPIRV_CROSS_CONSTANT_ID' not in text and 'BaseInstance' not in text
     qualifier = 'out' if vs else 'in'
-    assert text.count('flat ') == 1
-    assert f'layout(location = 8) flat {qualifier} vec4 {qualifier}_var_COLOR0;' in text
+    instanced = name in PARTICLE_INSTANCED if vs else not strip and name not in PARTICLE_SINGLE
+    assert text.count('flat ') == int(instanced)
+    flat = 'flat ' if instanced else ''
+    if instanced or strip or stream or name == FADE_STRIP:
+        assert f'layout(location = 8) {flat}{qualifier} vec4 {qualifier}_var_COLOR0;' in text
     locations = re.findall(rf'layout\(location = (\d+)\) (?:flat )?{qualifier} vec4 ', text)
-    assert locations == ['0', '8', '9']
-    check_shared_reads(text, name, fetch=vs)
+    expected = ['0', '9'] if name in (FADE_QUAD, QUAD_COLOR, QUAD_TINT) or name in PARTICLE_SINGLE else ['0', '8', '9']
+    assert locations == (['0', '8'] if strip else expected)
+    check_shared_reads(text, name, fetch=vs and not (stream or quad))
     if vs:
-        assert '7u * uint(gl_InstanceID)' in text and 'Shared.sc[91u].xy' in text
+        assert ('Shared.sc[91u].xy' in text) == (not (stream or quad))
+        assert ('7u * uint(gl_InstanceID)' in text) == instanced
     else:
         assert text.count('discard;') == 1 and '> uintBitsToFloat(Shared.sc[42].y)' in text
-        assert 'Registers.regs' not in text and text.count('uniform sampler2D ') == 1
+        assert ('Registers.regs' in text) == (name in PARTICLE_SINGLE)
+        assert text.count('uniform sampler2D ') == 1
 
 
 def greater_pixel(src):
@@ -2204,6 +4080,8 @@ def greater_pixel(src):
     assert src.count("case 4: return alpha > reference;") == 1
     assert src.count("float reference = g_AlphaThreshold;") == 1
     assert 'vk::constant_id(1)' not in src
+    decl, body = src.split('void main(')
+    src = decl + 'void main(' + particle_alpha_first(body)
     guarded = "[[vk::constant_id(1)]] const uint nxAlphaGreater = 0;\n" + signature
     return src.replace(signature, guarded).replace(
         load, "    if (nxAlphaGreater != 0u) return alpha > g_AlphaThreshold;\n" + load)
@@ -2220,8 +4098,8 @@ def alpha_source(text, greater=False):
     return text.replace('\n', '\n' + defines, 1)
 
 def check_inputs(text, name):
-    if name.startswith('particle_'):
-        assert name[9:] in PARTICLE_KEYS and name[9:] != PARTICLE_VS
+    if name.startswith('particle_') and name[9:] not in STRIP_NO_FOG and name[9:] not in PARTICLE_SINGLE:
+        assert name[9:] in (*GREATER_NAMES[:2], *PARTICLE_BATCH)
         line = 'layout(location = 8) flat in vec4 in_var_COLOR0;'
         assert text.count(line) == 1
         text = text.replace(line, line.replace('flat ', ''))
@@ -2277,6 +4155,50 @@ def source_key(source):
         key = ((key ^ byte) * 0x100000001b3) & 0xffffffffffffffff
     return key
 
+def prepare_uam():
+    # Use the same GM107 scheduling and barrier fixes as the runtime.
+    source = ROOT / 'out/nx/ref/Lazarus/app/thirdparty/uam'
+    build = ROOT / 'out/nx/uam-host'
+    subprocess.run(['cmake', '-S', source, '-B', build, '-G', 'Ninja',
+                    '-DCMAKE_BUILD_TYPE=Release', '-DWWHD_UAM_TEST=ON'], check=True)
+    subprocess.run(['cmake', '--build', build, '-j', os.getenv('JOBS', '3'),
+                    '--target', 'uam_tool', 'uam_dksh_test'], check=True)
+
+
+def emit_dksh(kind, source):
+    run(ROOT / 'out/nx/uam-host/uam', '-s', kind, '-o', source.with_suffix('.dksh'), source)
+    if __name__ == '__main__':
+        generated.append(source)
+
+
+def verify_dksh_group(programs):
+    # Only check files emitted in this build. The resident compiler's
+    # test driver handles vertex and fragment programs.
+    build = ROOT / 'out/nx/uam-host'
+    with tempfile.TemporaryDirectory() as tmp:
+        for source in programs:
+            if source.stem.endswith('_gs'):
+                binary = Path(tmp) / source.with_suffix('.dksh').name
+                run(build / 'uam', '-s', 'geom', '-o', binary, source)
+                if binary.read_bytes() != source.with_suffix('.dksh').read_bytes():
+                    raise ValueError(f'Geometry program did not reproduce: {source.name}')
+            else:
+                (Path(tmp) / source.name).symlink_to(source.resolve())
+        subprocess.run([build / 'uam_dksh_test', tmp, OUT / 'nx'], check=True)
+
+
+def verify_dksh(programs):
+    # Isolate each resident frontend in its own process, with the same
+    # parallelism as the translator. Sort independently of completion order.
+    files = sorted(programs)
+    groups = min(len(files), max(1, int(os.getenv('JOBS', '3'))))
+    if not groups:
+        raise ValueError('No DKSH programs were generated')
+    with futures.ThreadPoolExecutor(max_workers=groups) as pool:
+        list(pool.map(verify_dksh_group, (files[i::groups] for i in range(groups))))
+    print(f'Verified {len(files)} DKSH programs', flush=True)
+
+
 def run(*args):
     r = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90)
     if r.returncode:
@@ -2305,9 +4227,15 @@ def instance_lights(src):
     assert all(bits & 0x1e0 == 0x1e0 for bits in INSTANCE_BITS)
     # The CPU validates finite, normal direction components. A tiny
     # component can be zeroed once before multiplying by each light.
-    # A change in zero sign cannot escape nxColor (diffuse) or abs
-    # (specular). Keep the xyz reduction, specular +0 and all four
-    # color additions in guest order.
+    # Positive light colors let max(dot, 0) and the following tiny
+    # test share one ordered comparison. The exact boundary survives,
+    # NaN becomes zero, and multiplying +0 by a positive lane gives +0.
+    # Keep the xyz reduction and all four color additions in order.
+    # Specular has a zero fourth term. Omit its final +0 before the
+    # ordered test. The checked positive exponent sends a zero base to
+    # +0. Combine that gate with the test on the nonnegative power.
+    # Both zero signs, negatives and NaNs select +0. Take abs before
+    # log2 and keep even positive subnormals as inputs to the power.
     start = src.index('ps = 0.0;', src.index('r8.xyz = nxColor(r0.xxx, AmbientLightP2.xyz)'))
     end = src.index('\tif ((', src.index('r8.xyz = nxColor(r0.xxx, DirLightCol(3).xyz)'))
     begin = src.index('\tif ((', src.index('r0.yzw = mulz(r2.yyy, r1.yzx) + -r0.xyz;'))
@@ -2319,24 +4247,88 @@ def instance_lights(src):
     spec = '\tprecise float3 nxRef = select(abs(r0.wyz) < asfloat(0x00800000), (float3)0.0, r0.wyz);\n'
     for i in range(4):
         diffuse += f"""    precise float3 nxDn{i} = nxNrm * -DirLightVec({i}).zxy;
-    precise float nxD{i} = max(nxDn{i}.x + nxDn{i}.y + nxDn{i}.z, 0.0);
-    r8.xyz = nxColor(nxD{i}.xxx, DirLightCol({i}).xyz) + r8.xyz;
+    precise float nxD{i} = nxDn{i}.x + nxDn{i}.y + nxDn{i}.z;
+    r8.xyz = (select(nxD{i} >= asfloat(0x00800000), nxD{i}, 0.0) * DirLightCol({i}).xyz) + r8.xyz;
 """
         acc = ' + r2.xyz' if i else ''
         spec += f"""    precise float3 nxSn{i} = nxRef * -DirLightVec({i}).zxy;
-    precise float nxS{i} = max(nxSn{i}.x + nxSn{i}.y + nxSn{i}.z + 0.0, 0.0);
-    precise float nxL{i} = clamp(log2(abs(nxS{i})), FLT_MIN, FLT_MAX);
-    precise float nxPow{i} = exp2(select(abs(nxL{i}) < asfloat(0x00800000), 0.0, SpeqObjCol.w * nxL{i}));
-    r2.xyz = nxColor(nxPow{i}.xxx, DirLightCol({i}).xyz){acc};
+    precise float nxSum{i} = nxSn{i}.x + nxSn{i}.y + nxSn{i}.z;
+    precise float nxL{i} = log2(abs(nxSum{i}));
+    precise float nxPow{i} = exp2(SpeqObjCol.w * nxL{i});
+    r2.xyz = (select(and(nxSum{i} > 0.0, nxPow{i} >= asfloat(0x00800000)), nxPow{i}, 0.0) * DirLightCol({i}).xyz){acc};
 """
-    return src[:start] + positive_rgb(diffuse) + src[end:begin] + positive_rgb(spec) + src[finish:]
+    # The four fingerprinted point blocks read r1.xyz unchanged. Their
+    # normalized vectors are consumed only inside the ordered radius
+    # test. There the squared distance is finite, and the clamped
+    # reciprocal square root is positive and normal even at zero.
+    # Each direction component is finite (a delta above one already
+    # contributes at least one to the squared length). Reuse nxNrm for
+    # the second operand. The final intensity mulz masks either zero.
+    fog = src.index('\tif (((2u) != 0) == false)', end, begin)
+    points = src[end:fog]
+    assert not re.search(r'\br1(?:\.[xyzw]+)?\s*=(?!=)', points)
+    for delta, scale, light, count in (('r4', 'xxx', 'r0', 1), ('r2', 'www', 'r2', 3)):
+        product = f'mulz({delta}.xyz, r0.{scale})'
+        dot = f'dotz({light}.zxy, r1.xyz)'
+        assert points.count(product) == points.count(dot) == count
+        points = points.replace(product, f'nxNonzero({delta}.xyz, r0.{scale})')
+        points = points.replace(dot, f'nxDot({light}.zxy, nxNrm)')
+    # Each point dot feeds only the masked color product. Combine its
+    # clamp with that mask, preserving the per-channel tiny test on RGB.
+    # The bounded variant can also select the intensity before multiplying.
+    for lane, count in (('x', 1), ('z', 3)):
+        clamp = f'vectorResult.x = max(r0.{lane}, c255.x);'
+        assert points.count(clamp) == count
+        points = points.replace(clamp, f'vectorResult.x = r0.{lane};')
+    assert points.count('mulz(r0.wzy, r0.xxx)') == 4
+    points = points.replace('mulz(r0.wzy, r0.xxx)', INSTANCE_POINT_RGB)
+    # The four direction temporaries are dead outside their own radius
+    # gates. Leave the distance, strict comparison and light sum in place.
+    for i in range(4):
+        pos = points.index(f'= PointLightPos({i}).w >')
+        first = points.index('\n', pos) + 1
+        last = points.index('\n', points.index('\n\t\t{', first) + 2)
+        inverse, flag, scale, product, gate, state, direction, test, brace = points[first:last].splitlines()
+        sq = 'r0.x' if i else 'r2.x'
+        assert inverse.strip() == f'ps = clamp(rsqrt(abs({sq})), FLT_MIN, FLT_MAX);'
+        inverse = f'\t\tps = {point_inverse(sq)};'
+        assert 'vectorResult.xyz = nxNonzero(' in product
+        assert 'p0 =' in gate and 'if (p0)' in test
+        guarded = ['\t' + v for v in (inverse, scale, product, direction)]
+        block = '\n'.join([flag, gate, state, test, brace] + guarded)
+        points = points[:first] + block + points[last:]
+    # Identity hemisphere: mulz(n,1) followed by two additions of zero
+    # is consumed by nxColor, which already clears tiny n and both zeros.
+    head = src[:start]
+    ambient = 'nxColor(r0.xxx, AmbientLightP2.xyz)'
+    setup = head[head.index('ps = 0.0;', head.index('nxProject(r5.zzzz,')):]
+    assert setup.startswith('ps = 0.0;\n\tr5.y = vectorResult.y;\n\tr0.x = ps;\n\t'
+                            'r0.x = mulz(r1.z, 1.0) + r0.x;\n\t')
+    assert setup.count('r0.x =') == 3 and 'r0.x = 0.0 + r0.x;\n\tr8.xyz = ' + ambient in setup
+    assert not re.search(r'\br1(?:\.[xyzw]*z[xyzw]*)?\s*=(?!=)', setup)
+    head = head.replace(ambient, 'nxColor(r1.zzz, AmbientLightP2.xyz)')
+
+    # The initial translation is mulz(1,c32), so a zero lane is +0.
+    # With a normal c31 the sign of a masked product is immaterial
+    # in this first add. Later projection sums keep their lane masks.
+    project = 'nxProject(r5.zzzz, ViewProj(2).xyzw)'
+    assert head.count('r0.xyzw = mulz(r7.wwww, ViewProj(3).xyzw);\n\tr2.xyzw = ' + project + ' + r0.xyzw;') == 1
+    head = head.replace(project, '(select(abs(r5.z) < asfloat(0x00800000), 0.0, r5.z) * ViewProj(2).xyzw)')
+
+    # The fingerprinted view dot is d + mulz(d, 1). If d is tiny it
+    # stays tiny. Check d before doubling, and keep the normal mask.
+    eye = src[fog:begin]
+    old = 'mulz(r2.yyy, r1.yzx)'
+    assert eye.count(old) == 1
+    eye = eye.replace(old, 'select(or(abs(r0.www) < asfloat(0x00800000), '
+                      'abs(r1.yzx) < asfloat(0x00800000)), (float3)0.0, (r0.www + r0.www) * r1.yzx)')
+    return head + diffuse + points + eye + spec + src[finish:]
 
 
 def instance_transform(src):
     # Same 3x4 rows and (w,z,x,y) accumulation. The control word is
-    # written with the late matrix snapshot. Keep the guest path when
-    # the mesh or any matrix with the same low five ID bits fails its
-    # operand check. Reuse the bit already computed for the clip test.
+    # written with the late matrix snapshot. Reuse the clip word index
+    # and bit. The second lane validates this exact matrix after packing.
     marker = 'r1.y = dotz(r0.wzxy, r5.wzxy);'
     end = 'vectorResult.y = dotz(r7.wzxy, r4.wzxy);'
     start = src.index(marker)
@@ -2354,9 +4346,12 @@ def instance_transform(src):
     steps = block.split('\n\t')
     fallback = '\n\t\t'.join(steps[i] for i in (0,1,2,3,5,7))
     tail = '\n\t' + steps[4] + '\n\t' + steps[6]
-    load = ('sc[111].y' if 'cbuffer Shared {' in src else
-            'vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 1780u)')
-    body = '''[branch] if ((TRANSFORM_WORD & (1u << (iInstanceId & 31u))) != 0u)
+    assert src.count('uint2 nxBits = ') == 1
+    # Checked transforms may produce -0. Normal consumers, projection
+    # and shadow products mask both zeros. Camera and light differences
+    # feed squared lengths and masked directions. A zero sign cannot
+    # reach any output of these specific instance programs.
+    body = '''[branch] if ((nxBits.y & (1u << (iInstanceId & 31u))) != 0u)
 	{
 		precise float3 nxX = float3(r5.x, r4.x, r2.x);
 		precise float3 nxY = float3(r5.y, r4.y, r2.y);
@@ -2364,15 +4359,15 @@ def instance_transform(src):
 		precise float3 nxW = float3(r5.w, r4.w, r2.w);
 		precise float3 nxN = (r0.zzz * nxZ + r0.xxx * nxX) + r0.yyy * nxY;
 		precise float3 nxP = ((nxW + r7.zzz * nxZ) + r7.xxx * nxX) + r7.yyy * nxY;
-		r1.yzx = select(nxN == 0.0, 0.0, nxN);
-		r5.xyz = select(nxP == 0.0, 0.0, nxP);
+		r1.yzx = nxN;
+		r5.xyz = nxP;
 		vectorResult.y = r5.y;
 	}
 	else
 	{
 		FALLBACK
 	}'''
-    return src[:start] + body.replace('TRANSFORM_WORD', load).replace('FALLBACK', fallback) + tail + src[stop:]
+    return src[:start] + body.replace('FALLBACK', fallback) + tail + src[stop:]
 
 
 def zero_point_tail(src, bits):
@@ -2389,7 +4384,7 @@ def zero_point_tail(src, bits):
         # Drop all dead normalization, cosine and reciprocal instructions
         # for this light. The final +0 can still change the sign of zero.
         pos = f'PointLightPos({light})'
-        color = f'r0.yzw = mulz(r0.yyy, PointLightCol({light}).zyx);'
+        color = f'r0.yzw = (r0.yyy * PointLightCol({light}).zyx);'
         dist = f'-r5.xyz + {pos}.xyz;'
         assert src.count(dist) == src.count(color) == 1
         begin = src.rindex('\tif ((', 0, src.index(dist))
@@ -2416,15 +4411,16 @@ def instance_scene(src, linear=False):
         value = (f'regs[{i}]' if ubo else
                  f'vk::RawBufferLoad<float4>(g_PushConstants.VertexShaderConstants + {i * 16}, 0x10)')
         assert src.count(f'#define {name} {value}\n') == 1
-    offset = '(104 + min(INDEX, 151))'
-    att = (f'regs[{offset}]' if ubo else
-           f'vk::RawBufferLoad<float4>(g_PushConstants.VertexShaderConstants + {offset} * 16, 0x10)')
-    assert src.count(f'#define PointLightAtt(INDEX) select((INDEX) < 152, {att}, 0.0)') == 1
+    for name, i in (('PointLightPos', 96), ('PointLightCol', 100), ('PointLightAtt', 104)):
+        offset = f'({i} + min(INDEX, {255-i}))'
+        value = (f'regs[{offset}]' if ubo else
+                 f'vk::RawBufferLoad<float4>(g_PushConstants.VertexShaderConstants + {offset} * 16, 0x10)')
+        assert src.count(f'#define {name}(INDEX) select((INDEX) < {256-i}, {value}, 0.0)') == 1
     start = src.index('\tif (((2u) != 0) == false)')
     end = src.index('vectorResult.x = -abs(r0.x)', start)
     assert source_key(src[start:end]) == 0x427c139f6947cffe
     lights = src.index('r4.xyz = -r5.xyz + PointLightPos(0).xyz;')
-    assert source_key(re.sub(r'if \(\(\d+u\) != 0\)', 'if', src[lights:start])) == 0x19c7f3848b265e91
+    assert source_key(re.sub(r'if \(\(\d+u\) != 0\)', 'if', src[lights:start])) == 0xc17c4d291e2e6917
     # CamPos.w and world.w are both 1, so the four-term view length
     # starts with +0 and then squares the same z,x,y as the fog length.
     # A nonnegative distance cannot precede the negative near plane.
@@ -2448,7 +4444,12 @@ def instance_scene(src, linear=False):
         assert src.count(product) == 1
         if not linear:
             src = src.replace(product, f'(mulz({x}.x, {att}.x) + 0.0)')
-    return src
+    helpers = BOUNDED_DIRECTION
+    if linear:
+        helpers += POINT_HELPERS + BOUNDED_DOT
+    assert src.count('precise float3 nxNonzero(') == 1
+    src = src.replace('precise float3 nxNonzero(', helpers + 'precise float3 nxNonzero(')
+    return bounded_points(src, INSTANCE_HASH, linear)
 
 
 def instance_vertex(src, bits, mode=VertexMode.FULL):
@@ -2500,11 +4501,12 @@ def instance_vertex(src, bits, mode=VertexMode.FULL):
     assert 'float4 ViewProj[4] : packoffset(c29);' in src
     anchor = '\tprecise float4 r0 = float4(iVertexId, 0.0, 0.0, 0.0);'
     assert main.count(anchor) == 1
-    load = ('sc[92u + (word >> 2)][word & 3u]' if 'cbuffer Shared {' in src else
-            'vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 1472u + word * 4u)')
+    load = ('sc[92u + word].xy' if 'cbuffer Shared {' in src else
+            'vk::RawBufferLoad<uint2>(g_PushConstants.SharedConstants + 1472u + word * 16u, 8)')
     clip = """\
 	uint word = (iInstanceId >> 5) & 15u;
-	uint hidden = LOAD_MASK;
+	uint2 nxBits = LOAD_MASK;
+	uint hidden = nxBits.x;
 	[branch] if (hidden & (1u << (iInstanceId & 31u)))
 	{
 		oPos = float4(2.0, 0.0, 0.0, 1.0);
@@ -2517,8 +4519,7 @@ def instance_vertex(src, bits, mode=VertexMode.FULL):
     # the guest's 11:11:10 sign/normalization and half conversions in HLSL.
     fields = (
         'asfloat(mesh.xyz)',
-        'vfetchNormalize(uint4(mesh.w & 0x7FF, (mesh.w >> 11) & 0x7FF, mesh.w >> 22, 0), '
-        'uint4(11,11,10,1), true, false).xyz',
+        'nxDecodeNormal(mesh.w).xyz',
         'f16tof32(uint2(uv, uv >> 16)).yx')
     for fetch, swizzle, decoded in zip(fetches[:3], ('xyz', 'xyz', 'yx'), fields):
         target = f'vfetchRaw(vfetchIndex, {fetch}).{swizzle}'
@@ -2560,6 +4561,8 @@ def instance_vertex(src, bits, mode=VertexMode.FULL):
         return f"{bit & bits}u"
     src = re.sub(r"g_Booleans\(0\) & (\d+)u", fold, src)
     assert seen == INSTANCE_MASK and "g_Booleans(0) & 1u" in src
+    assert src.count('void main(') == 1
+    src = src.replace('void main(', PACKED_NORMAL + 'void main(')
     shader = scene_math(vertex_outputs(src))
     zero_tail = mode in (InstanceFog.ZERO_TAIL, InstanceFog.ZERO_TAIL_FULL)
     linear = mode in (InstanceFog.LINEAR, InstanceFog.LINEAR_FULL)
@@ -2572,8 +4575,219 @@ def instance_vertex(src, bits, mode=VertexMode.FULL):
         shader = instance_lights(instance_transform(shader))
         if fog:
             shader = instance_scene(shader, linear)
-        return zero_point_tail(shader, bits) if zero_tail else shader
-    return shader
+            return zero_point_tail(shader, bits) if zero_tail else shader
+    return fog_selection(shader, INSTANCE_HASH)
+
+
+# SPIRV-Cross implements NMax(x,x) and NMin(x,x) with two NaN
+# selections. Both select x, and even the signed zeros are identical.
+# Only match a repeated local or a fixed uniform read. Leave expressions
+# with indexing, side effects or a different swizzle alone.
+_MOVE_SRC = r'((?:_\d+|Registers\.regs\[\d+\])(?:\.[xyzw]{1,4})?)'
+_MOVE_SCALAR = re.compile(r'\bisnan\(' + _MOVE_SRC +
+                          r'\) \? \1 : \(isnan\(\1\) \? \1 : (?:max|min)\(\1, \1\)\)')
+_MOVE_VECTOR = re.compile(r'\bmix\(mix\((?:max|min)\(' + _MOVE_SRC +
+                          r', \1\), \1, isnan\(\1\)\), \1, isnan\(\1\)\)')
+
+
+def fold_register_moves(text, *, vectors_only=False):
+    text = _MOVE_VECTOR.sub(r'\1', text)
+    return text if vectors_only else _MOVE_SCALAR.sub(r'\1', text)
+
+
+# SPIRV-Cross prints the scalar Xenos product mask as a short-circuit
+# expression. UAM can lower this to control flow and a register merge.
+# Both sides here read only scalar values. Never hoist a texture read,
+# a dynamic index or a function out of the right-hand side of ||.
+_MASK_VALUE = r'(?:_\d+|in_var_\w+|Registers\.regs\[\d+\])(?:\.[xyzw])?'
+_MASK_READ = rf'(?:abs\(-?{_MASK_VALUE}\)|{_MASK_VALUE})'
+_MASK_TEST = rf'\({_MASK_READ} < 1\.1754943508222875079687365372222e-38\)'
+_MASK_PAIR = re.compile(rf'(?<=\()({_MASK_TEST}) \|\| ({_MASK_TEST})(?=\) \? 0\.0 : )')
+_MASK_BOUND = re.compile(r'^\s*float (_\d+) = uintBitsToFloat\(8388608u\);$', re.M)
+_VERTEX_PAIR = re.compile(rf'(?<=\()(\({_MASK_READ} < (_\d+)\)) \|\| '
+                          rf'(\({_MASK_READ} < \2\))(?=\) \? 0\.0 : )')
+
+# Keep the original form if either alpha variant needs another register
+# or neither gets shorter. Material variants have separate allocations.
+_KEEP_SCALAR_MASK = {
+    '0b46e46609bd0f87_ps', '29f0ed0ab3c93cdd_ps', '68d8eae840902713_ps',
+    '69a5e20f742a2289_ps', '702046602e943e1b_ps', '82fd0c50017b5218_ps',
+    '940e2516ad982497_ps', '9c78251d72dd0abd_ps', 'e466f6b7c7058f89_ps',
+    'f8e6fe722b76d4d2_ps', 'particle_unorm_3fbfe20cd1cca7f5_ps',
+    'particle_unorm_batch_3fbfe20cd1cca7f5_ps',
+    '0938478f27ef54b9_vs', '142e5238c0b03313_vs', '1f63e63f2f16ea4a_vs',
+    '367575c8561f3791_vs', '57f88a28e811eee4_vs', '6c3c2df6e79491ed_vs',
+    '830189419c826ba7_vs', '9fdee1e5d23447b4_vs', 'aa7dc775b419e369_vs',
+    'ac5103896c41dfa2_vs', 'c9ec47852d25d657_vs', 'f21634f3e10d3543_vs',
+    'f5eede2558e2c004_vs',
+}
+
+
+# TU3 variance shadow receivers. All four comparisons are pure and
+# their samples have already been taken. Keep !>= (including NaN) and
+# the colour-validity test. The latter is a bool -> 0/1 -> bool round trip.
+_RECEIVER = re.compile(
+    r'if \(\(!\(\((_\d+) >= in_var_TEXCOORD7\.z\) \|\| \(\1 == (_\d+)\)\)\) && '
+    r'\(\((in_var_TEXCOORD7\.w >= 1\.1754943508222875079687365372222e-38)\) && '
+    r'\(float\(((?:_\d+|abs\(in_var_COLOR0\.w\)) >= 0\.0)\) != 0\.0\)\)\)')
+
+
+def receiver_mask(text):
+    # Combine independent predicates before branching. Keeping the two
+    # interpolant checks first lets Maxwell issue them during the fetch.
+    return _RECEIVER.sub(r'if (all(bvec4(\4, \3, !(\1 >= in_var_TEXCOORD7.z), !(\1 == \2))))', text)
+
+
+# Keep the baseline when either compiled variant grew in instructions
+# or register count in the TU3 Maxwell shader comparison.
+_KEEP_ROW_MASK = {'1cac2faf8846cce2_vs'}
+_KEEP_ORDERED = {
+    '0562076973f48c3f_ps', '13d190463f5d20e1_ps', '14802f0461ac5172_ps', '262d25309ded1ac4_ps',
+    '276bccbd3119cb71_ps', '2ed1bd7287a01ba6_ps', '2f44d715c63d8089_ps', '55a8914a77b8cbc1_ps',
+    '5ba48590202aba69_ps', '614920f5ab6a9564_ps', '6bf6d41175ab2e7b_ps', '702046602e943e1b_ps',
+    '82fd0c50017b5218_ps', '974a88d78991626e_ps', '9c78251d72dd0abd_ps', 'd310cb7fbf347fc1_ps',
+    'd57547c74f6ee981_ps', 'e489500a3732655c_ps',
+}
+
+
+# Some geometry shaders name a constant index before accessing a light
+# (e.g. 104 + min(1, 151)). Admit only proven in-bounds literal rows.
+# Never speculate a dynamic register lookup or cross a lighting branch.
+_ROW = re.compile(r'^\s*int (_\d+) = (?:(\d+) \+ )?min\((\d+), (\d+)\);$', re.M)
+_ROW_PAIR = re.compile(r'(\(abs\(_\d+\.[xyzw]\) < (_\d+)\)) \|\| '
+                       r'(\(abs\(Registers\.regs\[(_\d+)\]\.[xyzw]\) < \2\))')
+
+
+def fold_row_masks(text, name):
+    if name in _KEEP_ROW_MASK or not _ROW_PAIR.search(text):
+        return text
+    if 'vec4 regs[256];' not in text:
+        return text
+    bounds = set(_MASK_BOUND.findall(text))
+    rows = set()
+    for idx, base, a, b in _ROW.findall(text):
+        if (int(base or 0) + min(int(a), int(b)) < 256 and
+                len(re.findall(rf'\b{idx} = ', text)) == 1):
+            rows.add(idx)
+
+    def pair(m):
+        if m[2] not in bounds or m[4] not in rows:
+            return m[0]
+        return f'any(bvec2({m[1]}, {m[3]}))'
+    return _ROW_PAIR.sub(pair, text)
+
+
+# A boolean GLSL mix is a select. Keep both NaN tests and their priority
+# exactly, including when both operands are NaN. Only speculate min/max
+# on local scalar values, never a texture operation or an indexed load.
+_SCALAR = r'(?:_\d+(?:\.[xyzw])?|in_var_\w+\.[xyzw])'
+_ORDERED = re.compile(rf'isnan\(({_SCALAR})\) \? ({_SCALAR}) : '
+                      r'\(isnan\(\2\) \? \1 : (m(?:ax|in)\(\2, \1\))\)')
+
+
+def select_ordered(text, name):
+    if name in _KEEP_ORDERED:
+        return text
+    return _ORDERED.sub(r'mix(mix(\3, \1, isnan(\2)), \2, isnan(\1))', text)
+
+
+def fold_product_masks(text, name):
+    if name in _KEEP_SCALAR_MASK:
+        return text
+    if name.endswith('_vs'):
+        if name.startswith(('fog_directional_instance_', 'linear_instance_', 'zero_tail_instance_')):
+            return text
+        # The vertex translator names the smallest normal binary32.
+        # Require both operands to use that same constant. The two
+        # comparisons stay at the point of use, inside any light or
+        # joint branch and after both values have been produced.
+        bounds = set(_MASK_BOUND.findall(text))
+        def pair(m):
+            return f'any(bvec2({m[1]}, {m[3]}))' if m[2] in bounds else m[0]
+        return _VERTEX_PAIR.sub(pair, text)
+    return _MASK_PAIR.sub(r'any(bvec2(\1, \2))', text)
+
+
+# SPIRV-Cross can also name either comparison and reuse its boolean.
+# Restrict this second pass to local values, including the magnitude
+# tests that share a mask with them. Some short instance shaders get
+# larger when these predicates are combined.
+_LOCAL_MASK_PROGRAMS = {
+    '0286cf49178291f1_ps', '0b46e46609bd0f87_ps', '29f0ed0ab3c93cdd_ps',
+    '2cb124864f1a4460_ps', '517937b50718534a_ps', '68d8eae840902713_ps',
+    '69a5e20f742a2289_ps', '702046602e943e1b_ps', '7f8e2e8f098dc6e5_ps',
+    'a07d53094ce8bdc3_ps', 'a8a3ea76a5dbba22_ps', 'bc0e60da2e11ba9a_ps',
+    'd2ddac9b01dab8fc_ps', 'd344603f67d7467c_ps', 'e466f6b7c7058f89_ps',
+    'ecdf855416d0fdbd_ps', 'material_2cb124864f1a4460_ps',
+    '0938478f27ef54b9_vs', '1c3ad4d1cf871a49_vs', '1f846a53260e5dd2_vs',
+    '75ffb2e0459f79d7_vs', '7c3be79b22a2ca6b_vs', '9fdee1e5d23447b4_vs',
+    'f57a68a227173805_vs', 'instance_1fe2_vs', 'instance_3e2_vs',
+    'instance_7e2_vs', 'instance_fe2_vs',
+}
+_LOCAL_TEST = (r'(?:_\d+|\(abs\(_\d+(?:\.[xyzw])?\) < '
+               r'(?:_\d+|1\.1754943508222875079687365372222e-38)\))')
+_LOCAL_PAIR = re.compile(rf'(?<=\()({_LOCAL_TEST}) \|\| ({_LOCAL_TEST})(?=\) \? 0\.0 : )')
+
+
+def fold_local_masks(text, name):
+    if name not in _LOCAL_MASK_PROGRAMS and not name.startswith((
+            'geometry_', 'geometry3_', 'paired_geometry_', 'paired_geometry3_',
+            'lighting_', 'lighting3_', 'paired_instance_')):
+        return text
+    bounds = set(_MASK_BOUND.findall(text))
+    def pair(m):
+        if any(b not in bounds for b in re.findall(r' < (_\d+)', m[0])):
+            return m[0]
+        return f'any(bvec2({m[1]}, {m[2]}))'
+    return _LOCAL_PAIR.sub(pair, text)
+
+
+# UAM sets FMUL.FTZ on GM107 vertex programs. A subnormal component
+# times our finite inverse distance is therefore already a signed zero.
+# nxMeshDotZXY, nxDot and dotz all turn either sign into +0 before the
+# reduction. Retain that second mask, even for an infinite normal.
+# Keep the portable HLSL and SPIR-V paths independent of FTZ.
+_POINT_X = re.compile(
+    r'(?P<product>^(?P<indent> +)precise vec3 (?P<mul>_\d+) = (?P<delta>_\d+) \* _\d+\.(?:xxx|yyy|zzz|www);\n'
+    r'(?P=indent)vec3 (?P<p>_\d+) = (?P=mul);\n)'
+    r'(?P=indent)(?P=p)\.x = \(abs\((?P=delta)\.x\) < (?P<tiny>_\d+)\) \? 0\.0 : (?P=p)\.x;\n'
+    r'(?=(?P=indent)vec3 _\d+ = (?P=p);)', re.M)
+
+
+def point_direction_ftz(text):
+    bounds = set(_MASK_BOUND.findall(text))
+    def keep_product(m):
+        assert m['tiny'] in bounds
+        return m['product']
+    return _POINT_X.sub(keep_product, text)
+
+
+# Without the per-draw bounds all three lanes use the original tiny
+# check before scaling. The radius test still guarantees a finite
+# inverse distance and dotz/nxDot still masks all three scaled lanes.
+_POINT_ROW = re.compile(r'int (_\d+) = 96 \+ min\([0-3], 159\);')
+_POINT_XYZ = re.compile(
+    r'(?P<product>precise vec3 (?P<mul>_\d+) = (?P<delta>_\d+\.(?:xyz|yzw)) \* '
+    r'_\d+\.(?:xxx|yyy|zzz|www);\n +vec3 _\d+ = )'
+    r'mix\((?P=mul), vec3\(0\.0\), lessThan\(abs\((?P=delta)\), (?P<tiny>_\d+)\)\);')
+
+
+def point_vector_ftz(text):
+    if not _POINT_XYZ.search(text):
+        return text
+    bounds = set(_MASK_BOUND.findall(text))
+    vectors = {v for v, b in re.findall(r'vec3 (_\d+) = vec3\((_\d+)\);', text) if b in bounds}
+    rows = list(_POINT_ROW.finditer(text))
+    products = list(_POINT_XYZ.finditer(text))
+    assert 0 < len(rows) == len(products) <= 4
+    for row, product in zip(rows, products):
+        block = text[row.end():product.start()]
+        assert product['tiny'] in vectors
+        gate = f'Registers.regs[{row[1]}].w > '
+        assert block.count(gate) == 1
+        inside = block.split(gate)[1]
+        assert 'if (' in inside and ('inversesqrt(' in inside or '1.0 / ' in inside)
+    return _POINT_XYZ.sub(r'\g<product>\g<mul>;', text)
 
 
 def compile_one(name, instance=None, lighting=None, three=False, material=None, geometry=None, mode=VertexMode.FULL,
@@ -2581,8 +4795,9 @@ def compile_one(name, instance=None, lighting=None, three=False, material=None, 
     assert not mode or instance is not None or geometry is not None
     stage = name[-2:]
     kind, sid = STAGES[stage]
-    internal = not re.fullmatch('[0-9a-f]{16}_[pv]s', name)
-    hlsl = (ROOT / 'src/gpu/shaders' if internal else OUT / 'hlsl') / (name+'.hlsl')
+    source = PARTICLE_PROGRAMS[name] if particle else UNORM_INTACT.get(name, name) if unorm else name
+    internal = not re.fullmatch('[0-9a-f]{16}_[pv]s', source)
+    hlsl = (ROOT / 'src/gpu/shaders' if internal else OUT / 'hlsl') / (source+'.hlsl')
     target = OUT / 'nx' / (instance_name(instance, mode) if instance is not None else name)
     if lighting is not None:
         assert instance is None and name == f'{lighting[0]:016x}_vs'
@@ -2599,7 +4814,7 @@ def compile_one(name, instance=None, lighting=None, three=False, material=None, 
         assert name in UNORM_INPUTS and not (material or shadow or geometry or lighting or tone or particle)
         target = OUT / 'nx' / ('unorm_' + name)
     if particle:
-        assert name in PARTICLE_KEYS and not (material or shadow or geometry or lighting or tone)
+        assert name in PARTICLE_PROGRAMS and not (material or shadow or geometry or lighting or tone)
         target = OUT / 'nx' / ('particle_' + name)
     if tone:
         assert name in TONE_INPUTS and not (material or shadow or geometry or lighting or instance or mode)
@@ -2612,6 +4827,8 @@ def compile_one(name, instance=None, lighting=None, three=False, material=None, 
             shader = unorm_pixel(shader, name)
         if geometry:
             shader = geometry_vertex(shader, geometry, three, mode)
+        if name in FOG_VERTICES and not particle:
+            shader = particle_vertex(shader, name)
         if name in GREATER_NAMES and not particle:
             assert material is None
             shader = greater_pixel(shader)
@@ -2619,6 +4836,10 @@ def compile_one(name, instance=None, lighting=None, three=False, material=None, 
             shader = shadow_pixel(shader, shadow, intact)
         elif name in SCENE_PIXELS and material is None and not unorm:
             shader = scene_pixel(shader)
+        if name in POST_FILTERS:
+            shader = POST_FILTERS[name][0](shader)
+        if name == COMPOSITE_VS:
+            shader = composite_vertex(shader)
         if name == COMPOSITE_PS:
             shader = composite_pixel(shader)
         if instance is not None:
@@ -2632,6 +4853,8 @@ def compile_one(name, instance=None, lighting=None, three=False, material=None, 
             shader = tone_shader(shader, name)
         if particle:
             shader = particle_shader(shader, name)
+            # The specialized programs keep the exact vertex interface.
+            name = RAMP_PARTICLES.get(name, name)
         h = target.with_suffix('.hlsl')
         spv = target.with_suffix('.spv')
         glsl = target.with_suffix('.glsl')
@@ -2646,19 +4869,23 @@ def compile_one(name, instance=None, lighting=None, three=False, material=None, 
         run('spirv-val', spv)
         # All hardware-instance draws start at instance 0. deko3d does
         # not bind SPIRV-Cross's optional BaseInstance fallback uniform.
-        instanced = instance is not None or (particle and stage == 'vs')
+        instanced = instance is not None or (particle and name in PARTICLE_INSTANCED)
         cross = ['--no-support-nonzero-baseinstance'] if instanced else []
         text = run('spirv-cross', spv, '--version','450','--no-es','--combined-samplers-inherit-bindings', *cross)
         if instanced:
             assert 'BaseInstance' not in text and 'gl_InstanceID' in text
-        if geometry:
+        particle_stream = particle and (name in STRIP_STREAMS or name in QUAD_VERTICES)
+        if geometry or particle_stream:
             # DXC leaves an unused buffer declaration after hardware fetch.
             guest = "layout(binding = 15, std430) buffer type_RWByteAddressBuffer\n{\n    uint _m0[];\n} Guest;\n"
             assert guest in text and text.count("Guest") == 1
             text = text.replace(guest, "")
         text = bindings(text, name if internal else None, instance is not None)
-        if geometry:
-            vin = ','.join(str(i) for i in range(len(geometry_inputs(geometry))))
+        if tone and stage == 'ps':
+            text = tone_limit(text)
+        if geometry or particle_stream:
+            layout = (LIT_STRIP_LAYOUT if name in (LIT_STRIP, BOUNDED_STRIP) else STRIP_LAYOUT) if particle_stream else geometry
+            vin = '0' if particle and name in QUAD_VERTICES else ','.join(str(i) for i in range(len(geometry_inputs(layout))))
             text = text.replace(" vin=\n", f" vin={vin}\n")
         if not internal and stage == "vs":
             # Only pixel comparisons use specialization. No TU3 vertex program
@@ -2675,7 +4902,13 @@ def compile_one(name, instance=None, lighting=None, three=False, material=None, 
                 keep = frozenset()
             elif profile and profile != SKIN_DEPTH:
                 keep = LIGHT_OUTPUTS[profile[1]]
-            if particle:
+            if particle and name in (STRIP_NO_FOG[0], STRIP_PLAIN):
+                text = trim_outputs(text, {0, 8})
+            elif particle and name in STRIP_STREAMS:
+                text = trim_outputs(text, {0, 8, 9})
+            elif particle and name in (FADE_QUAD, FADE_STRIP, QUAD_COLOR, QUAD_TINT):
+                text = trim_outputs(text, {0, 8, 9} if name == FADE_STRIP else {0, 9})
+            elif particle:
                 color = 'layout(location = 8) flat out vec4 out_var_COLOR0;'
                 assert text.count(color) == 1
                 plain = color.replace('flat ', '')
@@ -2690,6 +4923,38 @@ def compile_one(name, instance=None, lighting=None, three=False, material=None, 
                 check_shared_reads(text, target.stem)
         if stage == 'gs' or (stage == 'ps' and not internal):
             check_inputs(text, target.stem)
+        if geometry or lighting or instance is not None or shadow or unorm or particle or material:
+            # Removing scalar moves in these programs increases the number
+            # of live Maxwell registers. Keep their scalar forms intact.
+            vectors_only = (name in (LIT_STRIP, BOUNDED_STRIP, '69a5e20f742a2289_ps') or
+                            (geometry and mode in (VertexMode.FULL, VertexMode.PAIRED) and
+                             geometry[0] in (0x7d7b9634653fdb27, 0xc0a01b9997dac5c8)) or
+                            (geometry and geometry[0] == 0x9373e6b1b65c15fb and
+                             mode != VertexMode.FULL and not mode.paired))
+            text = fold_register_moves(text, vectors_only=vectors_only)
+        if stage == 'vs' and PACKED_NORMAL in shader:
+            text = normal_lanes(text)
+            if instance is not None:
+                text = half_pairs(text, 1, (0,))
+            elif geometry and geometry[3] and geometry[0] in HALF_HIGH:
+                text = native_skin_halves(text, HALF_HIGH[geometry[0]][0])
+            elif geometry and geometry[0] in HALF_HIGH:
+                text = half_pairs(text, *HALF_HIGH[geometry[0]])
+        text = schedule_filter(text, target.stem)
+        text = schedule_joint_reads(text, target.stem)
+        if stage == 'vs' and BOUNDED_DIRECTION in shader:
+            text = point_direction_ftz(text)
+        elif stage == 'vs' and re.search(r'vectorResult\.\w{3} = nxNonzero\(', shader):
+            text = point_vector_ftz(text)
+        if stage in ('vs', 'ps') and not internal:
+            text = fold_product_masks(text, target.stem)
+            text = fold_local_masks(text, target.stem)
+            if stage == 'vs':
+                text = fold_row_masks(text, target.stem)
+            else:
+                text = select_ordered(text, target.stem)
+        if shadow is not None or unorm:
+            text = receiver_mask(text)
         if shadow is not None:
             check_shadow_layout(shadow, text, (OUT/'nx'/f'{name}.glsl').read_text(), intact)
         elif particle and stage == 'ps':
@@ -2701,13 +4966,13 @@ def compile_one(name, instance=None, lighting=None, three=False, material=None, 
         elif not internal and stage == "ps" and not tone and not unorm:
             alpha = target.with_suffix('.alpha.glsl')
             alpha.write_text(alpha_source(text))
-            run('uam', '-s', kind, '-o', target.with_suffix('.alpha.dksh'), alpha)
+            emit_dksh(kind, alpha)
             if name in GREATER_NAMES:
                 specialized = target.with_suffix('.greater.glsl')
                 specialized.write_text(alpha_source(text, greater=True))
-                run('uam', '-s', kind, '-o', target.with_suffix('.greater.dksh'), specialized)
+                emit_dksh(kind, specialized)
         glsl.write_text(text)
-        run('uam','-s',kind,'-o',dksh,glsl)
+        emit_dksh(kind, glsl)
         data = dksh.read_bytes()
         assert data[:4] == b'DKSH'
         target.with_suffix('.blob').write_bytes(struct.pack('<4I', 0x334b4442, sid, len(text.encode()), len(data)) + text.encode() + data)
@@ -2717,6 +4982,11 @@ def compile_one(name, instance=None, lighting=None, three=False, material=None, 
     return True
 
 if __name__ == "__main__":
+    # Use the project's compiler defaults even when the environment
+    # was configured for another game.
+    os.environ.pop('UAM_BANJO_FLAGS', None)
+    prepare_uam()
+    generated = []
     os.environ['LD_LIBRARY_PATH'] = str(DXC/'lib'/ARCH)
     (OUT/'nx').mkdir(parents=True, exist_ok=True)
     games = [line.split()[0] for line in (OUT/'hlsl/entries.txt').read_text().splitlines()]
@@ -2724,32 +4994,31 @@ if __name__ == "__main__":
     names = sys.argv[1:] or (internal+games)
     with futures.ThreadPoolExecutor(max_workers=int(os.getenv('JOBS','3'))) as pool:
         count = sum(pool.map(compile_one, names))
-    for mode, _ in INSTANCE_TABLES:
-        for bits in instance_bits(mode):
-            if not compile_one(INSTANCE_VS, bits, mode=mode):
-                sys.exit(1)
-    for program in LIGHT_PROGRAMS:
-        for three in (False, True):
-            if not compile_one(f'{program[0]:016x}_vs', lighting=program, three=three):
-                sys.exit(1)
-    for program in GEOMETRY:
-        for three, mode in geometry_modes(program):
-            if not compile_one(f'{program[0]:016x}_vs', geometry=program, three=three, mode=mode):
-                sys.exit(1)
-    for program in MATERIAL_PIXELS:
-        if not compile_one(f'{program[1]:016x}_ps', material=program):
+        if count != len(names):
             sys.exit(1)
-    for ps, intact in SHADOW_VARIANTS:
-        if not compile_one(f'{ps:016x}_ps', shadow=ps, intact=intact):
+        # Every specialization reads only the completed base programs
+        # and writes a distinct set of files.
+        pending = []
+        for mode, _ in INSTANCE_TABLES:
+            for bits in instance_bits(mode):
+                pending.append(pool.submit(compile_one, INSTANCE_VS, bits, mode=mode))
+        for program in LIGHT_PROGRAMS:
+            for three in (False, True):
+                pending.append(pool.submit(compile_one, f'{program[0]:016x}_vs', lighting=program, three=three))
+        for program in GEOMETRY:
+            for three, mode in geometry_modes(program):
+                pending.append(pool.submit(compile_one, f'{program[0]:016x}_vs', geometry=program, three=three, mode=mode))
+        for program in MATERIAL_PIXELS:
+            pending.append(pool.submit(compile_one, f'{program[1]:016x}_ps', material=program))
+        for ps, intact in SHADOW_VARIANTS:
+            pending.append(pool.submit(compile_one, f'{ps:016x}_ps', shadow=ps, intact=intact))
+        for name in PARTICLE_PROGRAMS:
+            pending.append(pool.submit(compile_one, name, particle=True))
+        for name in UNORM_INPUTS:
+            pending.append(pool.submit(compile_one, name, unorm=True))
+        for name in TONE_INPUTS:
+            pending.append(pool.submit(compile_one, name, tone=True))
+        if not all(job.result() for job in pending):
             sys.exit(1)
-    for name in PARTICLE_KEYS:
-        if not compile_one(name, particle=True):
-            sys.exit(1)
-    for name in UNORM_INPUTS:
-        if not compile_one(name, unorm=True):
-            sys.exit(1)
-    for name in TONE_INPUTS:
-        if not compile_one(name, tone=True):
-            sys.exit(1)
+    verify_dksh(generated)
     print(f'{count}/{len(names)} shaders compiled')
-    sys.exit(count != len(names))

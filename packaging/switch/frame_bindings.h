@@ -63,6 +63,35 @@ struct TextureFootprint {
   }
 };
 
+// The texture map owns its nodes until renderer shutdown. Cache a node
+// and its key, never its current image or descriptor. Exact descriptor
+// matching is required even if two views name the same physical page.
+// Unlocks and content checks still run on the live node.
+template<class Texture>
+class TextureDirectory {
+  struct Slot {
+    Texture* node = nullptr;
+    uint64_t key = 0;
+  };
+  std::array<Slot, 1024> slots_{};
+  static constexpr unsigned index(uint32_t address) {
+    return ((address >> 12) * 0x9e3779b9u) >> 22;
+  }
+
+ public:
+  template<class Fetch>
+  Texture* find(uint32_t address, const Fetch& fetch, uint64_t& key) const {
+    const auto& s = slots_[index(address)];
+    if (!s.node || !s.node->footprint.matches(fetch)) return nullptr;
+    key = s.key;
+    return s.node;
+  }
+
+  void remember(uint32_t address, Texture& texture, uint64_t key) {
+    slots_[index(address)] = {&texture, key};
+  }
+};
+
 // Different textures can use the same immutable plume sampler. The key
 // contains exactly the fetch fields used by GetSampler, plus its three
 // overrides. A different base page only matters if it becomes zero.
@@ -108,6 +137,7 @@ class DrawBindings {
   Viewport viewport_{};
   Scissor scissor_{};
   uint32_t count_ = 0;
+  uint32_t address_ = 0, bytes_ = 0, stride_ = 0;
 
  public:
   void invalidate() { count_ = 0; }
@@ -118,10 +148,20 @@ class DrawBindings {
            std::memcmp(&scissor_, &s, sizeof(s)) == 0;
   }
 
-  void remember(const Viewport& v, const Scissor& s, uint32_t n) {
+  // Slot zero refers to the same guest allocation throughout the list.
+  // Frame-local instance streams and draws without a stream pass stride 0.
+  bool matchesVertex(uint32_t address, uint32_t bytes, uint32_t stride) const {
+    return count_ && stride && stride_ == stride && address_ == address && bytes_ == bytes;
+  }
+
+  void remember(const Viewport& v, const Scissor& s, uint32_t n,
+                uint32_t address = 0, uint32_t bytes = 0, uint32_t stride = 0) {
     std::memcpy(&viewport_, &v, sizeof(v));
     std::memcpy(&scissor_, &s, sizeof(s));
     count_ = n;
+    address_ = address;
+    bytes_ = bytes;
+    stride_ = stride;
   }
 };
 

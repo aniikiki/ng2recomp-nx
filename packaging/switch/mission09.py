@@ -59,6 +59,18 @@ def describe_estimate(rows):
             f"signature {counts['signature']}, band {counts['band']}, unmodeled {len(rows)-matches}")
 
 
+def trace_bytes(path):
+    # Host tracing is opt-in and separate from perf.flag. The usual smoke
+    # layout stores these files beside ng2.log, even with verification off.
+    # Other layouts can contain unrelated files, so only warn on detection.
+    total = 0
+    for name in ("layouts", "samplers", "loading", "producer", "worker", "stages", "textures"):
+        sidecar = path.with_name(name + ".csv")
+        if sidecar.is_file():
+            total += sidecar.stat().st_size
+    return total
+
+
 def load_runs(paths):
     # Pool already measured costs only. Never splice timestamps across
     # launches, include verification instrumentation or mix source builds.
@@ -70,6 +82,10 @@ def load_runs(paths):
             raise ValueError(f"invalid Docker comparison run {path}")
         if "NG2 NX native verified " in path.read_text(errors="replace"):
             raise ValueError(f"disable native verification to measure CPU costs in {path}")
+        traced = trace_bytes(path)
+        if traced:
+            print(f"warning: {traced:,} host trace bytes beside {path}. For comparable CPU costs "
+                  "leave NG2_NX_TRACE_DIR unset on both runs.", file=sys.stderr)
         if path.resolve() in seen:
             raise ValueError(f"duplicate input {path}")
         seen.add(path.resolve())
@@ -236,6 +252,112 @@ def check_mesh_batch(p):
         raise ValueError(f"inconsistent native mesh counters at attempt {p['first_attempt']}")
 
 
+def swap_summary(path, rows, mission=9):
+    """Align individual job events and whole worker groups by attempt, never by log order."""
+    groups = {name: {} for name in ("handoff", "validation", "blocks")}
+    events, placements = {}, {}
+    stages = ("tail_ns", "ui_ns", "finish_ns", "release_ns", "wake_ns")
+    ids = {r["attempt"] for r in rows}
+    for line in path.open(errors="replace"):
+        name, _, raw = line.partition("NG2 NX ")[2].partition(" ")
+        if name not in groups and name not in ("jobs", "placement"):
+            continue
+        data = fields(raw)
+        first, last = int(data.pop("first")), int(data.pop("last"))
+        if last != first + 31:
+            # Failed or unthreaded swaps can interrupt a worker window.
+            continue
+        attempts = range(first, last + 1)
+        if name in ("jobs", "placement"):
+            key, width, dst = (("count_jobAgeNs_readyAgeNs", 3, events) if name == "jobs" else
+                               ("maxSmallNs_maxLargeNs", 2, placements))
+            entries = data.get(key, "").rstrip("/").split("/")
+            if len(entries) != 32:
+                raise ValueError(f"incomplete {name} events at attempt {first}")
+            for i, entry in zip(attempts, entries):
+                if i not in ids:
+                    continue
+                event = tuple(map(int, entry.split(",")))
+                if len(event) != width or min(event) < 0 or i in dst:
+                    raise ValueError(f"invalid or repeated {name} event at attempt {i}")
+                dst[i] = event
+        elif ids.issuperset(attempts):
+            p = {k: int(v) for k, v in data.items()}
+            if first in groups[name] or min(p.values()) < 0:
+                raise ValueError(f"invalid or repeated {name} at attempt {first}")
+            if name == "handoff":
+                parts = sum(p[k] for k in stages)
+                if (p["early"] > 32 or p["peak_attempt"] not in attempts or
+                        p["peak_ns"] > p["total_ns"] or parts > p["total_ns"] or
+                        (p["early"] == 32 and parts != p["total_ns"]) or (not p["early"] and parts)):
+                    raise ValueError(f"inconsistent handoff times at attempt {first}")
+            groups[name][first] = p
+
+    # Compare the same attempt span as the original 126-frame Mission 09
+    # capture. Never splice another battle or menu across an interruption.
+    spans = [("all", rows)]
+    if mission == 9 and len(rows) > 126:
+        opening = []
+        for r in rows[:126]:
+            if opening and (not r.get("contiguous", 1) or r["attempt"] != opening[-1]["attempt"] + 1):
+                break
+            opening.append(r)
+        spans.insert(0, ("start", opening))
+
+    for label, subset in spans:
+        first, last = subset[0]["attempt"], subset[-1]["attempt"]
+        prefix = f"{label} {first}-{last}"
+        if label == "start":
+            fps, total, _, _ = measure(subset)
+            misses = sum(r["gap_ns"] * 45 > NS for r in subset)
+            yield (f"{prefix} ({len(subset)} intervals) {fps:.2f} FPS, {total / len(subset) / 1e6:.3f} ms, "
+                   f"{misses} below 45 FPS, peak {max(r['gap_ns'] for r in subset) / 1e6:.3f} ms")
+        jobs = [events[i] for i in sorted(events) if first <= i <= last]
+        if jobs:
+            yield f"{prefix} TU3 completion posts {sum(e[0] for e in jobs)} over {len(jobs)}/{len(subset)} intervals"
+            for k, field in ((1, "last completion"), (2, "frame ready")):
+                ages = [e[k] for e in jobs if e[k]]
+                if ages:
+                    yield f"  {field} to swap median {median(ages)/1e6:.3f} ms on {len(ages)} events"
+
+        # A completed placement loop can overlap the other worker and
+        # other stages. Zero is missing, never a zero-cost placement.
+        for lane, size in enumerate(("small", "large")):
+            times = sorted((v[lane], i) for i, v in placements.items() if first <= i <= last and v[lane])
+            if times:
+                p95 = times[(len(times)*95-1)//100][0]
+                peak, attempt = times[-1]
+                yield (f"{prefix} {size} placement wall on {len(times)}/{len(subset)} intervals, "
+                       f"median {median(t[0] for t in times)/1e6:.3f} ms, p95 {p95/1e6:.3f} ms, "
+                       f"peak {peak/1e6:.3f} ms at attempt {attempt}")
+
+        for name, windows in groups.items():
+            samples = [p for i, p in windows.items() if first <= i and i + 31 <= last]
+            if not samples:
+                continue
+            n = len(samples) * 32
+            t = Counter()
+            for sample in samples:
+                t.update(sample)
+            hdr = f"{prefix} {name} on {n}/{len(subset)} whole-window intervals"
+            if name == "handoff":
+                peak = max(samples, key=lambda p: p["peak_ns"])
+                yield (f"{hdr}, mean {t['total_ns']/n/1e6:.3f} ms, peak "
+                       f"{peak['peak_ns']/1e6:.3f} ms at {peak['peak_attempt']}")
+                early = t["early"]
+                if early:
+                    yield f"  {early} early releases, mean ms " + ", ".join(
+                        f"{k[:-3]} {t[k]/early/1e6:.3f}" for k in stages)
+            elif name == "validation":
+                yield (f"{hdr}, hashed {t['hash_bytes']/n/2**20:.3f} MiB/frame, "
+                       f"block reuses {t['block_reuses']}, stream reuses {t['stream_reuses']}, "
+                       f"upload bytes initial {t['first_upload']} changed {t['update']} late {t['late']}")
+            else:
+                yield f"{hdr}, " + ", ".join(
+                    f"{fmt.upper()} changes {t[fmt+'_changes']}/{t[fmt+'_checks']}, {t[fmt+'_bytes']} bytes"
+                    for fmt in ("bc1", "bc3"))
+
+
 def telemetry(path, rows):
     ids = {r["attempt"] for r in rows}
     samples, groups, cuts, tails = {}, [], {}, {}
@@ -315,7 +437,8 @@ def telemetry(path, rows):
     return samples, groups, cuts, tails
 
 
-PHASES = ("shadow", "horizontal", "vertical", "scene", "tone", "composite", "ui", "present", "readback")
+LEGACY_PHASES = ("shadow", "horizontal", "vertical", "scene", "tone", "composite", "ui", "present", "readback")
+PHASES = (*LEGACY_PHASES, "blit")
 
 
 def stage_marks(path, rows, samples, cuts):
@@ -330,9 +453,12 @@ def stage_marks(path, rows, samples, cuts):
             attempt, total = int(attempt), int(total)
             if attempt not in selected:
                 continue
-            if attempt in marks or len(offsets) != len(PHASES) or total < 0 or samples.get(attempt, total) != total:
+            if (attempt in marks or len(offsets) not in (len(LEGACY_PHASES), len(PHASES))
+                    or total < 0 or samples.get(attempt, total) != total):
                 raise ValueError(f"invalid stage sample at attempt {attempt}")
             data = {k: int(v) for k, v in zip(PHASES, offsets) if v != "-"}
+            if "blit" in data and ("present" not in data or data["blit"] < data["present"]):
+                raise ValueError(f"invalid display image timing at attempt {attempt}")
             if any(not 0 <= v <= total for v in data.values()) or (
                     attempt in samples and data.get("readback") != cuts.get(attempt)):
                 raise ValueError(f"inconsistent stage mark at attempt {attempt}")
@@ -391,7 +517,7 @@ def stage_summary(marks):
     # occurrence of a pass. The interval may include intervening commands.
     groups = {}
     for data in marks.values():
-        events = sorted((ns, key) for key, ns in data.items() if key != "end")
+        events = sorted(((ns, key) for key, ns in data.items() if key != "end"), key=lambda event: event[0])
         events = [(0, "begin"), *events, (data["end"], "end")]
         for (start, a), (stop, b) in zip(events, events[1:]):
             groups.setdefault((a, b), []).append(stop - start)
@@ -487,6 +613,8 @@ def report(capture, expected, csv_path=None, mission=9):
     for line in residency(capture.path):
         print(line)
     print(describe_minimum(rows, "gap_ns"))
+    for line in swap_summary(capture.path, rows, mission):
+        print(line)
     samples, groups, cuts, tails = telemetry(capture.path, rows)
     stages = stage_marks(capture.path, rows, samples, cuts)
     probes = draw_probes(capture.path, rows, samples)

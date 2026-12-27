@@ -14,14 +14,77 @@ The Docker build uses the Dockerfile alone as its context. The two local build c
 
 Run `python3 packaging/switch/shaders.py` and `python3 packaging/switch/cache.py`
 in the prepared devkitA64 container after changing the translation or shader
-layout. NG2's game vertex programs already use positive Y at the top under
+layout. The build compiles a native UAM tool from the same pinned Lazarus
+sources used by the NRO. This keeps the Maxwell instruction scheduling
+and barrier fixes consistent across precompiled and runtime shaders.
+The build compares vertex and pixel binaries with UAM's resident compiler
+and repeats the geometry compilation before generating the cache.
+For vertex programs using more than 32 registers the compiler compares
+ways to share repeated expressions across branches. It reuses the same
+input program and rejects candidates that require more scratch memory or
+more groups of eight registers. The selection uses code size weighted by
+register groups as a heuristic. The game still uses all light sources.
+After selecting the sharing and texture settings, UAM tries folding
+the first absolute value into a Maxwell floating-point comparison
+combined with a predicate by OR. It keeps that version only if the
+unpadded code shrinks without using more register groups or scratch
+memory. The source comparisons and the small-value cutoff stay intact.
+
+NG2's game vertex programs already use positive Y at the top under
 deko3d's upper-left origin. Only the Vulkan fullscreen triangle needs Y inversion.
+For specialized scene programs the Switch compiler folds SPIRV-Cross
+min/max expressions with two identical sources and identical NaN selections
+into register moves. The match requires the same swizzle on every read of
+a local or a fixed uniform. Selected variants keep scalar comparisons to avoid
+increasing the number of live registers on Maxwell.
+For scalar products the compiler can evaluate both tiny-input tests
+together, avoiding a short-circuit branch. This applies only to locals,
+interpolated inputs and constant register indices. Both comparisons,
+the zero result and the original product stay intact. If either alpha
+variant needs more registers, that shader keeps the original form.
+The vertex path combines these tests only when both operands use the
+same 2^−126 constant. Where a local boolean already holds a comparison,
+selected variants combine that result with the other local test at
+the point of use. Joint loads and light branches stay in place.
 The NRO includes precompiled pixel programs for both alpha-test settings.
 Four particle programs also have a precompiled GREATER comparison for
 listed single-sample draws with alpha testing enabled and alpha-to-coverage
 off. The draw's own function selects the program and its threshold is
 read from the same snapshot. All other comparisons use the original path.
+For these four materials, the alpha-tested programs calculate opacity
+before the independent RGB work so discarded fragments can exit early.
+The two batched variants use the same ordering. The rewrite checks the
+exact translated shader body and preserves the opacity math and threshold.
 Identical GLSL variants share one DKSH record.
+
+Four particle vertex programs, including the instanced quad path, share
+one fog decision across three consecutive blocks and the disabled case.
+They keep the same camera axes, squared-distance sum, comparison boundaries
+and color ramps. Disabled fog produces the original four zero components.
+For the TU3 `192d3813b5783765` and `8c68b792aaddd9f8` pair, a single-sample
+GREATER draw with alpha-to-coverage off can omit the fog varying when
+the draw's own vertex flag has bit 1 clear. The vertex program retains
+the independent UV scroll flag. The pixel program preserves the original
+opacity (including the sign of zero) and tests against the live threshold.
+Enabling fog restores the dynamic pair on that draw.
+The `3fbfe20cd1cca7f5` quad and `8c68b792aaddd9f8` strip pixels read only
+the opacity of the second vertex color. Their paired GREATER programs
+retain the dynamic distance calculation and all opacity ramps. This lets
+the compiler remove the unused RGB ramps on single draws and batches.
+The other particle pixels still receive all four fog components.
+
+Particle strips and world-space quads can use the same checked fog
+ramps as the scene. Each draw checks the fog bit, three distances,
+both slopes, middle opacity and colors in c43 through c46. The
+specialized vertices keep each material's distance calculation,
+UVs and lighting. A quad batch requires the same fog constants and
+pipeline on every draw. The four quad ramp variants can therefore omit
+the redundant fog enable branch. Other inputs keep their existing programs.
+
+The TU3 fullscreen composite vertex program decodes slot 95 once for
+position and UV. Each float pair keeps its own word limit, the original
+address mask, byte order and fallback values. The shader builder checks
+the input layout before applying this specialization.
 
 Two world-space particle materials can combine up to 16 adjacent quads in
 one indexed draw. The queue must still belong to the producer. Sending a
@@ -33,6 +96,50 @@ two transforms and color in the first draw's private register upload.
 The shader reads these in the original order and passes the color
 without interpolation. Singletons, timing probes and other alpha modes
 keep their original draws.
+
+The quad fog variants also check the Xenos tiny-factor rules on the
+worker for the first two world and projection rows. Projection c21.y
+keeps its per-vertex check for horizontal billboards. The other live
+coefficients must have a nonzero exponent. A failed check selects the
+general quad transform and prevents merging with a specialized draw.
+
+The GREATER programs for these two quad materials have an additional
+variant for a regular UNORM color upload in slot 0 with a point or linear
+sampler. This pair requires an implicit zero-based quad with a 32-byte
+endian-2 vertex buffer in slot 95. The vertex input unit reads the two
+packed half pairs as R32G32_UINT from guest memory at draw time. Their
+original YX swizzle cancels the exchange
+of the halves in each 32-bit word. Each draw checks pixel c20 and the reference.
+RGB must be positive normal values at most one or positive zero. Both
+opacity and the reference must be positive normal values at most one.
+A tiny texture alpha then stays below the reference even after the
+original fog fade. The shader keeps the test for tiny sampled RGB and
+both operands of the fog blend. Only quads passing the same checks can
+join a batch that uses these programs. A different vertex address or
+extent starts a new batch. Adjacent game draws can share a slot-zero
+binding when the guest address, size and stride all match. Texture
+selection and the vertex reads still run for each draw. A list change
+or any intervening operation invalidates the remembered binding.
+
+The 20-byte `192d3813b5783765` strips paired with `8c68b792aaddd9f8`
+or `c7f64b7edffa560e` can use integer vertex attributes for GREATER draws.
+The same converted index snapshot supplies the maximum index. The full
+base and maximum must fit the original stream. Position keeps its YZX
+ordering, with byte color and UV decoded after fog to reduce register use.
+Active scrolling requires finite c80.xy. Missing bounds, incompatible
+input layouts and nonfinite scroll offsets use the original vertex fetch.
+
+The lit `683d2523aedf6e8e` strips paired with `c7f64b7edffa560e` use the
+same stream bounds and require `(flags & 0x1fe6) == 0x1ee2`. All four
+point lights keep their per-vertex radius checks. `strip_light_tests`
+counts lit strip draws checked for the shorter lighting program.
+`strip_light_used` counts those with bounded point lights and validated
+direction and color registers. A zero or subnormal W component in each
+direction contributes +0 before the ZXY dot product. Other light settings
+select the general strip program. Both paths combine the nonnegative
+light clamp with the tiny-value test for the three active directional
+lights and all four point lights. Attenuated RGB retains its per-channel
+test even when the input light registers are bounded.
 
 For a code-only iteration in the prepared devkitA64 container run
 
@@ -134,6 +241,14 @@ In an existing Linux build container with the smoke image dependencies, run
 `bash packaging/switch/host/run-smoke.sh 100 out/nx/smoke/example`.
 Use a new output path on each run so cached screenshots cannot pass a test.
 
+After building the smoke target in the ARM64 Linux container, run
+`python3 -B packaging/switch/host/instance_oracle.py` to compare
+the placement loop against the locally generated TU3 code. It needs
+`out/nx/shaders/default.img` for the original math constants. The
+test varies the camera, position, pose selection, part count and stream
+capacity. It checks the output records, counters and returned PPC context
+without launching the game or opening a save.
+
 ### Docker DLC cache
 
 The first test installs the staged packages normally. After guest startup
@@ -228,6 +343,9 @@ Draw records use a byte count separate from the initialized size of each
 buffer. Clearing a batch resets just the count. The next frame reuses the
 storage, including when the worker takes a batch or a delayed inline draw
 changes buffers. Only the recorded bytes are copied or replayed.
+AArch64 compares four vectors per device block and writes changed data
+directly into the reserved batch span. Surface headers use three vectors.
+The comparison run checks both surface masks and every live header.
 
 The worker queues a complete draw state and draw call together. The render
 thread receives the GPU addresses and a cached CPU copy of the 640 bytes
@@ -247,6 +365,16 @@ before postprocessing finishes. Extra readbacks after the fence or a
 failed wait restore the full wait. Only the final submission fence allows
 command or upload storage to be reused. Guest visibility stays at Swap.
 
+The Switch 7e3 color resolve reads unfiltered RGBA16F samples.
+Below 1/4 the RGB step is 1/512. Above that threshold, rounding
+the binary32 representation to seven fraction bits also handles
+exponent carries. The shader tests cover all 65,536 half encodings.
+Multisample resolves still round each sample before averaging and
+retain the original two-bit alpha conversion.
+For a single sample stored in RGBA8 UNORM, both 7e3 intervals below
+1/2 use the same 1/512 step. RGB above that threshold uses a 1/256
+step until it saturates at one. HDR textures keep the full range.
+
 For unscaled 32-bit big-endian tiled readbacks, the AArch64 worker writes
 four adjacent texels with one NEON byte swap. Unaligned starts, partial
 runs and other layouts use the scalar path. With `NG2_NX_VERIFY_STATIC=1`
@@ -255,12 +383,50 @@ the entire guest level, including untouched padding. Vulkan always waits
 for the full frame.
 
 The final pass uses a precompiled single bilinear sample for single-sample
-game images at 960×540 or 1280×720 fitted to a full 1280×720 window. For
+RGBA8 or RGBA16 UNORM game images at 960×540 or 1280×720 fitted to a full
+1280×720 window. For
 both sizes the original footprint filter evaluates to one sample at the
-same coordinates. The two programs share the same gamma lookup and
-interpolation. Movie textures, other viewports or sources and a failed
+same coordinates. Both gamma paths saturate positive channel values
+before scaling to 255. UNORM samples are finite. The general filter
+also maps NaN and signed zeros to +0 with an ordered comparison.
+White keeps the original last pair (254, 255) and interpolation weight 1.
+Movie textures, other viewports or sources and a failed
 pipeline preload keep the general footprint filter. The scene rendering,
 postprocessing, overlay and original presentation order are unchanged.
+When the single-sample copy overwrites the entire window it also replaces
+the initial black clear. Letterboxing, movies and blank frames retain it.
+
+On the threaded three-slot deko3d path, a game image of either size can
+acquire its display slot and record the image-ready fence in the current
+command list just before the first swapchain access. Offscreen scene work
+and the guest readback can then proceed during the display wait. Each list
+owns its fence through submission and retirement. The queue, submission
+count and final frame fence stay the same. Movies, keep-alive frames and
+tracing retain the original queue-wide wait.
+
+TU3's placement loop in `8235E1A0` updates the shared poses before
+emitting its instance rows. The ARM64 path reads the six frustum planes
+prepared on the first iteration. Each pose supplies one conservative
+bound for its children. A group entirely beyond a plane needs no matrix
+products. A group entirely inside still writes all of its rows. At a
+boundary, the original per-child test handles ambiguous sphere intersections.
+Invalid matrices, unusual layouts and exhausted streams use the guest loop.
+The last iteration always runs that loop to restore the outgoing register
+and scratch state.
+
+Two nonblocking caches (384 KiB of entry storage in total) reuse parent
+matrices only on an exact match of the input vectors and TU3 trigonometry
+constants. The camera and current animation are tested again on every
+batch. No stage identifiers, actor classifications or previous-frame
+visibility decisions are used. ARM64 smoke verification compares each
+predicted stream cursor, count and 48-byte row with the original code,
+and checks cached parent matrices against freshly computed values.
+
+With `perf.flag`, `NG2 NX placement` groups 32 swap attempts per line.
+Each pair gives the maximum elapsed nanoseconds for batches of up to
+1,024 placements and for larger batches completed since the last swap.
+Zero means no sample. These times overlap on the guest workers and
+include scheduling delays. They exclude the preceding pose animation.
 
 The Switch preloads five versions of vertex shader `928fe7bf0651686b`
 for instanced geometry with zero to four consecutive point lights.
@@ -274,7 +440,13 @@ index as it checks the range and uploads this snapshot. The specialized
 shader uses indexed vertex input for the mesh and the hardware instance
 ID for the three matrix rows.
 Adjacent statements with the same light predicate share one test and
-preserve the original arithmetic order. Each instance restarts the
+preserve the original arithmetic order. The directional programs reuse
+the masked normal for all active point lights. Each light computes its
+inverse length and direction only inside the original radius gate.
+A point inside the
+original radius test has a finite squared distance and a normal,
+positive clamped inverse length. The shader keeps the small-component
+test on the delta and on its normalized direction. Each instance restarts the
 strip with the original vertex order. Unknown states, malformed copies and
 failed preloads use the full index buffer and generic shader. The Vulkan
 test builds the same variants with the desktop shader interface and checks
@@ -316,13 +488,19 @@ Hardware instances also require an effectively zero W on c8 through
 c10 and normal c11 coefficients. An unsupported matrix keeps the
 original multiplication and all shadow coordinates.
 
-With directional lighting, each bit at offset 1780 enables ordered
-matrix products for instances sharing the same low five ID bits. The
-worker checks the final packed indices for indirect draws. A single
-invalid matrix keeps the original Xenos arithmetic for its group.
+For each group of 32 instance IDs, the worker writes the visibility
+and transform masks to the first two lanes of one shared register
+starting at c92. The last pair ends before the NDC transform at byte
+1720. Both masks use the final packed indices for indirect draws.
+With directional lighting, an exceptional matrix keeps the original
+Xenos arithmetic for that instance alone.
 Mesh positions must be zero or have magnitudes in [2^-48, 8]. Matrix
 coefficients must be zero or have magnitudes in [2^-48, 65536]. This
-does not change the tighter limits used for visibility. `transform_fast`
+does not change the tighter limits used for visibility. Both signs of
+zero pass through the existing masks in projection, shadow and light
+calculations. The ambient term applies its small-component check to
+the transformed Y normal. The reflection term checks the original
+dot product before doubling. `transform_fast`
 and `transform_indices` count eligible and total input indices after
 indirect compaction. `transform_mixed` counts the fast subset in draws
 that use both paths. These counters do not measure vertex invocations.
@@ -338,9 +516,10 @@ retains one masked instance. Smaller draws keep their original count.
 The smoke target gives its Vulkan upload buffer indirect usage and
 submits the same five fields as deko3d. Both paths keep every draw.
 
-Four aligned words of type `uint4` at shared byte offset 1472 hold up to
-512 visibility bits in the unused vertex declaration table for this pair.
-A zero bit keeps the full shading computation. Nonidentity NDC transforms,
+The sixteen pairs start at shared byte offset 1472 with a 16-byte stride
+in the unused vertex declaration table for this program. The first lane
+holds up to 512 visibility bits across the table. A zero visibility bit
+keeps the full shading computation. Nonidentity NDC transforms,
 unsupported coefficients and ambiguous boxes keep
 the bits clear. Larger draws use the generic shader and full binding.
 The Docker comparison checks the order and bytes of retained matrices
@@ -371,28 +550,67 @@ a packed normal and a single UV pair. These preserve the original
 half order, including the unused final word of the 24-byte stride.
 The 20-byte layouts share the integer attribute format used by the
 instance program. Their vertex buffer and transform are independent.
+The 20- and 24-byte colored strips with pixel shader `45fbd24ec456f394`
+read the color bytes in order 1, 2, 3, 0 directly from the packed word.
+This combines the guest byte swap and the ZYXW swizzle. Each channel
+still uses the original unsigned 8-bit normalization.
+The lit strip groups repeated tests of the same predicate during
+light setup. Its color accumulations retain their original predicates
+to preserve the result when multiple inputs carry different NaNs.
+Four mesh programs use the same rule for directional and point lights.
+
+For dynamic fog, the near and middle tests both select a zero base
+color. They now share a single condition. Inside the near plane the
+interpolation weight is already zero, so the Xenos zero multiply masks
+the color difference even when it is nonfinite. These programs retain
+the original ordered distance tests, opacity calculation and ramp
+constants. They do not assume that the fog distances are sorted.
 
 The four skinned pairs and one depth pass use 28, 32, 36,
 44 or 48 bytes. The 32-byte skinned layout and a static mesh share a
 stride. The program pair selects the layout. The skinned version reads
 its two joint bytes in XY order, keeps its packed normal in XYZ order,
 and reads the blend weight from the big-endian half at byte offset 24.
+The vertex programs extract three signed 11/11/10 fields from one
+word at bit offsets 0, 11 and 22. Normalization keeps the original
+divisions and clamps each finite result with a maximum against −1.
+On the first eligible bind the CPU converts slot 95 to native word and
+half order. Byte indices, signed zeros, NaN payloads and strides stay
+intact. Maxwell reads packed pairs directly. A lazily allocated 8 MiB
+buffer holds eight pages, each reused only after all referencing frame
+fences complete. A change to any covered 4 KiB shadow page invalidates
+the entry. Dynamic streams, memory exports, overlapping late copies and
+cache exhaustion fall back to the general vertex program.
 The renderer checks the end of the last referenced vertex using
 64-bit arithmetic. A short stream or an incompatible layout takes the
 original fetch path. Skinning keeps the two joint IDs, original half
 weights and the pose captured at Swap. A positive or negative zero
 weight contributes exactly +0 in Xenos arithmetic, so the shader reads
 only the first three matrix rows in that case. Every other bit pattern,
-including a NaN, evaluates both joints. Position, normal and tangent use
+including a NaN, evaluates both joints. The Switch uniform buffer reserves
+space for 256 joints of three 16-byte rows each. Packing stops after the
+highest joint ID across all draws sharing that pose, including zero-weight
+IDs and unreferenced vertices in each converted stream. The shader computes the joint
+address once and uses constant offsets within its 48 bytes. The checks
+following the palette still start at byte 12,288.
+The depth, d03a and e70e programs finish a zero-weight vertex inside
+the branch. They use the positive zero stored at byte 12,296 for the
+final add in the original operand order. Tangent programs retain the
+shared final add for both branches.
+Position, normal and tangent use
 the original component order, tiny-value semantics and final addition.
 
-While byte-swapping a pose, the uploader counts consecutive matrices
-starting at joint zero with all 12 magnitudes between 2^-48 and 2^10
-inclusive. The first failing matrix ends the count. The guest read stays
-at 12 KiB. A local trailing uint4 stores the count in X, with the uniform
-allocation rounded up to 12,544 bytes. Each joint inside this range
-can omit redundant coefficient checks. Position inputs retain their
-tiny tests. A nonzero packed normal or tangent component has magnitude
+While byte-swapping a pose, the uploader records the first two joints
+with any coefficient magnitude outside [2⁻⁴⁸, 2¹⁰]. It stores their
+indices in X and Y of the trailing uint4, using 256 for a missing index.
+The guest read stays at 12 KiB and the uniform allocation at 12,544 bytes.
+The 36, 44 and 48 byte layouts omit redundant coefficient checks for
+joint indices below Y and different from X. The 28 and 32 byte layouts
+keep the single comparison against X. Both joints share the position
+input's tiny tests and keep the
+W, Z, X, Y sum order. Other joints use the original unmasked position
+and full dot products.
+A nonzero packed normal or tangent component has magnitude
 at least 2^-10, so its products cannot underflow. Higher joint IDs
 keep the original arithmetic. Weight tests and blending are unchanged.
 The Docker check recomputes the count from the original big-endian bytes.
@@ -409,6 +627,17 @@ change a negative zero or quiet a signaling NaN. The shader still
 checks each vertex factor and preserves the original sum order.
 Other matrices use the original projection. Docker compares the
 registers with the actual upload and checks the scalar decision.
+
+For the depth-only skinned strip, the pixel program can only reject
+missing joints. The special case requires a single D32_FLOAT_S8_UINT
+attachment, one sample, no color writes, no alpha test or alpha to
+coverage, the checked orthographic vertex program and all four c30
+lanes equal to the unused ID 65535.1f. The interpolated joint ID starts
+as a byte plus 0.1, so it cannot match an unused ID. In that case the
+pipeline omits the fragment shader while preserving the 28-byte vertex
+input, depth comparison, polygon offset and stencil state. Any cut,
+missing register or unavailable pipeline keeps the original test.
+
 Geometry and fragment shader generation checks reject any read of the
 old fetch descriptors from these native input programs.
 
@@ -423,7 +652,8 @@ The draw worker can also validate uniform light components once for all
 vertices in a draw. Separate versions keep location 7 when shadows
 require it. This path requires normal finite xyz values in c71 through
 c78, zero or subnormal w in c71 through c74, and a finite normal
-specular color and power in c67 when read. Instance draws also require
+specular color in c67 when read. The directional specular power c67.w
+must be finite and at least 2⁻¹¹⁹. Instance draws also require
 a finite c32.w. The instance and nine mesh profiles that select a
 single light intensity before multiplying it by RGB also require
 strictly positive normal c75 through c78 RGB values. This preserves
@@ -433,7 +663,7 @@ On the same draw the worker checks the first three
 projection rows starting at c21 or c29. The second row's x coefficient
 remains dynamic. All other coefficients used by this specialization
 must be normal and finite. Selected programs also validate c69.xyz and
-either the identity transform or its y column in c4 through c6. The
+the identity transform, its Y column or an upright basis in c4 through c6. The
 per-program conditions are shared by the Vulkan and deko3d builds.
 The selected shader still applies the Xenos tiny-factor
 test to each vertex operand. The direction dot products keep their
@@ -445,6 +675,78 @@ three terms of the dot product and keeps the fourth tiny-factor check.
 Three programs also reuse the squared distance from the fog calculation
 for specular lighting. The camera's fourth component stays independent.
 The generator verifies the operand order and rejects intervening writes.
+
+For the checked shadow and specular programs the logarithm
+feeds an exponential, either directly or via a finite normal exponent.
+The closest binary32 inputs on each side of one already have an absolute
+base-two logarithm above 8×10⁻⁸. Both signs of zero give the same
+exponential. This lets the shader omit the tiny-factor test on this
+intermediate result. The directional terms also omit the logarithm
+clamp. After the ordered maximum with zero, the only exceptional log
+values are infinities. Scaling either signed maximum finite value by
+the minimum allowed power already puts the exponential outside the
+binary32 range, giving the same zero or infinity. Other powers use
+the original path. The variance shadow filter keeps its logarithm
+clamp, exponent and sample positions.
+The four instance and mesh specular terms test the sign of each dot product
+together with the magnitude of its power. Positive subnormal dots
+still enter the logarithm. The checked positive exponent makes the
+fully masked contribution zero for any nonpositive or unordered dot.
+Mesh programs with signed colors select zero after multiplication.
+If consecutive exponent and color instructions have the same predicate
+and leave it unchanged, one branch covers the complete term.
+For the two mesh shaders that sample the shadow map conditionally,
+one test controls both the sample and the fully lit fallback. The
+three-texture shader keeps separate writes to its packed color.
+
+The normal-mapped materials check tiny view components before
+normalization and mask the reflection scalar once. Both reflected
+dot products still use the original component order. The two detail
+diffuse products combine the nonnegative clamp and the tiny test.
+When the power in c8.w is finite and at least 2⁻¹¹⁹, both specular
+products check the original dot together with its powered magnitude.
+Only positive dots contribute, including positive subnormal inputs.
+At zero and positive infinity the clamped and unclamped logarithms
+lead to the same exponential endpoints.
+All other powers use the original program. Each directional specular
+intensity and both detail diffuse intensities now share one scalar
+tiny-operand test across RGB. The finite light colors can only change
+the sign of a masked zero. The next masked multiply consumes that
+zero before any sign-sensitive use.
+
+The directional mesh programs use an ordered comparison for the
+nonnegative light intensity before the fog calculation. When a color
+multiply immediately follows the clamp, one comparison against the
+smallest positive normal handles both steps. In the four signed-color
+programs each optional diffuse light evaluates its dot, clamp and color
+under a single copy of the original predicate. The shader still selects
+positive zero after the product for signed colors. Point colors retain the
+per-channel mask. The specular logarithm still takes positive subnormals.
+
+On the two normal-mapped character materials the reflection term
+checks the dot product once before doubling it. This preserves the
+zero result for a subnormal whose double would be normal. The component
+checks for the decoded normal and both following dot products stay
+in place. The latter treat either sign of zero as positive zero.
+
+Four skinned vertex programs normalize a point light direction inside
+the existing range test. The distance and comparison still run for
+every enabled light. Passing the test proves a finite squared length.
+For a zero length the skinned and instanced shaders select the maximum
+finite float. Other lengths take the same reciprocal square root, whose
+result is already in range. Both attenuation formulas keep the original
+color addition order. The generator checks all four translated light
+blocks for each program and each attenuation formula.
+
+Nine static vertex programs use the original distance plus a positive
+1e-6 bias. The radius test excludes non-finite distances. For a light
+inside its radius, the reciprocal and distance squared cannot be tiny.
+The shader computes the direction inside this branch and keeps the
+component checks on the delta and the active attenuation coefficients.
+Vertices outside the light still evaluate the same distance and radius.
+Four mesh layouts share the test for six consecutive operations. The
+last RGB addition retains a separate test to preserve the selected NaN
+when several operands are exceptional.
 
 The deko3d translation removes eight constant zero outputs after the
 locations are assigned. All TU3 pixel programs and the rectangle geometry
@@ -468,6 +770,23 @@ and software rasterizer. Sampling follows the game's roughly one-second
 reports, so frame boundaries are approximate. Run each build separately
 with the same `LP_NUM_THREADS` setting. Use the full chapter test to check
 the transition into gameplay.
+
+To cover the two Chapter 1 credit overlays and then enter combat in
+the isolated Linux renderer, use a fresh directory and run one game
+instance at a time.
+
+```sh
+NG2_NX_TEST=chapter NG2_NX_CHECK_CAPTIONS=1 NG2_SKIP_CUTSCENES=1 NG2_DRAW_WORKER=1 \
+    bash packaging/switch/host/run-smoke.sh 1800 out/nx/smoke/chapter-credits
+```
+
+The driver waits until both captions have appeared and the script
+has returned to a single refresh before pressing the skip button.
+Only during scenario 9, event 3 may a standalone layer 80 leave the
+intermediate render enabled. A pause, another menu layer or a fullscreen
+movie still blocks it. The simulation clock, input and actual menu
+handling are unchanged. The Linux run tests eligibility. The deadlines
+and queue depth still determine how many extra renders actually fit.
 
 For per-frame diagnosis inside the Linux build container, use a fresh output
 directory. Keep this separate from the run with static data checks enabled.
@@ -573,9 +892,19 @@ used by the test and its helper after running both on the same input.
   notification wakes it immediately. Only an observed zero releases it.
 - AArch64 uses NEON for sphere visibility, vector accumulation and
   64-byte pose reads. The local build also lowers independent VMX dot
-  products and multiply/adds in two visibility and six part, cloth, twist
-  and spring routines. It preserves arithmetic order, memory operations
-  and guest calls. The generated game files stay unchanged.
+  products and multiply/adds in two visibility tests, two scene transforms
+  and six part, cloth, twist and spring routines. The segment test shares
+  local registers with the two visibility callers. Two point transforms
+  skip guest stack temporaries when all operands are aligned. The generated
+  game files stay unchanged.
+- TU3 heap copies of at least 32 bytes and fills of at least 16 bytes use
+  the host C library on ordinary virtual heaps. Overlapping copies and
+  special mappings keep the guest routines.
+- XAudio2 uses NEON for the 256-sample delay and three-tap stereo mix.
+  Both keep the previous block's output sample, ring position updates
+  and multiply-add rounding. Short dependent delays and aliased
+  buffers keep the guest path. The comparison run checks every output byte
+  and the complete effect state against TU3.
 
 For a comparison run use
 `NG2_NX_VERIFY_STATIC=1 NG2_SKIP_CUTSCENES=0 bash packaging/switch/smoke.sh chapter 3900`.
@@ -588,6 +917,21 @@ Linux run with `NG2_NX_NATIVE=0` selects the guest implementations for
 diagnosis. Neither variable is present in the NRO.
 
 ### Buffer reuse and checks
+
+Mission 01 and 09 loading can prepare selected BC textures until the
+first live HUD. Array prefixes use texture dimensions, formats and
+relative page distances. Unknown packs load on demand. A prepared image
+still has to pass the live key and content checks. With `perf.flag`,
+`NG2 NX mission pack` reports work completed and consumed by the first
+HUD. The loader skips long runs unused by the starting camera. Ready
+entries survive the next 24 swaps to cover enemy spawns. No new speculative
+uploads run during this grace period. The later texture summary includes
+hits during cleanup.
+
+A small directory caches stable texture map nodes. Every hit requires
+all six fetch words to match and still follows the normal invalidation
+and content checks. A frame-local page map filters late copies before
+checking exact byte overlap for native vertices and fullscreen draws.
 
 Large geometry buffers and mipmapped block-compressed textures that stay in
 use for consecutive logic frames can enter the renderer's existing four-
@@ -607,8 +951,10 @@ run also compares every such bind against live guest memory.
 
 Set `NG2_NX_VERIFY_STATIC=1` for a full Docker chapter run to compare the
 extra reused ranges against guest memory. The render thread also checks
-the complete 1,760-byte shared constant block against its hash at enqueue
-time. The test stops on stale data and requires the queued draw, geometry,
+the 1,760-byte shared constant block against its hash at enqueue time.
+Instance draws exclude the region updated at Swap. The worker separately
+checks the uploaded visibility and transform bits against the matrix
+snapshot. The test stops on stale data and requires the queued draw, geometry,
 texture and preloading checks to run. Leave this unset when
 measuring CPU time. `NG2_NX_AUDIO_STATS=1` logs the number of 256-sample
 blocks consumed and empty ticks in each 938-tick interval of the silent
@@ -790,8 +1136,21 @@ Keep these durations separate, since both can overlap other work.
 When mesh counters are present, the analyzer checks the lengths and
 instance counts of every complete 32-attempt gameplay window.
 
+The Mission 09 report also separates the first 126 contiguous combat
+intervals for comparison with the 0.1.123 recording. It never joins
+intervals across a menu or counts a partial batch as a full sample.
+Validation and handoff totals include only the complete 32-attempt
+groups within each range. Handoff stages use early releases as their
+denominator. Job timestamps are per attempt, with missing events
+excluded from age medians. These times overlap other CPU and GPU work.
+The full run and the strict 60 FPS check still include every combat
+interval.
+
 To estimate the CPU contribution, collect comparable Mission 09 runs in
-Docker with native verification disabled. Use a baseline from the same
+Docker with native verification disabled and `NG2_NX_TRACE_DIR` unset.
+The analyzer warns about nonempty host trace files beside a capture.
+Layout and sampler tracing can add work even when verification is off.
+Use a baseline from the same
 build as the Switch capture. Repeat either option for multiple runs.
 
 ```sh
@@ -882,6 +1241,14 @@ timings can change together. Only the measured input is used by `--check`.
   consecutive body-part cuts sharing one predicate use a single discard
   after the same four ordered comparisons. The counters describe draw
   calls and cannot measure fragment work.
+  Four static or skinned materials receive a zero opacity contribution
+  from TEXCOORD5.w. The build checks every paired geometry variant before
+  folding that input. The base texture still controls opacity, and the
+  shader keeps the detail color, original addition and alpha test.
+  Seven pixel programs issue independent texture reads together. The
+  compiler checks the sampler slots and unmodified input coordinates
+  and keeps each read inside its original straight-line block. One
+  material issues its specular read later to limit register usage.
   `lighting_hits` out of `lighting_draws` counts the draws using a preloaded
   vertex variant within thirteen original pairs and four additional
   pixel shader matches. `lighting_used` and
@@ -895,12 +1262,58 @@ timings can change together. Only the measured input is used by `--check`.
   enabled point-light slot in the live mask. A normal squared-distance
   coefficient and a zero or subnormal linear coefficient let it replace
   the second product with +0 at its original position in the sum.
-  Lights with a different attenuation curve use the general transform.
+  The full curve retains both products. With a valid light basis,
+  `point_checks` counts mesh draws that also test the active radii,
+  RGB colors and attenuation coefficients. `point_bounded` counts
+  draws with the checked values and absolute Y and Z light coordinates
+  in [2^-16, 2^16], allowing positive zero for colors and the linear
+  coefficient. Subtracting either coordinate from a binary32 value
+  then yields zero or a magnitude of at least 2^-40 for finite inputs.
+  Inside the radius the attenuation denominator has a finite, normal
+  reciprocal. The bounded curve multiplies squared distance and
+  distance by their original coefficients in order. When the square
+  is subnormal, even the largest allowed coefficients leave both
+  products too small to change the sum with the constant term.
+  For static meshes, the positive distance bias bounds
+  the inverse distance and packed normals are finite. The ZXY dot
+  product checks the X direction after scaling. On Switch, the vertex
+  multiply flushes tiny inputs to signed zero and the dot product
+  restores positive zero. The build checks the GM107 multiply flags.
+  The portable shader keeps both checks. The other two bounded lanes
+  are zero or normal. Without the position bounds the dot product
+  still checks all three scaled lanes inside the radius. The resulting
+  intensity is checked once before applying all three color channels.
+  For skinned models each bounded light checks positive intensity
+  and retains the individual zero color channels. Two skinned programs
+  also reuse a masked normal across the four range tests. The tangent
+  programs retain the original dot products and component masks. A failed
+  bounds check uses the directional or general geometry program for the draw.
+  The directional static mesh programs keep all three direction tests
+  for unrestricted point lights. They can still use packed normals
+  directly for diffuse lighting and identity transforms. The identity
+  programs normalize the packed Y component with a finite scale even
+  for the zero vector, keeping the WZXY sum and the RGB mask. The build
+  verifies the normal register remains unchanged through those reads.
+  The 7769 and d7a4 programs require all three rows of c4 through
+  c6 to pass the identity test too. The d7a4 shader keeps its ZXY input
+  order and the full per-channel ambient test. The cf9d and 628d programs
+  accept rotations around Y. Their XZ coefficients remain dynamic, and
+  the worker verifies the other eight coefficients before each draw.
+  Where specular lighting reuses a packed normal, the reflection still
+  tests the eye dot product for tiny values before doubling it. The
+  builder checks that the normal survives the fog calculation unchanged.
+  When a packed mesh projects a shadow, the worker checks c150.xyz for
+  zero or magnitudes from 2^-48 to 2^10. The vertex shader can then
+  multiply the packed normal by the shadow direction directly. It keeps
+  the ZXY reduction and positive zero on cancellation. Paired programs
+  and draws without projected shadows skip the check.
   For repeated dot products the vertex shader checks tiny normal or
   reflection components once per vector. All four light directions,
   ordered comparisons, color sums and specular powers are preserved.
-  The tangent-space programs 7d7b and c0a0 only share this check for
-  reflections and keep the original diffuse calculation.
+  For diffuse lighting, the tangent-space programs 7d7b and c0a0 reuse
+  the first light's three tiny-component tests. Each light still masks
+  its product after multiplication, preserving the texture coordinate
+  calculations that also use the tangent basis.
   Two normal-map programs also use the checked directional vectors for
   the tangent basis. Light range, shadow coordinates and all active
   color contributions are preserved.
@@ -924,9 +1337,13 @@ timings can change together. Only the measured input is used by `--check`.
   An optional instance program shares the squared camera distance
   between fog and reflection. It requires a unit camera W, negative
   near distance, validated fog ramps and a black far color. Other
-  values keep the original directional program. For each active
-  point light the short program requires zero or subnormal linear
-  attenuation. Other coefficients use the complete polynomial with
+  values keep the original directional program. The active point
+  lights must also meet the mesh bounds for the radius, Y and Z
+  coordinates, RGB and attenuation. This lets each instance share the
+  same draw-level checks. With zero linear attenuation, a subnormal
+  squared distance contributes less than 2⁻¹¹⁰ before the addition
+  of a constant of at least 2⁻¹⁶. That sum rounds to the constant.
+  A positive bounded linear term uses the complete polynomial with
   the same distance reuse. All paths use the same pixel shader,
   shadow policy and visibility decisions. Of the input indices on
   directionally lit instances, `instance_points` counts those with active
@@ -935,6 +1352,10 @@ timings can change together. Only the measured input is used by `--check`.
   On validated fog draws the near interval scales its color directly.
   The middle and far calculations run on the other branch. Both original
   thresholds are strict, including at the end of the middle interval.
+  The middle ramp computes the distance weight once for color and
+  opacity when the second slope is between 2^-26 and 2^32 inclusive.
+  This makes the middle weight finite and either zero or normal.
+  Other slopes use the original fog arithmetic.
   A negative middle color retains the general path.
   Static and skinned meshes can also simplify the fog ramps after
   validating c43 through c46. They retain their own distance and
@@ -952,8 +1373,14 @@ timings can change together. Only the measured input is used by `--check`.
   These are input indices, including repeated references to a vertex.
   The five instance flag sets all enable four directional lights.
   When the direction and color registers pass validation, the vertex
-  shader prepares the normal and reflection vector once. It keeps
-  the original per-light powers, channel order and accumulation order.
+  shader prepares the normal and reflection vector once. Each diffuse
+  dot uses one ordered comparison against the smallest positive normal
+  before multiplying by positive RGB. The point lights use the same
+  threshold inside each radius test and retain their per-channel mask.
+  The shader tests the Z coordinate once for the first projection add. Later
+  projection terms keep their component tests. The specular dot
+  preserves every positive input to the logarithm, including subnormals.
+  The per-light powers, channel order and accumulation order are unchanged.
   `matrix_bound_bytes` and `matrix_copy_bytes` compare the declared matrix
   ranges to the uploaded prefixes. Cached ranges in older builds may not
   have required a copy. `mesh_copy_bytes` and `mesh_draws` measure the extra
@@ -965,9 +1392,12 @@ timings can change together. Only the measured input is used by `--check`.
   input, preserving the original order. An entirely clipped batch retains
   one masked instance so the original draw command remains in place.
   Actual vertex invocations and GPU time require separate measurements.
-- `NG2 NX geometry` covers the same 32 attempts. `skin` and `depth`
-  count skinned draws, and `palettes` counts distinct 12 KiB poses packed
-  at Swap in the original snapshot order. `mesh` counts static draws using
+- `NG2 NX geometry` covers the same 32 attempts. `intact_casters` counts
+  depth-only draws that used the intact joint path. `skin` and `depth`
+  count skinned draws, and `palettes` counts distinct poses packed at
+  Swap in the original snapshot order. `NG2 NX skin cache` reports
+  converted and reused streams and compares packed joint counts with
+  full 256-joint palettes over the same attempts. `mesh` counts static draws using
   20-, 24-, 28- or 32-byte integer vertex inputs. This includes two
   depth-only strips that read just XYZ at a 20- or 32-byte stride when
   c21–c24 match the orthographic projection. Other projections retain
@@ -983,14 +1413,45 @@ timings can change together. Only the measured input is used by `--check`.
   `tone` covers tone mapping and `fades` counts the
   guarded full-screen material. Within the `tone` draws, `exposure` counts
   quads with two single-level 1×1 R32 resolves sampled at the center.
-  The vertex shader evaluates their exposure terms once per vertex.
-  The scene, bloom, per-pixel luminance and alpha remain in the pixel
-  shader. Luminance and the final scale share the zero and subnormal
-  tests for scene RGB. Bloom applies the same scale to four channels
+  The vertex shader evaluates their exposure terms and masks tiny
+  inverse white factors once per vertex. The pixel shader still tests
+  the per-pixel luminance product. The masked quotient and the clamped
+  second reciprocal can be multiplied directly before the RGB mask.
+  The pixel shader issues the scene and bloom reads together at the
+  original UV before evaluating luminance. It keeps the bloom sum and
+  alpha test after the highlight clamp.
+  Luminance and the final scale share the zero and subnormal
+  tests for scene RGB. The following multiply masks a tiny tone
+  numerator. The highlight clamp retains the ordered comparison and
+  the original minimum, which only runs on non-NaN inputs.
+  The brightness downsample prepares six coordinates up front and
+  then one more per sum until all sixteen are ready. It preserves the
+  original sampling and accumulation order. The separate
+  bloom blur accumulates six RGB pairs in sequence.
+  It keeps all twelve texture samples, the reversed operands of the
+  last pair, each tiny-product mask and the original alpha test.
+  Only these two filters and the vertical shadow blur opt into UAM
+  texture clustering. The vertical blur prepares all four coordinates
+  ahead of the reads. The same scheduling applies to their alpha variants.
+  The tone pass applies the same bloom scale to four channels
   and adds the original scene alpha. Other layouts retain all four
   pixel samples.
   The count of single-sample particle draws
   using the GREATER comparison is `particle_greater` out of `particle_tests`.
+  `particle_no_fog` counts uses of the paired strip programs when the
+  game has already disabled fog on that draw.
+  `particle_unorm` counts eligible color products on the two world-space
+  quad materials, including the individual inputs to an instanced draw.
+  The fading quad uses its nonnegative opacity directly for the tiny
+  input test. The fog term keeps its magnitude check, and the alpha
+  comparison uses the original threshold after the fade.
+  `particle_stream` counts strips using integer vertex attributes. This
+  can overlap with `particle_no_fog` on a strip.
+  `particle_ramp` counts draws from `particle_stream` and `particle_unorm`
+  that selected the checked ramp program, before batching.
+  `vertex_reuses` counts repeated slot-zero bindings omitted for adjacent
+  draw records. `quad_reuses` counts the subset using the 8-byte quad
+  stream. Neither counter measures eliminated draws.
   `particle_candidates` counts eligible quads and `particle_merged` counts
   submissions saved by instancing adjacent quads.
   `particle_saved` counts merged quads that also avoided a fresh
@@ -1010,6 +1471,20 @@ timings can change together. Only the measured input is used by `--check`.
   slot 1 supplies the second texture of the detail material. The draw
   must use a single sample, no alpha test, no alpha-to-coverage and a
   regular non-anisotropic sampler. Resolves keep the general shader.
+  With shadows disabled, `normal_material_used` out of
+  `normal_material_tests` counts draws using the shorter normal-mapped
+  program. Two checks cover the normal map in slot 2 and the color
+  texture in slot 0 (c977 and 7f43) or slot 1 (5e3a). These draws also
+  validate the active light and specular factors in c8, c10 and c12.
+  The 5e3a shadow and normal material programs test the detail mode
+  once. When enabled, the brightness adjustment still doubles the base
+  RGB before multiplying by the detail sample. Alpha stays independent.
+  For the c977 and 7f43 skinned pairs, `normal_joint_tests` counts
+  draws that also check the four hidden joint IDs. `normal_joint_used`
+  counts the subset with all four IDs unused. A live ID selects the
+  same normal-mapped material with the joint clip enabled.
+  The general material keeps the same reflection dot product reuse
+  when a check fails.
   With shadows enabled the same descriptor checks apply to the second
   texture for f7be, 855d and 6a0b and the first for 1de6 and 981c. Each
   program retains the complete alpha product, variance tap and fog
@@ -1027,7 +1502,9 @@ timings can change together. Only the measured input is used by `--check`.
   checked directional lights and fog. This count belongs to `directional_used`
   and excludes the `point_inputs` draws above.
   For the no-light, slot-0 and dark variants the four enable bits must
-  match 0 or 1 exactly. Other masks, both
+  match 0 or 1 exactly. When the only enabled point light has zero
+  RGB, two UV programs share the same radius predicate for the zero
+  assignment and color addition. Other masks, both
   tangent-space skin programs and unavailable variants keep the dynamic
   tests. Directional lights, attenuation, shadow and joint tests remain
   active wherever the original shader used them.
@@ -1036,10 +1513,32 @@ timings can change together. Only the measured input is used by `--check`.
   that pass the flag checks. On these draws the worker checks pixel c1.y
   for a finite normal number and c1.z for exactly 1. Three normal-mapped
   programs also check the light colors and bump factors in c8, c10 and
-  c12. `bump_used` out of `bump_tests` reports this subset. A missing
-  constant or a failed check selects the original program. This moves
-  only uniform checks out of the pixel loops. Each pixel keeps the
-  varying zero and subnormal checks, the log and the exponential.
+  c12. These three require a regular UNORM upload in slot 2 with a
+  point or linear sampler. `bump_used` out of `bump_tests` reports this
+  subset. A missing constant or a failed check selects the original
+  program. The decoded normal uses the same component order and inverse
+  square root. Adding 2⁻¹²⁶ to the squared length preserves every nonzero
+  binary32 sum, since the smallest possible nonzero sum is 2⁻⁴⁸.
+  A zero-length vector stays zero. Both light directions
+  retain the tiny-component masks. Their diffuse and specular dot
+  products select positive values with an ordered comparison, giving
+  zero for an overflowed length even with infinite inputs. Reflection checks the
+  dot product for tiny values before doubling it. The logarithm,
+  exponential and texture samples remain per pixel.
+  With shadows disabled on the guest draw, the three normal-mapped
+  UNORM programs keep the tiny-color checks without multiplying by
+  one. The single-albedo pair combines the sample and product tests
+  before accumulation. Fog and opacity retain separate tests.
+  With shadows active the same materials apply their tiny-factor
+  masks after multiplying the rounded RGB product by the evaluated
+  shadow factor. They keep the intermediate magnitude test and all
+  texture samples.
+  Five other UNORM shadow programs carry RGB masks through consecutive
+  texture and light products. Each stage retains its own rounding and
+  tiny-value comparisons. The opacity channel keeps its original multiply.
+  The 3a55 and 5d68 intact-joint programs also combine their RGB masks
+  before adding the detail color, with a separate test of the shadow
+  factor on shadowed draws. Draws with hidden joints keep their clip.
   The detail shader with two
   color textures keeps the original shadow calculation. `shadow_draws` counts candidate
   draws on the full directional path, including hardware instances.
@@ -1048,18 +1547,51 @@ timings can change together. Only the measured input is used by `--check`.
   clear. Two mesh shaders also check texture blend flags. They keep the
   shadow map, its coordinates, per-pixel tests and all texture taps.
   After the fetches, pixels for which TU3 selects a factor of one can
-  bypass the variance, reciprocal, logarithm and exponential. The other
-  pixels keep the guest's calculation order. The shader build checks
-  each original instruction sequence before selecting this path.
+  bypass the variance, reciprocal, logarithm and exponential. This
+  includes positive subnormal weights where the original multiply
+  returns zero and the final shadow factor is one. Two terrain shaders
+  test for positive weights before reading the shadow map. Their
+  additional tiny-weight check follows the read, keeping the same
+  texture derivatives. The other pixels keep the guest's calculation
+  order. A non-tiny bias limits
+  the reciprocal to 2^126. The variance exponent is exactly one, so
+  clamping the logarithm to [−128, 128] preserves the subsequent
+  tiny-value test. Specular highlights keep their original bounds.
+  The shader build checks each original instruction sequence before
+  selecting this path.
   On four skinned shader pairs, `joint_tests` counts checks of the four
   hidden joint IDs in pixel c30. `joint_intact` counts draws with four
   exact 65535.1f sentinels. The vertex shader exports a byte index plus
   0.1, so the joint clip cannot match on these draws. A live ID in any
   lane keeps the original clip. Texture alpha and shadow tests still run.
+  The c977 and 7f43 programs issue independent diffuse and normal reads
+  together after any joint clip. The shadow variants also start the
+  moment read there. Without shadows, 7f43 starts the specular read
+  alongside reflection math to limit the number of live registers.
+  Of these intact draws, only `joint_color` also passed the regular
+  UNORM texture and sampler test in slot 0 for the shorter program.
+  For the 3a55 and 5d68 materials with shadows disabled, the worker
+  reports `joint_material_used` out of `joint_material_tests`. Both
+  programs require the matching skinned vertex shader, the same four
+  unused IDs and a regular UNORM color texture in slot 0. The paired
+  vertex shader always writes zero to the detail opacity channel.
+  Main texture opacity, detail RGB and fog keep their original order.
   These counters measure draw selection only. They cannot tell how many
   pixels took the branch.
   Each filter retains its sample offsets
   and weights. A different source size selects the original shader.
+  `depth_replaced` counts full 960×540 scene depth conversions superseded
+  before a read. A full depth clear can rotate to one spare D32S8 image
+  when neither attachment has ever used stencil. This retains the old
+  depth until the next resolve. `depth_restored` counts deferred conversions
+  performed on demand, including before a partial overwrite, sampling
+  or reuse of a live source. Multisampling stays on the original path.
+  `direct_depth` counts horizontal shadow draws that read the original
+  512×512 depth view. The five red-channel taps retain the guest point
+  sampler and offsets. A second spare image keeps this depth available
+  across clears of both depth and stencil. `shadow_replaced` counts
+  superseded conversions and `shadow_restored` counts those performed
+  on demand for other reads or writes. These counters require `perf.flag`.
   `target_swaps` counts copies avoided once the old surface has been
   cleared or completely overwritten. `restored` counts copies that proved
   necessary. A full replacement requires exact vertex positions, matching
@@ -1070,8 +1602,18 @@ timings can change together. Only the measured input is used by `--check`.
   submission fence still protects the command storage.
   `pyramid_cuts` counts 15-image RGB batches signaled immediately after
   the last copy. `rgb_swaps` is the subset of `target_swaps` for the
-  64, 16 and 4 pixel square R32 targets. Each qualifying draw must cover
-  all three targets. The 1×1 history stays on the ordinary resolve path.
+  64, 16, 4 and 1 pixel square R32 targets. Each qualifying draw must cover
+  all three targets with blending disabled. The 1×1 measurement and
+  adaptation draws still sample the resolved images, including the
+  previous exposure. The readback batch retains all 15 values and its
+  original completion point. Only the redundant EDRAM copy can be elided.
+  `small_swaps` counts the separate subset for 128×128 R32 and RGBA8
+  passes and the 242×137, 160×135 and 160×90 RGBA8 bloom passes.
+  The original draws and texture samples remain. The Gaussian pass
+  uses source alpha and a zero destination factor on all channels.
+  Before discarding the saved surface the renderer checks the specific
+  shader pair, output mask, vertex declaration and submitted corners.
+  A partial write or a later use needing the old target restores it.
 - `NG2 NX draws skin_mesh_blend` samples one draw per category every
   fourth frame on 960×540 targets before tone mapping. The categories
   cover palette-driven skinning, direct or instanced mesh draws and
@@ -1086,7 +1628,11 @@ timings can change together. Only the measured input is used by `--check`.
 - `NG2 NX stages` records the first occurrence of each pass on every
   fourth frame. Each record gives the attempt, list duration, and
   nanosecond offsets for shadow geometry, horizontal and vertical filters,
-  the scene, tone mapping, composite, UI, presentation and readback.
+  the scene, tone mapping, composite, UI, presentation, readback and
+  (since 0.1.43) the display copy. On deko3d, the interval from
+  `present` to `blit` brackets the recorded image wait including marker
+  overhead. It is already in the list duration. Vulkan smoke tests exercise
+  the markers with the original semaphore, so they cannot time this wait.
   `-` means no mark. The order of execution can change, so `mission09.py`
   sorts the observed boundaries for each frame and reports adjacent
   intervals, including any intervening work. `--csv` keeps all frames,
@@ -1130,16 +1676,49 @@ completed reporting window has a common `seq` number.
 
 ## Reusing one Switch capture
 
-The Switch uses hardware depth compression with ZCull disabled. For an
-isolated comparison, `uncompressed.flag` beside the NRO disables depth
-compression at launch. Remove this file to restore the default. The desktop
-Vulkan smoke run cannot test this hardware setting.
+The Switch uses lossless depth compression and hardware ZCull. The first
+bind of each new physical depth image invalidates the queue's previous
+depth hierarchy, including when the allocator reuses a GPU address.
+Depth copies keep plume's invalidation. The stencil state, depth bias,
+shader tests and draw order stay unchanged. For a hardware comparison,
+place `nozcull.flag` beside the NRO to disable ZCull at launch or
+`uncompressed.flag` to disable depth compression. Remove the corresponding
+file to restore the default. The desktop Vulkan smoke run checks the
+first bind but cannot exercise either hardware feature.
 
 After DLC installation the launcher preloads the mission sprite and one
 menu range from `other.ng2` (11.63 MiB total). Only exact read-only file
 and range matches can use the data. Missing, short or writable resources
 continue through the SDK. The smoke renderer compares each matched read
 with the original file and reports any mismatch.
+
+The SDK still lists the DLC directory each time. A process-local cache
+holds up to eight successful common TU3 Marketplace header reads. Size,
+file identity, timestamps and SDK writes guard reuse. Saves and license
+reads keep their original behavior. The Chapter 1 reader waits until
+360 opening ticks have elapsed before loading the five existing first
+fight ranges. An early exit wakes it for cancellation. Game data stays
+on the SD card.
+
+With `perf.flag` active, use the swap attempt numbers to align the
+following records with the existing frame and GPU reports.
+
+- `validation` counts normal texture hash bytes and initial, changed
+  and late upload bytes per 32 attempts. `blocks` separates single-level
+  BC1 and BC3 validation. The smoke runtime can independently compare
+  skipped data with `NG2_NX_VERIFY_STATIC=1`.
+- `jobs` lists the number of TU3 completion events, age of the latest
+  completion and age of the latest ready store per swap. Ages are in
+  nanoseconds. Zero denotes no new event since the previous observation.
+  Jobs may span a window boundary.
+- `handoff` reports the total elapsed time from capturing each threaded
+  swap to resuming the producer, plus the peak and its attempt. The five
+  stage totals cover only early releases. They measure the replay backlog,
+  swap setup and UI, final guest memory updates, work until release and
+  the producer wake delay. They overlap the other CPU timing records.
+- `opening renders` groups 120 eligible script ticks. Extra passes are
+  counted separately from preparation, queue, prediction horizon, deadline
+  and quit rejections. The 60 Hz cap permits at most two passes per tick.
 
 For a reference recording, place the empty `perf.flag` next to the NRO,
 use the target clocks above, start New Game on Path of the Acolyte and let

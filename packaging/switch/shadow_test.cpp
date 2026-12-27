@@ -20,6 +20,11 @@ static void TestLateUploads() {
   };
   ng2::video::SwitchShadow shadow;
   auto check = [&](uint32_t addr, uint32_t size) {
+    std::vector<uint8_t> aligned(size + 48, 0xCD);
+    const size_t start = 16 - (uintptr_t(aligned.data()) & 15);
+    shadow.UploadSnapshot(addr, raw + addr, aligned.data() + start, size, mapped);
+    assert(aligned[start - 1] == 0xCD && aligned[start + size] == 0xCD);
+    assert(shadow.Matches(addr, aligned.data() + start, size));
     std::vector<uint8_t> out(size + 2, 0xCD);
     shadow.UploadSnapshot(addr, raw + addr, out.data() + 1, size, mapped);
     assert(out.front() == 0xCD && out.back() == 0xCD);
@@ -27,6 +32,7 @@ static void TestLateUploads() {
     for (uint32_t i = 0; i < size; ++i) {
       assert(out[i + 1] == *alias(raw + addr + i));
       assert(out[i + 1] == cached[i]);
+      assert(out[i + 1] == aligned[start + i]);
     }
   };
   // Both stream orders occur in the opening. Revisit each ring slot with

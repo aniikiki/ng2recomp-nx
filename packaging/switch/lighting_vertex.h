@@ -29,6 +29,58 @@ struct DirectionalLight {
     return true;
   }
 
+  struct Points {
+    bool quadratic;
+    bool bounded;
+  };
+
+  // |Position.yz|, Position.w, attenuation.x and attenuation.z must
+  // be in [2^-16, 2^16]. Linear attenuation and RGB also accept +0.
+  // For these Y and Z values the difference from a binary32 world
+  // coordinate can never be a nonzero subnormal. X remains unrestricted.
+  // Inside the existing radius test this keeps the denominator finite
+  // and positive. Disabled lights and unused lanes impose no constraints.
+  static Points points(const uint32_t* regs, uint32_t mask) {
+    if (!regs || mask > 15) return {false, false};
+    constexpr uint32_t low = 0x37800000u, high = 0x47800000u;
+    uint32_t linear = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    auto inRange = [](uint32x4_t v) {
+      return vcleq_u32(vsubq_u32(v, vdupq_n_u32(low)), vdupq_n_u32(high - low));
+    };
+    uint32x4_t valid = vdupq_n_u32(~0u);
+    for (unsigned bits = mask; bits; bits &= bits - 1) {
+      const unsigned offset = __builtin_ctz(bits) * 4;
+      const auto* row = regs + offset;
+      const auto position = vandq_u32(vld1q_u32(row + 96 * 4),
+                                     uint32x4_t{0, 0x7fffffffu, 0x7fffffffu, ~0u});
+      valid = vandq_u32(valid, inRange(vsetq_lane_u32(low, position, 0)));
+      const auto a = vsetq_lane_u32(low, vld1q_u32(row + 104 * 4), 3);
+      linear |= vgetq_lane_u32(a, 1);
+      const auto allowZero = vandq_u32(vceqzq_u32(a), uint32x4_t{0, ~0u, 0, 0});
+      valid = vandq_u32(valid, vorrq_u32(inRange(a), allowZero));
+      const auto rgb = vsetq_lane_u32(0, vld1q_u32(row + 100 * 4), 3);
+      valid = vandq_u32(valid, vorrq_u32(inRange(rgb), vceqzq_u32(rgb)));
+    }
+    if (!vminvq_u32(valid)) return {attenuation(regs, mask), false};
+#else
+    auto inRange = [](uint32_t v) { return v >= low && v <= high; };
+    for (unsigned bits = mask; bits; bits &= bits - 1) {
+      const auto* row = regs + __builtin_ctz(bits) * 4;
+      const auto* a = row + 104 * 4;
+      const auto* rgb = row + 100 * 4;
+      const auto* pos = row + 96 * 4;
+      if (!inRange(pos[1] & 0x7fffffffu) || !inRange(pos[2] & 0x7fffffffu) || !inRange(pos[3]) ||
+          !inRange(a[0]) || (a[1] && !inRange(a[1])) || !inRange(a[2]))
+        return {attenuation(regs, mask), false};
+      for (unsigned i = 0; i < 3; ++i)
+        if (rgb[i] && !inRange(rgb[i])) return {attenuation(regs, mask), false};
+      linear |= a[1];
+    }
+#endif
+    return {linear == 0, true};
+  }
+
   // Match SIGNED_LIGHT_RGB in shaders.py. Only the remaining profiles
   // move the zero selection before multiplying by each light color.
   static constexpr bool positiveRGB(uint64_t vs) {
@@ -43,7 +95,10 @@ struct DirectionalLight {
     };
     if (!regs || (instance && (regs[32 * 4 + 3] & 0x7f800000u) == 0x7f800000u)) return false;
     if (specular) {
-      for (int j = 0; j < 4; ++j)
+      // Scaling FLT_MAX by at least 2^-119 overflows exp2, and
+      // scaling -FLT_MAX by the same exponent underflows it.
+      if (regs[67 * 4 + 3] - 0x04000000u >= 0x7b800000u) return false;
+      for (int j = 0; j < 3; ++j)
         if (!normal(regs[67 * 4 + j])) return false;
     }
     for (int i = 71; i <= 78; ++i) {
@@ -72,7 +127,11 @@ struct DirectionalLight {
                                             vdupq_n_u32(0x7f000000u));
       valid = vandq_u32(valid, positive ? positiveNormal : normal(rgb));
     }
-    if (specular) valid = vandq_u32(valid, normal(vld1q_u32(regs + 67 * 4)));
+    if (specular) {
+      const auto material = vld1q_u32(regs + 67 * 4);
+      if (vgetq_lane_u32(material, 3) - 0x04000000u >= 0x7b800000u) return false;
+      valid = vandq_u32(valid, normal(material));
+    }
     return vminvq_u32(valid) != 0;
 #else
     return scalar(regs, specular, instance, positive);
@@ -83,10 +142,18 @@ struct DirectionalLight {
 // Additional TU3 constants shared across the vertices of one draw.
 // Checks select a shader only. Never change the guest register bank.
 struct ProjectionLight {
-  enum class Hemisphere : uint8_t { Dynamic, AxisY, Identity };
+  enum class Hemisphere : uint8_t { Dynamic, AxisY, Identity, Upright };
   uint8_t first;
   Hemisphere hemi;
   bool ambient;
+
+  // Only the packed meshes project from c21. The shader table verifies
+  // this mapping for each program. A nonzero 11/11/10 component has
+  // magnitude >= 1/1023. The bounds keep products and sums out of the
+  // subnormal range, including cancellation between two close values.
+  constexpr bool packedShadow() const { return first == 21; }
+  static constexpr uint32_t directionMin = 0x27800000u;  // 2^-48
+  static constexpr uint32_t directionMax = 0x44800000u;  // 2^10
 
   static constexpr ProjectionLight profile(uint64_t vs) {
     switch (vs) {
@@ -100,15 +167,16 @@ struct ProjectionLight {
       case 0x50fbc464c050f4dcULL:
       case 0x63dba211f09cfa2eULL:
       case 0x736d6a13f0311afdULL:
-        return {21, Hemisphere::Identity, true};
-      case 0x18161e8508c7fb4dULL:
-      case 0x628d7474badf8c87ULL:
       case 0x776907c0bbff3a2cULL:
-      case 0x9373e6b1b65c15fbULL:
-      case 0xcf9def7451f09e23ULL:
-        return {21, Hemisphere::Dynamic, true};
+        return {21, Hemisphere::Identity, true};
       case 0xd7a4920fb48702d3ULL:
-        return {21, Hemisphere::Dynamic, false};
+        return {21, Hemisphere::Identity, false};
+      case 0x628d7474badf8c87ULL:
+      case 0xcf9def7451f09e23ULL:
+        return {21, Hemisphere::Upright, true};
+      case 0x18161e8508c7fb4dULL:
+      case 0x9373e6b1b65c15fbULL:
+        return {21, Hemisphere::Dynamic, true};
       default:
         return {};
     }
@@ -123,6 +191,12 @@ struct ProjectionLight {
     // Both LPB and WLPB start at c8. The mesh version adds c11
     // directly. Instances multiply c11 by one and also use column W.
     if (shadow) {
+      if (packedShadow()) {
+        for (unsigned j = 0; j < 3; ++j) {
+          const auto a = regs[150 * 4 + j] & 0x7fffffffu;
+          if (a && (a < directionMin || a > directionMax)) return false;
+        }
+      }
       for (unsigned i = 0; i < (instance ? 16u : 12u); ++i) {
         if (i == 4) continue;
         const auto v = regs[8 * 4 + i];
@@ -140,6 +214,7 @@ struct ProjectionLight {
     if (hemi != Hemisphere::Dynamic) {
       for (unsigned i = 0; i < 12; ++i) {
         if (hemi == Hemisphere::AxisY && i % 4 != 1) continue;
+        if (hemi == Hemisphere::Upright && i / 4 != 1 && i % 2 == 0) continue;
         const uint32_t v = regs[4 * 4 + i];
         if (i % 5 == 0 ? v != 0x3f800000 : (v & 0x7f800000) != 0) return false;
       }
@@ -160,6 +235,13 @@ struct ProjectionLight {
     auto valid = vandq_u32(normal(vld1q_u32(p)), normal(vld1q_u32(p + 8)));
     valid = vandq_u32(valid, normal(vsetq_lane_u32(one, vld1q_u32(p + 4), 0)));
     if (shadow) {
+      if (packedShadow()) {
+        auto d = magnitude(vld1q_u32(regs + 150 * 4));
+        d = vsetq_lane_u32(0, d, 3);
+        const auto delta = vsubq_u32(d, vdupq_n_u32(directionMin << 1));
+        const auto inside = vcleq_u32(delta, vdupq_n_u32((directionMax - directionMin) << 1));
+        valid = vandq_u32(valid, vorrq_u32(vceqzq_u32(d), inside));
+      }
       const auto cols = vld4q_u32(regs + 8 * 4);
       auto xyz = vandq_u32(normal(vsetq_lane_u32(one, cols.val[0], 1)),
                           vandq_u32(normal(cols.val[1]), normal(cols.val[2])));
@@ -176,6 +258,11 @@ struct ProjectionLight {
       valid = vandq_u32(valid, normal(vsetq_lane_u32(one, vld1q_u32(regs + 69 * 4), 3)));
     if (hemi == Hemisphere::AxisY) {
       if (regs[21] != one || ((regs[17] | regs[25]) & 0x7f800000)) return false;
+    } else if (hemi == Hemisphere::Upright) {
+      // Rows c4 and c6 retain arbitrary XZ coefficients. The middle
+      // row must be (0,1,0,0) and the other YW lanes must be tiny.
+      const uint32_t off = regs[17] | regs[19] | regs[20] | regs[22] | regs[23] | regs[25] | regs[27];
+      if (regs[21] != one || (off & 0x7f800000u)) return false;
     } else if (hemi == Hemisphere::Identity) {
       const auto x = vld1q_u32(regs + 16), y = vld1q_u32(regs + 20), z = vld1q_u32(regs + 24);
       if (vgetq_lane_u32(x, 0) != one || vgetq_lane_u32(y, 1) != one || vgetq_lane_u32(z, 2) != one)
@@ -244,8 +331,12 @@ struct InstanceFog {
         fog[1] < 0x00800000u || fog[1] >= fog[2] || fog[2] >= 0x7f800000u ||
         fog[3] < 0x00800000u || fog[3] > 0x3f800000u) return false;
     if ((fog[12] | fog[13] | fog[14]) != 0) return false;
+    // In the middle interval a finite nonzero sqrt is in [2^-75, 2^64].
+    // A nonzero difference from c43.y is at least 2^-99. Bounding
+    // c44.y keeps the product finite and either zero or normal.
+    if (fog[5] < 0x32800000u || fog[5] > 0x4f800000u) return false;
     auto positive = [](uint32_t word) { return word - 0x00800000u < 0x7f000000u; };
-    return positive(fog[4]) && positive(fog[5]) && positive(fog[8]) &&
+    return positive(fog[4]) && positive(fog[8]) &&
            positive(fog[9]) && positive(fog[10]);
   }
 
@@ -262,6 +353,32 @@ struct InstanceFog {
 
   static bool eligible(const uint32_t* regs, unsigned lights) {
     return valid(regs, lights) && simple(regs, lights);
+  }
+};
+
+// The quad reads two world and two projection rows. A horizontal
+// billboard can have c21.y equal to zero, so that lane keeps mulz.
+struct QuadTransform {
+  static bool scalar(const uint32_t* regs) {
+    if (!regs) return false;
+    for (unsigned i = 0; i < 8; ++i) {
+      if (i % 4 != 3 && !(regs[i] & 0x7f800000u)) return false;
+      if (i != 1 && !(regs[21 * 4 + i] & 0x7f800000u)) return false;
+    }
+    return true;
+  }
+
+  static bool eligible(const uint32_t* regs) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (!regs) return false;
+    auto magnitude = [](const uint32_t* row) { return vshlq_n_u32(vld1q_u32(row), 1); };
+    auto world = vminq_u32(magnitude(regs), magnitude(regs + 4));
+    auto projection = vsetq_lane_u32(~0u, magnitude(regs + 21 * 4), 1);
+    projection = vminq_u32(projection, magnitude(regs + 22 * 4));
+    return vminvq_u32(vminq_u32(vsetq_lane_u32(~0u, world, 3), projection)) >= 0x01000000u;
+#else
+    return scalar(regs);
+#endif
   }
 };
 
@@ -308,7 +425,7 @@ struct DepthProjection {
 struct GeometryVertex {
   static constexpr uint32_t count = 18, paletteBytes = 256 * 3 * 16;
   // Guest bytes end at paletteBytes. Only the GPU allocation carries a
-  // trailing uint4 with the regular joint count and uniform alignment.
+  // trailing uint4 with the two joint bounds and uniform alignment.
   static constexpr uint32_t paletteUploadBytes = paletteBytes + 256;
   static constexpr uint32_t minCoeff = 0x27800000u, maxCoeff = 0x44800000u;  // 2^-48..2^10
   static constexpr uint64_t depth = 0x14ea8c032640b5d7ull;
@@ -364,6 +481,12 @@ struct GeometryVertex {
            (words[0] & 0x1ffffffcu) + bytes <= (512u << 20);
   }
 
+  // The implicit quad conversion emits 0,1,2,0,2,3 at base zero.
+  // Both packed half pairs of each vertex must lie in this exact stream.
+  static constexpr bool particleQuad(const uint32_t (&words)[2], bool generated, uint32_t base) {
+    return generated && !base && (words[1] & 0x03fffffcu) == 32 && valid(words);
+  }
+
   static constexpr bool palette(const uint32_t (&words)[2]) {
     return valid(words) && (words[1] & 0x03fffffcu) >= paletteBytes;
   }
@@ -376,18 +499,22 @@ struct GeometryVertex {
     return maximum < 65535 && (uint64_t(base) + maximum + 1) * stride <= bytes;
   }
 
-  // Classify the contiguous prefix once per pose. The first invalid
-  // coefficient excludes that matrix and everything after it. Unused rows
-  // and exceptional values are still copied verbatim for the original path.
-  static void pack(uint8_t* dst, const uint8_t* src) {
-    uint32_t prefix = 0;
+  // One exceptional joint can sit between two regular runs. Record the
+  // first two distinct exceptions while packing. The second ends the
+  // search, and every coefficient still gets copied verbatim.
+  static void pack(uint8_t* dst, const uint8_t* src, unsigned joints = 256) {
+    // Joint bounds still use the same 256 sentinel and metadata slot.
+    // Prefixes stop at the largest actual ID in the immutable vertex data.
+    constexpr uint32_t end = paletteBytes / 48;
+    const uint32_t bytes = joints * 48;
+    uint32_t first = end, second = end;
 #if defined(__aarch64__) && defined(__ARM_NEON)
     const auto distance = [](uint8x16_t row) {
       auto mag = vandq_u32(vreinterpretq_u32_u8(row), vdupq_n_u32(0x7fffffffu));
       return vsubq_u32(mag, vdupq_n_u32(minCoeff));
     };
     uint32_t i = 0;
-    while (i < paletteBytes) {
+    while (i < bytes) {
       auto a = vrev32q_u8(vld1q_u8(src + i));
       auto b = vrev32q_u8(vld1q_u8(src + i + 16));
       auto c = vrev32q_u8(vld1q_u8(src + i + 32));
@@ -396,23 +523,31 @@ struct GeometryVertex {
       vst1q_u8(dst + i + 32, c);
       i += 48;
       auto worst = vmaxq_u32(vmaxq_u32(distance(a), distance(b)), distance(c));
-      if (vmaxvq_u32(worst) > maxCoeff - minCoeff) break;
-      ++prefix;
+      if (vmaxvq_u32(worst) > maxCoeff - minCoeff) {
+        const auto joint = i / 48 - 1;
+        if (first != end) {
+          second = joint;
+          break;
+        }
+        first = joint;
+      }
     }
-    for (; i < paletteBytes; i += 16)
+    for (; i < bytes; i += 16)
       vst1q_u8(dst + i, vrev32q_u8(vld1q_u8(src + i)));
 #else
-    prefix = paletteBytes / 48;
-    for (uint32_t i = 0; i < paletteBytes; i += 4) {
+    for (uint32_t i = 0; i < bytes; i += 4) {
       uint32_t word;
       std::memcpy(&word, src + i, 4);
       word = __builtin_bswap32(word);
       std::memcpy(dst + i, &word, 4);
-      if (prefix == paletteBytes / 48 && (word & 0x7fffffffu) - minCoeff > maxCoeff - minCoeff)
-        prefix = i / 48;
+      if (second == end && (word & 0x7fffffffu) - minCoeff > maxCoeff - minCoeff) {
+        const auto joint = i / 48;
+        if (first == end) first = joint;
+        else if (joint != first) second = joint;
+      }
     }
 #endif
-    const uint32_t meta[] = {prefix, 0, 0, 0};
+    const uint32_t meta[] = {first, second, 0, 0};
     std::memcpy(dst + paletteBytes, meta, sizeof(meta));
   }
 };

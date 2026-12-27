@@ -1,5 +1,9 @@
 // Run in the Linux build with --wrap=memcpy. Mutate the guest bytes just
 // after the first copy, without racing a second thread or relying on timing.
+#include <cstddef>
+#include <cstdint>
+static void Mutate(const void* src, size_t n);
+#define NG2_NX_TEST_AFTER_LINE_LOAD Mutate
 #include "src/gpu/switch_shadow.h"
 
 #include <cassert>
@@ -11,13 +15,17 @@ bool changed;
 }
 
 extern "C" void* __real_memcpy(void*, const void*, size_t);
-extern "C" void* __wrap_memcpy(void* dst, const void* src, size_t n) {
-  void* result = __real_memcpy(dst, src, n);
+static void Mutate(const void* src, size_t n) {
   if (watched && src == watched) {
     std::memset(watched, 0xBB, n);
     watched = nullptr;
     changed = true;
   }
+}
+
+extern "C" void* __wrap_memcpy(void* dst, const void* src, size_t n) {
+  void* result = __real_memcpy(dst, src, n);
+  Mutate(src, n);
   return result;
 }
 
@@ -31,7 +39,7 @@ __attribute__((noinline)) static void Snapshot(ng2::video::SwitchShadow& shadow,
 int main() {
   ng2::video::SwitchShadow shadow;
   constexpr uint32_t address = 0x1B9F5000;
-  for (uint32_t size : {2336u, 48000u}) {
+  for (uint32_t size : {237u, 2336u, 4096u, 16383u, 16384u, 16385u, 48000u, 48013u}) {
     std::vector<uint8_t> source(size, 0xAA), upload(size);
     watched = source.data();
     changed = false;

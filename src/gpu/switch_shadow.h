@@ -1,5 +1,8 @@
 #pragma once
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -106,12 +109,39 @@ class SwitchShadow {
       uint32_t n = std::min(size, kPage - address % kPage);
       auto* dst = Writable(address, n);
       const uint8_t* alias = readAlias(src, n);
-      std::memcpy(dst, alias ? alias : src, n);
-      // Clang can otherwise forward the original source into the second
-      // copy. Both destinations must contain the same snapshot, even if
-      // a guest job writes the source between copies.
-      std::atomic_signal_fence(std::memory_order_seq_cst);
-      std::memcpy(upload, dst, n);
+      const uint8_t* input = alias ? alias : src;
+      uint32_t offset = 0;
+#if defined(__aarch64__)
+      // Feed both destinations from the same registers. Full cache lines
+      // only, never load through the upload mapping or across a page edge.
+      // Retain the library copies for small updates where the shadow
+      // is still hot. Independent loads also allow paired ARM transfers.
+      if (n >= (16u << 10) && !(reinterpret_cast<uintptr_t>(upload) & 15)) {
+        for (; offset + 64 <= n; offset += 64) {
+          const auto a = vld1q_u8(input + offset);
+          const auto b = vld1q_u8(input + offset + 16);
+          const auto c = vld1q_u8(input + offset + 32);
+          const auto d = vld1q_u8(input + offset + 48);
+          std::atomic_signal_fence(std::memory_order_seq_cst);
+#ifdef NG2_NX_TEST_AFTER_LINE_LOAD
+          NG2_NX_TEST_AFTER_LINE_LOAD(input + offset, 64);
+#endif
+          auto store = [&](uint8_t* p) {
+            vst1q_u8(p, a);
+            vst1q_u8(p + 16, b);
+            vst1q_u8(p + 32, c);
+            vst1q_u8(p + 48, d);
+          };
+          store(dst + offset);
+          store(upload + offset);
+        }
+      }
+#endif
+      if (offset != n) {
+        std::memcpy(dst + offset, input + offset, n - offset);
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        std::memcpy(upload + offset, dst + offset, n - offset);
+      }
       src += n;
       upload += n;
       address += n;

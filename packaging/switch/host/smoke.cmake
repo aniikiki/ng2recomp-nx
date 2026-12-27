@@ -66,6 +66,7 @@ file(GLOB RECOMPILER "${NG2}/thirdparty/XenosRecomp/XenosRecomp/*.cpp"
 add_custom_command(OUTPUT ${SHADERS}
     COMMAND bash "${CMAKE_CURRENT_LIST_DIR}/test-shaders.sh"
     DEPENDS "${NG2}/out/nx/shaders/default.img" ${INTERNAL} ${RECOMPILER}
+            "${NG2}/src/gpu/shaders/float7e3.hlsli"
             "${CMAKE_CURRENT_LIST_DIR}/test-shaders.sh" "${NG2}/cmake/embed_spirv.cmake"
     VERBATIM)
 

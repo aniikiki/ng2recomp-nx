@@ -23,6 +23,15 @@ struct ColorRegister {
   static constexpr uint64_t worldMask = 0x78000161000bull, viewMask = 0x7801e0010000ull;
   static_assert(!((worldMask | viewMask) & bit));
 
+  // Use bits so negative zero, subnormals and unordered values take
+  // the same fallback regardless of the worker's floating-point mode.
+  static constexpr bool normalized(const uint32_t* rgba, uint32_t reference) {
+    constexpr auto positive = [](uint32_t v) { return v - 0x00800000u <= 0x3f800000u - 0x00800000u; };
+    if (!rgba || !positive(reference) || !positive(rgba[3])) return false;
+    return (!rgba[0] || positive(rgba[0])) && (!rgba[1] || positive(rgba[1])) &&
+           (!rgba[2] || positive(rgba[2]));
+  }
+
   static constexpr bool accepts(bool fresh, uint64_t vs, const uint64_t (&vertices)[4],
                                 uint64_t ps, const uint64_t (&pixels)[4]) {
     if (!fresh || pixels[0] != bit || (ps != color && ps != tint)) return false;

@@ -174,10 +174,15 @@ bool Park(ng2::nx::FrameEvent& event, ng2::video::WaitKind kind, Predicate ready
 }  // namespace
 
 // TU3 sets the second word midway through its post-copy work here.
+void Ng2NxNotifyFrameReady() {
+  if (ng2::nx::perfEnabled) ng2::nx::ObserveFrameReady();
+  frameReady.Signal();
+}
 REX_EXTERN(__imp__sub_822F3A98);
+REX_EXTERN(nx_sub_822F3A98);
 REX_HOOK_RAW(sub_822F3A98) {
-  __imp__sub_822F3A98(ctx, base);
-  if (ng2::nx::NativeEnabled()) frameReady.Signal();
+  if (ng2::nx::NativeEnabled()) nx_sub_822F3A98(ctx, base);
+  else __imp__sub_822F3A98(ctx, base);
 }
 #endif
 

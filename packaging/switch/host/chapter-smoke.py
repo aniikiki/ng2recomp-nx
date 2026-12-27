@@ -256,7 +256,19 @@ def mission():
             hold(key, 1800)
         shot("approach")
         print("approach", current_pos(), flush=True)
+        hits = 0
         for rep in range(8):
+            # A fixed attack string can keep swinging away from the last
+            # enemy or get interrupted in the corner. Use only normal pad
+            # input to guard and approach again after two empty strings.
+            if rep >= 2 and not hits:
+                hold("lt", 1550)
+                hold("y+b", 650)  # Wind Run toward a nearby target
+                hold("y", 500)
+                hold("x", 650)
+                if rep % 2:
+                    hold("x+a", 700)
+                frames(12)
             if rep % 2:
                 hold("rright@75", 1850)
             for button in ("lup+y", "y", "x", "lup+b", "lup+x", "y", "x", "y", "x"):
@@ -353,6 +365,18 @@ if opening_only or os.environ.get("NG2_NX_MEASURE_OPENING") == "1":
         result.write(check_intervals(log()))
     if opening_only:
         sys.exit(0)
+elif os.environ.get("NG2_NX_CHECK_CAPTIONS") == "1":
+    from opening_cpu import check_captions
+    # Synthetic skip input is held until both credits and the transition
+    # out of the 30 Hz segment have actually run.
+    for i in range(10):
+        frames(165)
+        shot(f"check-scene-{i}")
+    wait(r"NG2 NX opening tick=.*interval=1 interpolation=false",
+         wait(r"NG2 NX opening tick=.*interval=2 ", opening.end()).end(), 480)
+    print("Verified opening caption ticks", check_captions(log()[opening.end():]), flush=True)
+    frames(8)
+    shot("opening")
 else:
     frames(165)
     shot("opening")

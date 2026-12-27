@@ -1,0 +1,110 @@
+diff --git a/app/thirdparty/uam/mesa-imported/codegen/nv50_ir_peephole.cpp b/app/thirdparty/uam/mesa-imported/codegen/nv50_ir_peephole.cpp
+--- a/app/thirdparty/uam/mesa-imported/codegen/nv50_ir_peephole.cpp
++++ b/app/thirdparty/uam/mesa-imported/codegen/nv50_ir_peephole.cpp
+@@ -2520,8 +2520,8 @@
+ // (DekoCompiler::CompileBest), 32 DomCSE (value numbering over the dominator tree), 64 DomCSE only for the costly
+ // operations, 128 DomCSE keeps interpolations (equivalent, not replaced), 256 UniformJoins (no SSY / SYNC around a
+ // branch on constant buffer values), 512 TexCluster (texture fetches early in their block), 1024 (2026-10-20) a uvec4 of
+-// storage buffer 15 as one 128-bit load (nv50_ir_from_tgsi.cpp handleLOAD). 1471 by default (all but 64 and 512).
+-static unsigned banjoFlags = 1471;
++// storage buffer 15 as one 128-bit load (nv50_ir_from_tgsi.cpp handleLOAD). NG2 uses the plume default of 447.
++static unsigned banjoFlags = 447;
+ } // namespace nv50_ir
+ extern "C" void nv50_ir_set_banjo_flags(unsigned flags) { nv50_ir::banjoFlags = flags; }
+ extern "C" unsigned nv50_ir_get_banjo_flags() { return nv50_ir::banjoFlags; }
+diff --git a/app/thirdparty/uam/source/compiler_iface.cpp b/app/thirdparty/uam/source/compiler_iface.cpp
+--- a/app/thirdparty/uam/source/compiler_iface.cpp
++++ b/app/thirdparty/uam/source/compiler_iface.cpp
+@@ -686,6 +686,53 @@
+ 	if (!best->CompileGlsl(glsl))
+ 		return nullptr;
+ 	const unsigned flags = nv50_ir_get_banjo_flags();
++	const auto groups = [](uint32_t n) { return n <= 32 ? 4u : (n + 7) / 8; };
++	unsigned selected = flags;
++	// Fold abs into GM107 comparisons only when the selected program
++	// actually gets smaller. Try the same TGSI and CSE settings.
++	const auto foldAbs = [&]() {
++		if (!strstr(glsl, "abs("))
++			return;
++		std::unique_ptr<DekoCompiler> alt(new DekoCompiler(stage, optLevel));
++		nv50_ir_set_banjo_flags(selected | 2048u);
++		const bool ok = alt->CompileTgsiOf(*best);
++		nv50_ir_set_banjo_flags(flags);
++		if (ok && alt->m_info.bin.codeSize < best->m_info.bin.codeSize &&
++		    groups(alt->m_dkph.num_gprs) <= groups(best->m_dkph.num_gprs) &&
++		    alt->m_dkph.per_warp_scratch_sz <= best->m_dkph.per_warp_scratch_sz) {
++			alt->TakeGlslProgram(*best);
++			best = std::move(alt);
++		}
++	};
++	// The vertex shaders can reuse values across long light branches.
++	// Keeping every value live can cost several groups of eight GPRs.
++	// Try the same TGSI with only expensive expressions shared, then
++	// with local sharing only. Reject spills and compare code size
++	// weighted by register groups, with a floor of 32 registers.
++	if (stage == pipeline_stage_vertex && (flags & 32) && (flags & 16)) {
++		const unsigned variants[] = { flags | 64u, flags & ~32u };
++		for (unsigned variant : variants) {
++			const unsigned before = groups(best->m_dkph.num_gprs);
++			if (before == 4)
++				break;
++			if (variant == flags)
++				continue;
++			std::unique_ptr<DekoCompiler> alt(new DekoCompiler(stage, optLevel));
++			nv50_ir_set_banjo_flags(variant);
++			const bool ok = alt->CompileTgsiOf(*best);
++			nv50_ir_set_banjo_flags(flags);
++			if (!ok || alt->m_dkph.per_warp_scratch_sz > best->m_dkph.per_warp_scratch_sz)
++				continue;
++			const unsigned after = groups(alt->m_dkph.num_gprs);
++			if (after <= before && uint64_t(after) * alt->m_codeSize < uint64_t(before) * best->m_codeSize) {
++				selected = variant;
++				alt->TakeGlslProgram(*best);
++				best = std::move(alt);
++			}
++		}
++		foldAbs();
++		return best;
++	}
+ 	if (stage != pipeline_stage_fragment || !(flags & 16))
+ 		return best;
+ 	static const unsigned drops[] = { 8, 32, 40, 512 };
+@@ -703,10 +750,12 @@
+ 		// without the clustering only for a step of registers fewer (its few moves more or less are not the point)
+ 		if (ba < bb || (drop != 512 && ba == bb && alt->m_codeSize < best->m_codeSize))
+ 		{
++			selected = flags & ~drop;
+ 			alt->TakeGlslProgram(*best);
+ 			best = std::move(alt);
+ 		}
+ 	}
++	foldAbs();
+ 	return best;
+ }
+ 
+diff --git a/app/thirdparty/uam/mesa-imported/codegen/nv50_ir_target_nvc0.cpp b/app/thirdparty/uam/mesa-imported/codegen/nv50_ir_target_nvc0.cpp
+--- a/app/thirdparty/uam/mesa-imported/codegen/nv50_ir_target_nvc0.cpp
++++ b/app/thirdparty/uam/mesa-imported/codegen/nv50_ir_target_nvc0.cpp
+@@ -24,6 +24,7 @@
+ #include "codegen/nv50_ir_target_nvc0.h"
+ 
+ // banjo-nx (2026-10-19): the per-thread GPR cap of the compile in progress (0: none).
++extern "C" unsigned nv50_ir_get_banjo_flags();
+ static thread_local int g_banjoGprCap = 0;
+ extern "C" int nv50_ir_banjo_gpr_cap() { return g_banjoGprCap; }
+ extern "C" void nv50_ir_set_banjo_gpr_cap(int cap) { g_banjoGprCap = cap; }
+@@ -501,6 +502,14 @@
+       case OP_BFIND:
+       case OP_XMAD:
+          break;
++      case OP_SET_OR:
++         // FSET and FSETP can take |src0| directly when combining
++         // their comparison with an incoming predicate on Maxwell.
++         if (insn->sType != TYPE_F32 || getChipset() < NVISA_GM107_CHIPSET ||
++             s != 0 || mod != Modifier(NV50_IR_MOD_ABS) ||
++             !(nv50_ir_get_banjo_flags() & 2048u))
++            return false;
++         break;
+       case OP_SET:
+          if (insn->sType != TYPE_F32)
+             return false;

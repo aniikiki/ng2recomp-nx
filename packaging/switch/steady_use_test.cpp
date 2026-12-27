@@ -2,6 +2,13 @@
 #include <cassert>
 
 int main() {
+  using ng2::nx::StaticBlocks;
+  static_assert(StaticBlocks(true, true, 8192, 0, 1));
+  static_assert(!StaticBlocks(false, true, 65536, 0, 1));
+  static_assert(!StaticBlocks(true, false, 65536, 0, 1));
+  static_assert(!StaticBlocks(true, true, 8191, 0, 1));
+  static_assert(!StaticBlocks(true, true, 65536, 4096, 1));
+  static_assert(!StaticBlocks(true, true, 65536, 0, 2));
   ng2::nx::SteadyUse loaded;
   loaded.ConfirmLoaded(300);
   assert(!loaded.ReusedStorage() && loaded.Ready() && !loaded.Observe(300));

@@ -225,6 +225,9 @@ void LogBoxes() {
   REXLOG_INFO("2D buckets{}:{}", g_hud ? " (HUD)" : "", line);
 }
 
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+std::atomic<uint64_t> g_nonCaptionMenuFrame{0};
+#endif
 std::atomic<uint64_t> g_menuDrawnFrame{0};  // (+1: 0 is never)
 std::atomic<uint64_t> g_manualDrawnFrame{0};  // bucket 71: the in-game manual's pages (+1)
 int64_t NowMs() {
@@ -245,6 +248,12 @@ void DrawTagged(PPCContext& ctx, uint8_t* base, void (*draw)(PPCContext&, uint8_
   // (not bucket 20: play draws there too)
   if (g_drawBucket >= 0 && g_drawBucket != 20 && MenuBucket(g_drawBucket)) {
     g_menuDrawnFrame.store(ng2::menu_mouse::Frame() + 1, std::memory_order_relaxed);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+    // Bucket 80 doubles as a caption during the TU3 opening. Keep a
+    // separate timestamp so it cannot hide a simultaneous real menu.
+    if (g_drawBucket != 80)
+      g_nonCaptionMenuFrame.store(ng2::menu_mouse::Frame() + 1, std::memory_order_relaxed);
+#endif
     if (g_drawBucket == 71) {
       g_manualDrawnFrame.store(ng2::menu_mouse::Frame() + 1, std::memory_order_relaxed);
     }
@@ -509,6 +518,13 @@ bool ManualShown() {
   uint64_t at = g_manualDrawnFrame.load(std::memory_order_relaxed);
   return at && ng2::menu_mouse::Frame() + 1 - at <= 2;
 }
+
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+bool NonCaptionMenuShown() {
+  uint64_t at = g_nonCaptionMenuFrame.load(std::memory_order_relaxed);
+  return at && ng2::menu_mouse::Frame() + 1 - at <= 2;
+}
+#endif
 
 bool MenuShown() {
   uint64_t at = g_menuDrawnFrame.load(std::memory_order_relaxed);

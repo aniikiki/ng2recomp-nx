@@ -4,13 +4,13 @@ import ctypes as c
 import re
 import struct
 from shaders import instance_name, instance_bits, INSTANCE_TABLES, DIFFUSE_ONLY
-from shaders import GREATER_NAMES, greater_pixel
-from shaders import PARTICLE_KEYS, particle_table, check_particle_blob
+from shaders import GREATER_NAMES, greater_pixel, FOG_VERTICES, particle_vertex
+from shaders import PARTICLE_PROGRAMS, particle_table, check_particle_blob
 from shaders import UNORM_INPUTS, unorm_table, check_unorm_blob
 from shaders import TONE_INPUTS, tone_table, check_tone_blob
 from shaders import SHADOW_VARIANTS, shadow_name, shadow_table, check_shadow_blob
 from shaders import STATIC_DEPTH, geometry_table, geometry_vertex, check_geometry
-from shaders import COMPOSITE_PS, composite_pixel, lower_game
+from shaders import POST_FILTERS, COMPOSITE_PS, composite_pixel, lower_game
 from shaders import (OUT, ROOT, STAGES, alpha_source, source_key, instance_vertex, INSTANCE_HASH,
                      LIGHT_PROGRAMS, lighting_name, lighting_vertex, lighting_table,
                      check_shared_reads, check_raw_fetch, MATERIAL_PIXELS, material_name, material_pixel, check_material_layout, material_table,
@@ -68,6 +68,8 @@ def color_registers(text):
 
 assert color_programs.keys() <= {r[0] for r in entries}
 assert COMPOSITE_PS in {r[0] for r in entries}
+assert POST_FILTERS.keys() <= {r[0] for r in entries}
+assert FOG_VERTICES.keys() <= {r[0] for r in entries}
 for name,*values in entries:
     path,raw = shader(name)
     glsl = raw[16:16+struct.unpack_from('<I', raw, 8)[0]].decode()
@@ -77,6 +79,10 @@ for name,*values in entries:
     pixel = name.endswith('_ps')
     if not pixel:
         vs = int(name[:16], 16)
+        if name in FOG_VERTICES:
+            src = (OUT/'hlsl'/f'{name}.hlsl').read_text()
+            assert path.with_suffix('.hlsl').read_text() == lower_game(particle_vertex(src, name), 'vs')
+            assert glsl == path.with_suffix('.glsl').read_text() and raw.endswith(path.with_suffix('.dksh').read_bytes())
         if any(vs == program[0] for program in STATIC_DEPTH):
             assert (fields[3] >> 21) & 0xf == 0xf
         if vs == INSTANCE_HASH or any(p[0] == vs for p in LIGHT_PROGRAMS):
@@ -87,6 +93,12 @@ for name,*values in entries:
             if vs == INSTANCE_HASH:
                 assert fields[3] & (1 << 16) and (fields[3] >> 43) & 15 == 15
                 assert (fields[4] >> 36) & 0xff == 0xff
+    if name in POST_FILTERS:
+        transform, taps = POST_FILTERS[name]
+        base = (OUT/'hlsl'/f'{name}.hlsl').read_text()
+        assert path.with_suffix('.hlsl').read_text() == lower_game(transform(base), 'ps')
+        assert glsl.count('texture(') == taps and glsl == path.with_suffix('.glsl').read_text()
+        assert raw.endswith(path.with_suffix('.dksh').read_bytes())
     if name == COMPOSITE_PS:
         base = (OUT/'hlsl'/f'{name}.hlsl').read_text()
         assert path.with_suffix('.hlsl').read_text() == lower_game(composite_pixel(base), 'ps')
@@ -249,7 +261,7 @@ for i, name in enumerate(TONE_INPUTS):
     tone.append((symbol, len(raw)))
 tone_table(cpp, tone)
 particles = []
-for i, name in enumerate(PARTICLE_KEYS):
+for i, name in enumerate(PARTICLE_PROGRAMS):
     path, raw = shader('particle_' + name)
     check_particle_blob(name, raw)
     symbol = f'g_ng2ParticleCode{i}'

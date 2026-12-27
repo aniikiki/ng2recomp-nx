@@ -29,6 +29,11 @@
 #include "high_fps/vfr_math.h"
 #include "high_fps/vfr_predict.h"
 #include "movie/movie.h"
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+#include "aspect.h"
+#include "packaging/switch/diagnostics.h"
+#include "packaging/switch/opening_pace.h"
+#endif
 
 REXCVAR_DECLARE(int32_t, present_mode);
 REXCVAR_DECLARE(bool, vsync);
@@ -418,7 +423,33 @@ bool CanUseFixed120() {
 }
 
 void LatchLogicFrameMode() {
-  const RateMode raw = CurrentRateMode();
+  RateMode raw = CurrentRateMode();
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  // Only the logic thread samples guest state. Keep this decision stable
+  // until the next handoff, even when the guest clears its interval at Swap.
+  if (raw == RateMode::kOff60 && nx::OpeningActive() && ng2::video::IsNativeRenderer()) {
+    const auto blank = ng2::guest::Load32(kVblankInterval);
+    const auto cutscene = ng2::guest::Load32(kCutscene30fpsFlag);
+    const auto interval = g_d3dPresentInterval.load(std::memory_order_acquire);
+    const bool menu = ng2::aspect::MenuShown();
+    const bool otherMenu = ng2::aspect::NonCaptionMenuShown();
+    const int32_t pauseDepth = int32_t(ng2::guest::Load32(0x84C53A48));  // TU3 kGamePaused
+    const bool blocked = nx::OpeningBlocked(otherMenu, pauseDepth);
+    if (nx::InterpolateOpening(true, blocked, ng2::movie::AnyFullscreenPlaying(),
+                               blank, cutscene, interval)) raw = RateMode::kVariable;
+    if (nx::perfEnabled) {
+      static uint64_t openingTicks;
+      static bool previousMenu;
+      if (!(openingTicks++ % 120) || menu != previousMenu ||
+          raw != RateMode(g_handoffRawMode.load(std::memory_order_relaxed)))
+        REXLOG_INFO("NG2 NX opening tick={} menu={} blank={} flag={} interval={} interpolation={}"
+                    " only80={} other_menu={} pause_depth={}",
+                    openingTicks, menu, blank, cutscene, interval, raw == RateMode::kVariable,
+                    menu && !otherMenu, otherMenu, pauseDepth);
+      previousMenu = menu;
+    }
+  }
+#endif
   const bool fixedCapable = (raw == RateMode::kFixed120) && CanUseFixed120();
   const bool enabled = (raw == RateMode::kVariable) || fixedCapable;
   const bool vfr = (raw == RateMode::kVariable);
@@ -442,7 +473,11 @@ void LatchLogicFrameMode() {
 }
 
 bool RefreshVsyncPacingMode(bool* outIsVfr) {
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  const RateMode raw = RateMode(g_handoffRawMode.load(std::memory_order_acquire));
+#else
   const RateMode raw = CurrentRateMode();
+#endif
   const bool vfr = (raw == RateMode::kVariable);
   const bool fixedCapable = (raw == RateMode::kFixed120) && CanUseFixed120();
   const bool enabled = vfr || fixedCapable;
@@ -591,6 +626,9 @@ double SubFrameDeltaSec() {
 }
 
 int32_t VfrFpsLimitSetting() {
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  return nx::openingHz;
+#else
   static const struct EnvCap {
     bool set;
     int32_t value;
@@ -601,6 +639,7 @@ int32_t VfrFpsLimitSetting() {
     return {false, 0};
   }();
   return envCap.set ? envCap.value : REXCVAR_GET(vfr_fps_limit);
+#endif
 }
 
 bool VfrMatchRefresh() {
@@ -713,6 +752,11 @@ bool PrepareVfrSwapContinue() {
   if (!t_onRenderThread || CurrentPhase() == Phase::kDisabled || !IsActiveFrameVfr()) {
     return false;
   }
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  // No third render on a 60 Hz panel. The regular queue, deadline and
+  // quit guards still have to admit the intermediate pass.
+  if (SubFrameIndex() + 1 >= nx::openingPasses) return false;
+#endif
   if (g_vfrPassBeginNs > 0) {
     const int64_t frontNs = SteadyNs() - g_vfrPassBeginNs;
     if (frontNs > 0 && frontNs < 50'000'000LL) {
@@ -754,6 +798,12 @@ bool PrepareVfrSwapContinue() {
   return (SteadyNs() < g_windowEndNs) && (ng2::guest::Load32(kQuitFlag) == 0);
 }
 
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+static thread_local struct OpeningDecisions {
+  unsigned prepare{}, queue{}, horizon{}, deadline{}, quit{};
+} openingDecisions;
+#endif
+
 bool LatchVfrContinueAfterSwap(bool mightLoop, int64_t queuedSwapWaitNs, bool fifoPresent) {
   if (!t_onRenderThread || CurrentPhase() == Phase::kDisabled || !IsActiveFrameVfr()) {
     g_passWillLoop = false;
@@ -761,6 +811,9 @@ bool LatchVfrContinueAfterSwap(bool mightLoop, int64_t queuedSwapWaitNs, bool fi
     return false;
   }
   if (!mightLoop) {
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+    if (nx::perfEnabled && !SubFrameIndex()) ++openingDecisions.prepare;
+#endif
     g_passWillLoop = false;
     g_passDecisionLatched = true;
     return false;
@@ -839,6 +892,14 @@ bool LatchVfrContinueAfterSwap(bool mightLoop, int64_t queuedSwapWaitNs, bool fi
   const bool marginOk = (SteadyNs() + marginNs < g_windowEndNs);
   const bool running = (ng2::guest::Load32(kQuitFlag) == 0);
   const bool loop = (gateReason == vfr_predict::ContinueReason::kContinue) && marginOk && running;
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  if (nx::perfEnabled && !loop && !SubFrameIndex()) {
+    if (!running) ++openingDecisions.quit;
+    else if (gateReason == vfr_predict::ContinueReason::kQueueFull) ++openingDecisions.queue;
+    else if (gateReason == vfr_predict::ContinueReason::kHorizon) ++openingDecisions.horizon;
+    else ++openingDecisions.deadline;
+  }
+#endif
   g_passWillLoop = loop;
   g_passDecisionLatched = true;
   return loop;
@@ -969,7 +1030,13 @@ void OnRenderSubFrameBegin() {
       g_frameMode.store(int(RateMode::kVariable), std::memory_order_release);
       ResetOverloadGuard();
       int64_t nowNs = SteadyNs();
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+      // LatchLogicFrameMode admitted a 30 Hz script. Keep upstream's
+      // fractional window clock, camera and pose interpolation.
+      const bool use30Fps = true;
+#else
       const bool use30Fps = ShouldUseR4For30Fps();
+#endif
       const int64_t periodNs = use30Fps ? 33'333'333LL : 16'666'667LL;
 
       ng2::video::VfrPresentTelemetry tel = ng2::video::GetVfrPresentTelemetry();
@@ -1192,14 +1259,20 @@ void OnRenderSubFrameBegin() {
       g_stateBridgeDirty = true;
       g_subFrameAlpha.store(alpha, std::memory_order_release);
       g_subFrameDeltaSec.store(dtSec, std::memory_order_release);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+      g_subFrameCount.store(nx::openingPasses, std::memory_order_release);
+#else
       g_subFrameCount.store(use30Fps ? 4u : 2u, std::memory_order_release);
+#endif
       g_subFrameIndex.store(0, std::memory_order_release);
       g_passDecisionLatched = false;
       g_passWillLoop = false;
       CaptureSnapshot();
       g_inSubFrameLoop = true;
       g_phase.store(int(Phase::kSubFrame0), std::memory_order_release);
+#if !defined(__SWITCH__) && !defined(NG2_NX_SMOKE)
       input::PollSubFrame(true);
+#endif
       camera::ApplySubFrameCamera(true, alpha, float(dtSec));
       if (VfrAlphaLogEnabled()) {
         static uint64_t s_count = 0;
@@ -1336,7 +1409,9 @@ void OnRenderSubFrameBegin() {
     g_passDecisionLatched = false;
     g_passWillLoop = false;
     g_phase.store(int(Phase::kSubFrame1), std::memory_order_release);
+#if !defined(__SWITCH__) && !defined(NG2_NX_SMOKE)
     input::PollSubFrame(false);
+#endif
     camera::ApplySubFrameCamera(false, alpha, float(dtSec));
     if (VfrAlphaLogEnabled()) {
       static uint64_t s_p1Count = 0;
@@ -1386,6 +1461,19 @@ bool ShouldLoopRenderSubFrame() {
       RestoreSnapshot();
       return true;
     }
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+    if (nx::perfEnabled) {
+      static unsigned ticks, extra;
+      extra += SubFrameIndex();
+      if (++ticks == 120) {
+        const auto& d = openingDecisions;
+        REXLOG_INFO("NG2 NX opening renders ticks={} extra={} prepare={} queue={} horizon={}"
+                    " deadline={} quit={}", ticks, extra, d.prepare, d.queue, d.horizon, d.deadline, d.quit);
+        openingDecisions = {};
+        ticks = extra = 0;
+      }
+    }
+#endif
     const int64_t nowExitNs = SteadyNs();
     if (quit) {
       ResetVfrWindow();

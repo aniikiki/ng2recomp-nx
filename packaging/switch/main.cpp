@@ -54,6 +54,7 @@ namespace {
 class Ng2Switch final : public rex::ReXApp {
 #ifdef __SWITCH__
   bool compressDepth = true;
+  bool zcull = true;
 #endif
  public:
   using rex::ReXApp::ReXApp;
@@ -75,6 +76,7 @@ class Ng2Switch final : public rex::ReXApp {
     ng2::nx::perfEnabled = std::filesystem::is_regular_file(root / "perf.flag", ec);
 #if defined(__SWITCH__)
     compressDepth = !std::filesystem::is_regular_file(root / "uncompressed.flag", ec);
+    zcull = !std::filesystem::is_regular_file(root / "nozcull.flag", ec);
     ng2::nx::ConfigureAppCores();
 #endif
     // Leave room for one whole Chapter 1 capture in the same sequential log.
@@ -147,7 +149,7 @@ class Ng2Switch final : public rex::ReXApp {
     // Lossless depth storage and hierarchical culling have independent
     // controls. Keep the existing depth tests for decals and particles.
     options.depthCompression = compressDepth;
-    options.zcull = false;
+    options.zcull = zcull;
     plume::Deko3DSetOptions(options);
     plume::Deko3DSetSwapChainSize(1280, 720);
     plume::SetDeko3DShaderCache(LookupAlpha, {});
@@ -166,6 +168,7 @@ class Ng2Switch final : public rex::ReXApp {
     ng2::dlc::InstallPackages(runtime()->kernel_state(), game_data_root(), user_data_root());
     auto& reads = ng2::nx::missionReads();
     reads.trace = ng2::nx::perfEnabled;
+    reads.disc = ng2::nx::MissionReads::Range::normalized(game_data_root());
     const auto package = user_data_root() / "0000000000000000/544307D5/00000002"
                          / "F591AD78AA8F87452542887FF97DCF985459A18054";
     const bool sprite = reads.sprite.load(package / "sprite/game_mission/game_mission.spr", 0, reads.spriteBytes);
@@ -178,7 +181,10 @@ class Ng2Switch final : public rex::ReXApp {
     rex::FlushLogging();
   }
 
-  void OnShutdown() override { ng2::video::DestroyHostDevice(); }
+  void OnShutdown() override {
+    ng2::nx::missionReads().stop();
+    ng2::video::DestroyHostDevice();
+  }
 };
 }  // namespace
 

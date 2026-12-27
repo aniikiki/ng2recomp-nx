@@ -264,6 +264,14 @@ LogicInputSample LatestLogicInput() {
 // deltas when 120 Hz input sampling is active.
 REX_EXTERN(__imp__sub_83991FA8);
 REX_HOOK_RAW(sub_83991FA8) {
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  // Cutscene interpolation is visual only. Leave button edges and stick
+  // sampling with the original input update and the Switch rebind hook.
+  if (ng2::high_fps::IsVfrActive()) {
+    __imp__sub_83991FA8(ctx, base);
+    return;
+  }
+#endif
   if (!ng2::high_fps::IsLogicActive()) {
     __imp__sub_83991FA8(ctx, base);
     return;

@@ -35,17 +35,31 @@ struct InstanceBounds {
   // are finite and the sum is at most (3*8 + 1) * 2^16 < 2^21.
   static constexpr float transformLimit = 0x1p16f;
   struct TransformMask {
-    // One bit per instance ID modulo 32, reusing the clip shader's bit.
-    // A single exceptional matrix disables its entire group. Indirect
-    // draws use the final packed index, never the original matrix ID.
-    uint32_t bits = UINT32_MAX;
-    void reject(uint32_t i) { bits &= ~(1u << (i & 31u)); }
-    static constexpr uint32_t count(uint32_t mask, uint32_t instances) {
-      if (mask == UINT32_MAX) return instances;
-      const uint32_t tail = (1u << (instances & 31u)) - 1u;
-      return (instances >> 5) * __builtin_popcount(mask) + __builtin_popcount(mask & tail);
+    // Use the final instance index, after any indirect compaction.
+    Mask bits;
+    TransformMask() { bits.fill(UINT32_MAX); }
+    void reject(uint32_t i) { bits[i >> 5] &= ~(1u << (i & 31u)); }
+    uint32_t count(uint32_t instances) const {
+      uint32_t hits = 0;
+      for (uint32_t i = 0; i < (instances >> 5); ++i) hits += std::popcount(bits[i]);
+      if (const auto tail = instances & 31u)
+        hits += std::popcount(bits[instances >> 5] & ((1u << tail) - 1u));
+      return hits;
     }
   };
+  // sc[92..107].xy holds one pair per 32 instances. The last .zw
+  // belongs to ndcTransform. Write only the two consumed lanes, including
+  // the first hidden bit for an empty indirect draw.
+  static constexpr uint32_t pairStride = 16;
+  static constexpr uint32_t maskBytes = (capacity / 32 - 1) * pairStride + 8;
+  static void writeMasks(uint8_t* dst, uint32_t instances, const Mask& hidden,
+                         const TransformMask* transforms) {
+    const uint32_t words = (std::max(instances, 1u) + 31) >> 5;
+    for (uint32_t i = 0; i < words; ++i) {
+      const uint32_t pair[] = {hidden[i], transforms ? transforms->bits[i] : 0u};
+      std::memcpy(dst + pairStride * i, pair, sizeof(pair));
+    }
+  }
   bool regularMesh = false;
   static constexpr float margin = 0.125f;
   float lo[3]{}, hi[3]{};
@@ -220,7 +234,7 @@ struct InstanceBounds {
   Mask classify(const uint8_t* transforms, uint32_t instances,
                 uint8_t* native = nullptr, bool test = true, TransformMask* products = nullptr) const {
     Mask result{};
-    if (products && (!test || !instances || instances > capacity)) products->bits = 0;
+    if (products && (!test || !instances || instances > capacity)) products->bits.fill(0);
     if (instances <= capacity) {
       for (uint32_t i = 0; i < instances; ++i, transforms += InstanceVertex::matrixStride) {
         bool regular = false;
@@ -238,7 +252,7 @@ struct InstanceBounds {
   uint32_t compact(const uint8_t* transforms, uint32_t instances, uint8_t* native,
                    TransformMask* products = nullptr) const {
     uint32_t visible = 0;
-    if (products && (!instances || instances > capacity)) products->bits = 0;
+    if (products && (!instances || instances > capacity)) products->bits.fill(0);
     if (instances <= capacity) {
       for (uint32_t i = 0; i < instances; ++i, transforms += InstanceVertex::matrixStride) {
         bool regular = false;
@@ -275,8 +289,7 @@ struct InstanceCommand {
   }
 };
 static_assert(sizeof(InstanceCommand) == 20 && InstanceCommand::offset % 16 == 0);
-static_assert(InstanceCommand::offset + sizeof(InstanceCommand) <= InstanceVertex::transformWord);
-static_assert(InstanceVertex::transformWord == 111 * 16 + 4);
+static_assert(InstanceCommand::offset + sizeof(InstanceCommand) <= InstanceVertex::matrixOffset);
 
 #if defined(NG2_NX_SMOKE) || defined(NG2_NX_TEST_BOUNDS)
 // Independent oracle: transform every actual vertex, in double precision,

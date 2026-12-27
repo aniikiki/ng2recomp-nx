@@ -3,6 +3,14 @@
 #include <cstdint>
 
 namespace ng2::nx {
+// TU3 also keeps many BC1/BC3 stage surfaces without a separate mip
+// allocation. Only those large, single-level 2D blocks enter early reuse.
+// Resolve images bypass this cache and header / video data never qualifies.
+constexpr bool StaticBlocks(bool bc1Or3, bool plain2d, uint64_t size,
+                            uint64_t mipBytes, uint32_t levels) {
+  return bc1Or3 && plain2d && !mipBytes && levels == 1 && size >= 8192;
+}
+
 // Only accelerate the initial warm-up of large, continuously used resources.
 // A gap means the guest could have reused the allocation off camera. A known
 // rewrite disqualifies it for the rest of its life in the cache.

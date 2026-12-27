@@ -13,7 +13,8 @@ set(cache_read [=[
                         FileAccess::kFileAppendData | FileAccess::kGenericAll))) {
     auto& ranges = ng2::nx::missionReads();
     const auto& path = static_cast<HostPathEntry*>(entry())->host_path();
-    if (const auto* src = ranges.lookup(path, byte_offset, buffer.size())) {
+    auto chapter = ranges.takeChapter(path, byte_offset, buffer.size());
+    if (const auto* src = chapter ? chapter.get() : ranges.lookup(path, byte_offset, buffer.size())) {
 #ifdef __SWITCH__
       if (entry()->is_read_only()) {
         std::memcpy(buffer.data(), src, buffer.size());

@@ -65,6 +65,23 @@ static void TestDraw() {
   assert(__builtin_bswap32(binding.data[4]) == (3 | (5 << 2) | (8 << 6)));
 }
 
+static void CheckParticleRange() {
+  constexpr uint32_t edge[] = {0, 1, 0x007fffff, 0x00800000, 0x00800001, 0x3c40c0c2,
+                               0x3f7fffff, 0x3f800000, 0x3f800001, 0x7f7fffff, 0x7f800000,
+                               0x7fc00000, 0x80000000, 0x80000001, 0xbf800000, 0xff800000};
+  auto valid = [](uint32_t v) {
+    const auto exponent = (v >> 23) & 255u;
+    return !(v >> 31) && exponent && (exponent < 127 || (exponent == 127 && !(v & 0x7fffffu)));
+  };
+  assert(!ColorRegister::normalized(nullptr, 0x3c40c0c2));
+  for (uint32_t r : edge) for (uint32_t g : edge) for (uint32_t b : edge)
+    for (uint32_t a : edge) for (uint32_t ref : edge) {
+      const uint32_t rgba[]{r, g, b, a};
+      bool expected = (!r || valid(r)) && (!g || valid(g)) && (!b || valid(b)) && valid(a) && valid(ref);
+      assert(ColorRegister::normalized(rgba, ref) == expected);
+    }
+}
+
 static void CheckParticleRows() {
   using R = ParticleRows;
   using C = ColorRegister;
@@ -336,6 +353,7 @@ int main() {
   TestDraw();
   CheckPackedColor();
   CheckDeferredParticles();
+  CheckParticleRange();
   CheckParticleRows();
   TestBank();
   TestPose();

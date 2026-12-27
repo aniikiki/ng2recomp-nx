@@ -1,0 +1,23 @@
+--- a/app/thirdparty/uam/source/compiler_iface.cpp
++++ b/app/thirdparty/uam/source/compiler_iface.cpp
+@@ -676,6 +676,20 @@
+ 
+ std::unique_ptr<DekoCompiler> DekoCompiler::CompileBest(pipeline_stage stage, const char* glsl, int optLevel)
+ {
++	// Only the annotated filters prepare independent sampling coordinates early.
++	// Scope the optimization to this compilation, including all TGSI retries.
++	struct TextureSchedule {
++		unsigned flags = nv50_ir_get_banjo_flags();
++		bool active;
++		explicit TextureSchedule(bool enable) : active(enable) {
++			if (active)
++				nv50_ir_set_banjo_flags(flags | 512u);
++		}
++		~TextureSchedule() {
++			if (active)
++				nv50_ir_set_banjo_flags(flags);
++		}
++	} schedule(stage == pipeline_stage_fragment && strstr(glsl, "// ng2:cluster-filter-taps") != nullptr);
+ 	// banjo-nx (2026-10-19, banjo_deko3d_gpr32): a variant with constant 910 = 1 (plume writes its define ahead of the
+ 	// text) is compiled with 32 GPRs at most: every warp slot of the SM, spilling what does not fit.
+ 	struct Cap {

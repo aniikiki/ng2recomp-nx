@@ -41,8 +41,17 @@ run_ng2_build switch bash -ec '
     out/nx/frame_stats_test
     g++ -std=c++20 -O2 packaging/switch/frame_pipeline_test.cpp -o out/nx/frame_pipeline_test
     out/nx/frame_pipeline_test
+    g++ -std=c++20 -O2 -ffp-contract=off packaging/switch/tu3_kernels_test.cpp -o out/nx/tu3_kernels_test
+    out/nx/tu3_kernels_test
+    g++ -std=c++20 -O3 -ffp-contract=off packaging/switch/instance_batch_test.cpp -o out/nx/instance_batch_test
+    out/nx/instance_batch_test
+    g++ -std=c++20 -O2 packaging/switch/render_pool_test.cpp -o out/nx/render_pool_test
+    out/nx/render_pool_test
+    python3 packaging/switch/tu3_render_test.py
     g++ -std=c++20 -O2 packaging/switch/mission_reads_test.cpp -o out/nx/mission_reads_test
     out/nx/mission_reads_test
+    g++ -std=c++20 -O2 -pthread packaging/switch/dlc_headers_test.cpp -o out/nx/dlc_headers_test
+    out/nx/dlc_headers_test
     g++ -std=c++20 -O2 -ffp-contract=off -pthread packaging/switch/native_test.cpp -o out/nx/native_test
     out/nx/native_test
     python3 packaging/switch/native_vmx_test.py

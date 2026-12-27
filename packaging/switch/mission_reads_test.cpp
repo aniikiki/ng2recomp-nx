@@ -52,6 +52,48 @@ int main(int argc, char** argv) {
   assert(!cache.lookup(file, cache.menuStart, cache.menuBytes));
   assert(cache.sprite.load(file, 0, 32) && !cache.lookup(file, 0, cache.spriteBytes));
   assert(fs::remove(file) && fs::remove(temp));
+  MissionReads absent;
+  absent.disc = temp;
+  absent.beginChapter();
+  absent.stop();
+  for (const auto& r : cache.chapter)
+    assert(!absent.takeChapter(temp / r.name, r.start, r.bytes));
+  if (argc == 2) {
+    cache.disc = fs::absolute(argv[1]);
+    auto first = cache.chapter.front();
+    assert(!cache.takeChapter(cache.disc / first.name, first.start, first.bytes));
+    cache.beginChapter();
+    cache.beginChapter();
+    assert(!cache.takeChapter(cache.disc / first.name, first.start, first.bytes));
+    cache.allowChapterReads();
+    cache.reader.join();
+    for (const auto& r : cache.chapter) {
+      auto path = cache.disc / r.name;
+      assert(cache.candidate(r.start, r.bytes));
+      assert(!cache.takeChapter(path, r.start + 1, r.bytes));
+      assert(!cache.takeChapter(path, r.start, r.bytes - 1));
+      assert(!cache.takeChapter(temp / r.name, r.start, r.bytes));
+      MissionReads::Range source;
+      assert(source.load(path, r.start, r.bytes));
+      std::atomic<int> hits{};
+      auto read = [&] {
+        if (auto data = cache.takeChapter(path, r.start, r.bytes)) {
+          assert(!std::memcmp(data.get(), source.bytes.get(), r.bytes));
+          ++hits;
+        }
+      };
+      std::thread other(read);
+      read();
+      other.join();
+      assert(hits == 1 && !cache.takeChapter(path, r.start, r.bytes));
+    }
+    MissionReads interrupted;
+    interrupted.disc = cache.disc;
+    interrupted.beginChapter();
+    interrupted.stop();
+    for (const auto& p : interrupted.published) assert(!p.load());
+    std::puts("Five chapter reads matched disc, single consumer and cancellation passed");
+  }
   if (argc == 3) {
     compare(fs::absolute(argv[1]), 0, cache.spriteBytes);
     compare(fs::absolute(argv[2]), cache.menuStart, cache.menuBytes);

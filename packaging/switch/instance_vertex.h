@@ -24,10 +24,7 @@ struct InstanceVertex {
   static constexpr uint32_t endian = 2;
   static constexpr uint32_t matrixStride = 3 * 4 * sizeof(float);
   static constexpr uint32_t maxInstances = 512;
-  // sc[111].y, one bit per group of instance IDs with matching low bits.
-  static constexpr uint32_t transformWord = 1780;
   static constexpr uint32_t matrixOffset = 1792;
-  static_assert(transformWord + sizeof(uint32_t) <= matrixOffset);
   // The first 110 uint4s are shared with the pixel shader. The dynamic
   // extent includes only complete rows for this draw, rounded for deko3d.
   static constexpr uint32_t uniformBytes(uint32_t instances) {
