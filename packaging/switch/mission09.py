@@ -1,4 +1,4 @@
-"""Measure Mission 01 or 09 gameplay intervals from one TU3 perf.flag log."""
+"""Measure Mission 01, 09 or 20 gameplay intervals from one TU3 perf.flag log."""
 import argparse
 import csv
 import sys
@@ -15,11 +15,12 @@ HEAVY = 700
 # across runs and count actual draw calls, without assigning a reason.
 LIGHT = 100
 NS = 1_000_000_000
+SCENARIOS = {1: 62, 9: 61, 20: 81}
 
 
 def gameplay(capture, mission=9):
     # TU3 mission table, confirmed by the arena and scenario in the capture.
-    scenario = {1: 62, 9: 61}[mission]
+    scenario = SCENARIOS[mission]
     rows = [r for r in capture.frames if r["scenario"] == scenario and r["scene"] == "gameplay"]
     if not rows:
         raise ValueError(f"no Mission {mission:02} gameplay intervals in this capture")
@@ -141,8 +142,9 @@ def projection(capture, before, after, csv_path=None):
         for row, limit in zip(rows, optimistic):
             row["zero_cpu_ns"] = limit["full_ns"]
             row["over_budget_ns"] = max(0, row["full_ns"] - NS // TARGET)
-        samples, _, cuts, tails = telemetry(capture.path, rows)
-        export_csv(csv_path, rows, samples, cuts, tails)
+        between, milestones = {}, {}
+        samples, _, cuts, tails = telemetry(capture.path, rows, between=between, milestones=milestones)
+        export_csv(csv_path, rows, samples, cuts, tails, between=between, milestones=milestones)
 
 
 def workload(rows, samples):
@@ -227,8 +229,8 @@ def transitions(rows, samples, tails):
 
 
 def check_mesh_batch(p):
-    # A native draw uploads one 3x4 matrix per instance and exactly one
-    # local mesh. Old captures predate these counters and stay readable.
+    # A draw uses one local mesh, either cached or newly uploaded.
+    # Old captures predate these counters and stay readable.
     if "mesh_draws" not in p and "mesh_copy_bytes" not in p:
         return
     keys = ("hardware_instances", "tested_instances", "hidden_instances", "hidden_indices",
@@ -243,24 +245,48 @@ def check_mesh_batch(p):
         if not (0 <= commands <= draws and 0 <= removed <= min(p["hidden_instances"], 511 * commands)
                 and removed <= indices <= p["hidden_indices"] and bool(removed) == bool(indices)):
             raise ValueError(f"inconsistent indirect draws at attempt {p['first_attempt']}")
+    reused = p.get("mesh_reused_bytes", 0)
     if not (2 * draws <= instances <= 512 * draws
             and p["matrix_copy_bytes"] == 48 * instances <= p["matrix_bound_bytes"]
             and p["mesh_copy_bytes"] % 20 == 0
-            and 20 * draws <= p["mesh_copy_bytes"] <= 20 * 512 * draws
+            and reused >= 0 and reused % 20 == 0
+            and 20 * draws <= p["mesh_copy_bytes"] + reused <= 20 * 512 * draws
             and p["hidden_instances"] <= p["tested_instances"] <= instances
             and p["hidden_indices"] <= p["instance_used"] <= p["instance_eligible"] <= p["instance_indices"]):
         raise ValueError(f"inconsistent native mesh counters at attempt {p['first_attempt']}")
 
 
+def submitted_density(windows, first, last):
+    """Use complete, consecutive groups of 32. Keep historical matches separate."""
+    peak = dense = longest = streak = 0
+    expected = None
+    for start, data in sorted(windows.items()):
+        if start < first or start + 31 > last:
+            continue
+        count = data["submitted"]
+        peak = max(peak, count)
+        if start != expected or count < 30 * 32:
+            streak = 0
+        if count >= 30 * 32:
+            dense += 1
+            streak += 32
+            longest = max(longest, streak)
+        expected = start + 32
+    return peak / 32, dense, longest
+
+
 def swap_summary(path, rows, mission=9):
     """Align individual job events and whole worker groups by attempt, never by log order."""
-    groups = {name: {} for name in ("handoff", "validation", "blocks")}
+    groups = {name: {} for name in ("handoff", "validation", "blocks", "rigid", "debris", "settled",
+                                    "association", "lighting", "strip_blocks", "rest_ranges",
+                                    "modulate", "prologue", "scenery", "streaming")}
+    late_slots = [{} for _ in range(3)]
     events, placements = {}, {}
     stages = ("tail_ns", "ui_ns", "finish_ns", "release_ns", "wake_ns")
     ids = {r["attempt"] for r in rows}
     for line in path.open(errors="replace"):
         name, _, raw = line.partition("NG2 NX ")[2].partition(" ")
-        if name not in groups and name not in ("jobs", "placement"):
+        if name not in groups and name not in ("jobs", "placement", "late"):
             continue
         data = fields(raw)
         first, last = int(data.pop("first")), int(data.pop("last"))
@@ -283,6 +309,19 @@ def swap_summary(path, rows, mission=9):
                 dst[i] = event
         elif ids.issuperset(attempts):
             p = {k: int(v) for k, v in data.items()}
+            if name == "late":
+                slot = p.pop("slot", -1)
+                if (not 0 <= slot < len(late_slots) or first in late_slots[slot]
+                        or not {"requested", "covered", "compared", "transferred", "frames",
+                                "check_ns", "palette_ns", "upload_ns"} <= p.keys()
+                        or min(p.values()) < 0 or not 1 <= p["frames"] <= 32
+                        or p.get("diff_ns", 0) + p.get("cleanup_ns", 0) > p["upload_ns"]
+                        or p.get("spans", 0) > p.get("pending", 0) * 8
+                        or p["covered"] + max(p["compared"], p["transferred"]) > p["requested"]
+                        or p["covered"] + p["compared"] + p["transferred"] < p["requested"]):
+                    raise ValueError(f"inconsistent late upload at attempt {first}")
+                late_slots[slot][first] = p
+                continue
             if first in groups[name] or min(p.values()) < 0:
                 raise ValueError(f"invalid or repeated {name} at attempt {first}")
             if name == "handoff":
@@ -291,7 +330,69 @@ def swap_summary(path, rows, mission=9):
                         p["peak_ns"] > p["total_ns"] or parts > p["total_ns"] or
                         (p["early"] == 32 and parts != p["total_ns"]) or (not p["early"] and parts)):
                     raise ValueError(f"inconsistent handoff times at attempt {first}")
+            elif name == "rigid":
+                # The two subsets overlap when a stationary object is off screen.
+                if (not {"streams", "stationary", "culled"} <= p.keys() or
+                        max(p["stationary"], p["culled"]) > p["streams"]):
+                    raise ValueError(f"inconsistent rigid draws at attempt {first}")
+            elif name == "debris":
+                if (not {"stable", "outside", "paired", "cut_hits", "cut_draws", "saved_indices"} <= p.keys()
+                        or p["saved_indices"] < p["cut_draws"]
+                        or bool(p["saved_indices"]) != bool(p["cut_draws"])):
+                    raise ValueError(f"inconsistent effect counters at attempt {first}")
+            elif name == "strip_blocks":
+                required = {"calls", "input", "built", "tested", "reduced", "omitted", "saved", "uploaded_bytes"}
+                if (not required <= p.keys() or not p["calls"] or p["input"] < 1025 * p["calls"]
+                        or not p["omitted"] <= p["reduced"] <= p["calls"]
+                        or bool(p["saved"]) != bool(p["reduced"]) or p["uploaded_bytes"] % 2
+                        or p["uploaded_bytes"] > 2 * (p["input"] - p["saved"])):
+                    raise ValueError(f"inconsistent strip blocks at attempt {first}")
+            elif name == "rest_ranges":
+                if (not {"tested", "trimmed", "saved"} <= p.keys() or p["trimmed"] > p["tested"]
+                        or p["saved"] < p["trimmed"] or bool(p["trimmed"]) != bool(p["saved"])):
+                    raise ValueError(f"inconsistent pose range at attempt {first}")
+            elif name == "modulate" and not p.get("merged"):
+                raise ValueError(f"inconsistent transparent merge at attempt {first}")
+            elif name == "streaming":
+                keys = {"queued", "budget", "busy", "skipped", "failed", "expired", "held",
+                        "matched", "stale", "lookups", "hits", "warm_checks", "warm_bytes"}
+                if (not keys <= p.keys() or p["hits"] > p["lookups"]
+                        or bool(p["warm_checks"]) != bool(p["warm_bytes"])):
+                    raise ValueError(f"inconsistent streaming counters at attempt {first}")
+            elif name == "scenery":
+                keys = {"early", "parent", "reused", "views", "hashes", "bytes", "prepared",
+                        "used", "submits", "quads", "grouped", "prefix", "pose"}
+                if (not keys <= p.keys() or p["prepared"] > 64 or p["submits"] + p["pose"] > 32
+                        or p["prefix"] < p["submits"] * 64 or bool(p["hashes"]) != bool(p["bytes"])):
+                    raise ValueError(f"inconsistent scenery counters at attempt {first}")
+            elif name == "prologue":
+                if (not {"early", "joined"} <= p.keys() or ("peak" in p) != ("restarts" in p)
+                        or ("peak" in p and (p["restarts"] > 32 or p["early"] > p["peak"] * p["restarts"]))):
+                    raise ValueError(f"inconsistent prologue copies at attempt {first}")
+            elif name == "settled":
+                if "submitted" not in p:
+                    continue  # Older builds measured hits only.
+                if (p["submitted"] + p["ready_culled"] != p["ready"] or p["ready"] > p["candidates"]
+                        or not p["depth_culled"] <= p["depth"] <= p["depth_stable"] <=
+                        p["depth_warm"] <= p["depth_draws"]):
+                    raise ValueError(f"inconsistent settled draws at attempt {first}")
+            elif name == "association":
+                keys = {"crowded", "history", "history_culled", "no_slot", "distortion", "modulation"}
+                if not keys <= p.keys() or p["history_culled"] > p["history"]:
+                    raise ValueError(f"inconsistent association counters at attempt {first}")
+                if p.keys() & {"modulation_tests", "modulation_greater"} and not (
+                        0 <= p.get("modulation_greater", -1) <= p.get("modulation_tests", -1)):
+                    raise ValueError(f"inconsistent modulation selections at attempt {first}")
+            elif name == "lighting" and not p["intact"] <= p["shadow"] + p["material"] <= p["general"]:
+                raise ValueError(f"inconsistent skin lighting at attempt {first}")
             groups[name][first] = p
+
+    # Association lines include singleton groups. Merge lines only appear
+    # when a quad actually appended. Relate them by the same attempt range.
+    for first, record in groups["modulate"].items():
+        assoc = groups["association"].get(first)
+        if assoc and record["merged"] > assoc.get("modulation_greater", assoc["modulation"]):
+            raise ValueError(f"too many transparent merges at attempt {first}")
 
     # Compare the same attempt span as the original 126-frame Mission 09
     # capture. Never splice another battle or menu across an interruption.
@@ -331,6 +432,21 @@ def swap_summary(path, rows, mission=9):
                        f"median {median(t[0] for t in times)/1e6:.3f} ms, p95 {p95/1e6:.3f} ms, "
                        f"peak {peak/1e6:.3f} ms at attempt {attempt}")
 
+        for slot, windows in enumerate(late_slots):
+            t = Counter()
+            for i, sample in windows.items():
+                if first <= i and i + 31 <= last:
+                    t.update(sample)
+            if n := t["frames"]:
+                yield (f"{prefix} late slot {slot} on {n} frames, KiB/frame " +
+                       ", ".join(f"{k} {t[k]/n/1024:.2f}" for k in
+                                 ("requested", "covered", "compared", "transferred")) +
+                       ", mean ms " + ", ".join(f"{k[:-3]} {t[k]/n/1e6:.3f}" for k in
+                                                ("check_ns", "palette_ns", "upload_ns")))
+                if "diff_ns" in t:
+                    yield (f"  within upload, diff {t['diff_ns']/n/1e6:.3f} ms, "
+                           f"cleanup {t['cleanup_ns']/n/1e6:.3f} ms, "
+                           f"{t['spans']} copy spans for {t['pending']} comparisons")
         for name, windows in groups.items():
             samples = [p for i, p in windows.items() if first <= i and i + 31 <= last]
             if not samples:
@@ -352,15 +468,80 @@ def swap_summary(path, rows, mission=9):
                 yield (f"{hdr}, hashed {t['hash_bytes']/n/2**20:.3f} MiB/frame, "
                        f"block reuses {t['block_reuses']}, stream reuses {t['stream_reuses']}, "
                        f"upload bytes initial {t['first_upload']} changed {t['update']} late {t['late']}")
+            elif name == "rigid":
+                yield (f"{hdr}, {t['streams']:,} streams, {t['stationary']:,} stationary, "
+                       f"{t['culled']:,} outside")
+            elif name == "debris":
+                yield (f"{hdr}, quads with repeated transforms {t['stable']:,}, "
+                       f"outside {t['outside']:,}, appends in paired batches {t['paired']:,}, "
+                       f"shortened strips {t['cut_draws']:,}, indices saved {t['saved_indices']:,}")
+                if "cut_material" in t:
+                    yield (f"  independent cut tests bypassed {t['cut_material']:,}, "
+                           f"tighter vertex ranges {t['narrowed']:,}")
+            elif name == "strip_blocks":
+                yield (f"{hdr}, reduced {t['reduced']:,}/{t['calls']:,} strips including "
+                       f"{t['omitted']:,} fully clipped, {t['saved']:,}/{t['input']:,} indices saved "
+                       f"({t['saved']/t['input']:.2%}), {t['uploaded_bytes']:,} new upload bytes")
+            elif name == "rest_ranges":
+                yield (f"{hdr}, trimmed {t['trimmed']:,}/{t['tested']:,} pose ranges, "
+                       f"{t['saved']:,} fewer indices")
+            elif name == "modulate":
+                yield f"{hdr}, {t['merged']:,} adjacent transparent draws merged"
+            elif name == "streaming":
+                yield (f"{hdr}, {t['queued']} hints, {t['budget']} over budget, {t['busy']} busy, "
+                       f"{t['skipped']} skipped, {t['failed']} failed, {t['expired']} expired")
+                yield (f"  {t['held']} images retained, {t['matched']} used, {t['stale']} stale, "
+                       f"{t['hits']}/{t['lookups']} buffer directory hits, "
+                       f"{t['warm_checks']} warm-up checks covering {t['warm_bytes']/2**20:.3f} MiB")
+            elif name == "scenery":
+                yield (f"{hdr}, {t['early']:,} materials avoided, {t['parent']:,} blocks rejected by parent, "
+                       f"{t['reused']:,} reused decisions, {t['grouped']:,} static draws grouped, "
+                       f"{t['quads']:,} empty quads")
+                if "inside" in t:
+                    yield (f"  {t['inside']:,} blocks retained by parent, "
+                           f"{t['blended']:,} consecutive blended draws grouped")
+                yield (f"  {t['views']:,} stable views, {t['bytes']:,} hash bytes avoided, "
+                       f"{t['prepared']:,} room textures prepared, {t['used']:,} used, "
+                       f"{t['prefix']:,} copies staged, {t['submits']:,} early scenes, {t['pose']:,} pose overlaps")
+            elif name == "prologue":
+                yield f"{hdr}, {t['joined']:,} adjacent copies joined, {t['early']:,} copies encoded early"
+                if "peak" in t:
+                    yield (f"  {t['restarts']:,} brightness restart candidates, "
+                           f"largest prefix {max(p.get('peak', 0) for p in samples):,} copies")
+            elif name == "settled":
+                yield (f"{hdr}, hits {t['ready']:,}/{t['candidates']:,}, "
+                       f"hidden {t['ready_culled']:,}, submitted {t['submitted']:,}, "
+                       f"adjacent skin commands joined {t['joined']:,}")
+                yield (f"  depth draws {t['depth_draws']:,}, warm {t['depth_warm']:,}, "
+                       f"stable {t['depth_stable']:,}, hits {t['depth']:,}, hidden {t['depth_culled']:,}")
+                peak, dense, longest = submitted_density(windows, first, last)
+                yield (f"  direct submissions per frame, peak 32-frame mean {peak:.2f}, "
+                       f"{dense} windows at 30 or more, longest run {longest} frames")
+            elif name == "association":
+                yield (f"{hdr}, historical submissions {t['history']-t['history_culled']:,}, "
+                       f"historical hidden {t['history_culled']:,}, other cached {t['no_slot']:,}")
+                yield (f"  ambiguous roots {t['crowded']:,} draws, distortion {t['distortion']:,}, "
+                       f"modulation {t['modulation']:,}")
+                if t["modulation_tests"]:
+                    yield (f"  modulation GREATER selected "
+                           f"{t['modulation_greater']:,}/{t['modulation_tests']:,} times")
+            elif name == "lighting":
+                yield (f"{hdr}, full vertex lighting {t['general']:,}, specialized shadow "
+                       f"{t['shadow']:,}, material {t['material']:,}, intact subset {t['intact']:,}")
             else:
                 yield f"{hdr}, " + ", ".join(
                     f"{fmt.upper()} changes {t[fmt+'_changes']}/{t[fmt+'_checks']}, {t[fmt+'_bytes']} bytes"
                     for fmt in ("bc1", "bc3"))
 
 
-def telemetry(path, rows):
+MILESTONES = ("cpu_swap_request_ns", "cpu_replay_offset_ns", "cpu_finish_begin_offset_ns",
+              "cpu_finish_end_offset_ns", "cpu_submit_offset_ns", "gpu_list_begin_ns")
+
+
+def telemetry(path, rows, *, between=None, milestones=None):
     ids = {r["attempt"] for r in rows}
     samples, groups, cuts, tails = {}, [], {}, {}
+    gaps, clocks = {}, {}
     for line in path.open(errors="replace"):
         if "NG2 NX gpu attempt_ns=" in line:
             for pair in line.partition("NG2 NX gpu attempt_ns=")[2].strip().split(","):
@@ -371,6 +552,21 @@ def telemetry(path, rows):
                     samples[attempt] = ns
                     if mark:
                         cuts[attempt] = mark[0]
+        elif "NG2 NX milestones attempt_ns=" in line:
+            for item in line.partition("NG2 NX milestones attempt_ns=")[2].strip().split(","):
+                attempt, request, replay, begin, end, submit, gpu = map(int, item.split("/"))
+                if attempt not in ids:
+                    continue
+                if attempt in clocks or min(request, gpu) <= 0 or not 0 <= replay <= begin <= end <= submit:
+                    raise ValueError(f"invalid frame milestones at attempt {attempt}")
+                clocks[attempt] = (request, replay, begin, end, submit, gpu)
+        elif "NG2 NX gpu between_ns=" in line:
+            for item in line.partition("NG2 NX gpu between_ns=")[2].strip().split(","):
+                attempt, ns = map(int, item.split("/"))
+                if attempt in ids and attempt - 1 in ids:
+                    if attempt in gaps or ns < 0:
+                        raise ValueError(f"invalid GPU list gap at attempt {attempt}")
+                    gaps[attempt] = ns
         elif "NG2 NX tail attempt_ns=" in line:
             for item in line.partition("NG2 NX tail attempt_ns=")[2].strip().split(","):
                 attempt, source, total, submit, fence, early = map(int, item.split("/"))
@@ -434,15 +630,24 @@ def telemetry(path, rows):
                     or sum(t[3] for t in batch) != group["read_fence_ns"]
                     or sum(t[4] for t in batch) != group["readback_early"]):
                 raise ValueError(f"readback wait totals disagree at attempt {group['first_attempt']}")
+    for i in gaps:
+        if i not in samples or i-1 not in samples:
+            raise ValueError(f"GPU list gap without consecutive timestamps at attempt {i}")
+        if i in clocks and i-1 in clocks and clocks[i][-1] - clocks[i-1][-1] != samples[i-1] + gaps[i]:
+            raise ValueError(f"GPU milestone disagrees with list interval at attempt {i}")
+    if milestones is not None:
+        milestones.update(clocks)
+    if between is not None:
+        between.update(gaps)
     return samples, groups, cuts, tails
 
 
 LEGACY_PHASES = ("shadow", "horizontal", "vertical", "scene", "tone", "composite", "ui", "present", "readback")
-PHASES = (*LEGACY_PHASES, "blit")
+PHASES = (*LEGACY_PHASES, "blit", "composite_done", "focus", "focus_done")
 
 
 def stage_marks(path, rows, samples, cuts):
-    """Offsets from list start, reported every fourth frame. An absent pass stays absent."""
+    """Offsets from list start. Older captures sample every fourth frame."""
     selected = {row["attempt"] for row in rows}
     marks = {}
     for line in path.open(errors="replace"):
@@ -453,10 +658,17 @@ def stage_marks(path, rows, samples, cuts):
             attempt, total = int(attempt), int(total)
             if attempt not in selected:
                 continue
-            if (attempt in marks or len(offsets) not in (len(LEGACY_PHASES), len(PHASES))
+            if (attempt in marks or len(offsets) not in (len(LEGACY_PHASES), len(LEGACY_PHASES) + 1,
+                                                         len(LEGACY_PHASES) + 2, len(PHASES))
                     or total < 0 or samples.get(attempt, total) != total):
                 raise ValueError(f"invalid stage sample at attempt {attempt}")
             data = {k: int(v) for k, v in zip(PHASES, offsets) if v != "-"}
+            if (("focus" in data) != ("focus_done" in data) or
+                    ("focus" in data and not data["focus"] <= data["focus_done"] <= data.get("ui", total))):
+                raise ValueError(f"invalid focus draw timing at attempt {attempt}")
+            if "composite_done" in data and ("composite" not in data or not
+                    data["composite"] <= data["composite_done"] <= data.get("ui", data.get("present", total))):
+                raise ValueError(f"invalid composite draw timing at attempt {attempt}")
             if "blit" in data and ("present" not in data or data["blit"] < data["present"]):
                 raise ValueError(f"invalid display image timing at attempt {attempt}")
             if any(not 0 <= v <= total for v in data.values()) or (
@@ -474,7 +686,19 @@ def draw_probes(path, rows, samples):
     selected = {row["attempt"] for row in rows}
     result = {}
     label = "NG2 NX draws skin_mesh_blend="
+    extra = "NG2 NX remains attempt_path_ps_ns="
+    counters = "NG2 NX coverage attempt_kind_path_ps_ns_samples="
+    known_paths = {"culled", "settled", "settling", "history", "baked", "skin", "rigid",
+                   "rigid_same", "quad", "quad_same"}
+    coverage = []
+    tags = []
     for line in path.open(errors="replace"):
+        if counters in line:
+            coverage.extend(line.partition(counters)[2].strip().split(","))
+            continue
+        if extra in line:
+            tags.extend(line.partition(extra)[2].strip().split(","))
+            continue
         if label not in line:
             continue
         for entry in line.partition(label)[2].strip().split(","):
@@ -501,15 +725,138 @@ def draw_probes(path, rows, samples):
                 row[key + "_index"] = index
                 row[key + "_ps"] = shader
                 row[key + "_ns"] = elapsed
+    # These are annotations on existing query pairs. A partial log can
+    # contain only one half of the join. Never charge a draw twice.
+    for entry in tags:
+        attempt, tag, ps, ns = entry.split("/")
+        row = result.get(int(attempt))
+        if row is None:
+            continue
+        if tag not in known_paths:
+            raise ValueError(f"invalid draw classification at attempt {attempt}")
+        matches = [k for k in DRAW_CLASSES if row.get(k + "_ps") == ps and row.get(k + "_ns") == int(ns)]
+        if len(matches) > 1:
+            continue
+        if not matches or matches[0] + "_path" in row:
+            raise ValueError(f"unmatched or duplicated draw classification at attempt {attempt}")
+        row[matches[0] + "_path"] = tag
+    seen = set()
+    for item in coverage:
+        attempt, index, tag, ps, duration, passed = item.split("/")
+        attempt, index, passed = int(attempt), int(index), int(passed)
+        row = result.get(attempt)
+        if row is None:
+            continue
+        if (attempt in seen or not 0 <= index < len(DRAW_CLASSES) or not 0 <= passed < (1 << 64)
+                or (tag != "ordinary" and tag not in known_paths)):
+            raise ValueError(f"invalid draw coverage at attempt {attempt}")
+        seen.add(attempt)
+        name = DRAW_CLASSES[index]
+        if (row.get(name + "_ps") != ps or row.get(name + "_ns") != int(duration)
+                or (name + "_path" in row and row[name + "_path"] != tag)):
+            raise ValueError(f"wrong draw for coverage at attempt {attempt}")
+        # The counter has a class index, so an identical shader and duration
+        # in two classes can still be resolved without guessing a path.
+        if tag != "ordinary":
+            row[name + "_path"] = tag
+        row[name + "_passed_samples"] = passed
     return result
 
 
+FX_KINDS = {"3fbfe20cd1cca7f5": "quad_fade", "6f7368cce12b52a9": "quad_tint",
+            "8c68b792aaddd9f8": "strip_fade", "c7f64b7edffa560e": "strip_tint"}
+
+
+def effect_probes(path, rows, samples):
+    """Join by submit number and observed logic tick, never by log line order.
+
+    scissor_px counts the sum of scissor areas of the source draws. It is
+    an upper bound on their screen area, not the number of shaded fragments.
+    Optional passed_samples includes overdraw and is read only on deko3d.
+    A timed group can have several commands. Only adjacent draws with the
+    same VS, PS and texture can share a pair of timestamps.
+    """
+    ids = {row["attempt"] for row in rows}
+    ticks = {}
+    for row in rows:
+        if "tick" in row:
+            ticks.setdefault(row["tick"], []).append(row["attempt"])
+    result = {}
+    marker = "NG2 NX fx groups="
+    for line in path.open(errors="replace"):
+        if "NG2 NX action " in line:
+            tag, _, text = line.partition("NG2 NX action ")[2].partition(" ")
+            if tag not in ("ninpo_spend", "izuna_candidate", "fall"):
+                continue
+            data = fields(text)
+            tick = int(data["tick"])
+            # A tick can have multiple presents. Do not invent a unique
+            # mapping when a tick is missing or repeated.
+            for attempt in ticks.get(tick, ()):
+                row = result.setdefault(attempt, {})
+                row["fx_" + tag] = text.strip()
+        elif marker in line:
+            for packet in line.partition(marker)[2].strip().split(","):
+                ident, ps, vs, *values = packet.split("/")
+                i = int(ident)
+                if i not in ids:
+                    continue
+                texture, total, index, commands, draws, area, ns, *passed = map(int, values)
+                name = "fx_" + FX_KINDS.get(ps, "other_blend") + "_"
+                row = result.setdefault(i, {})
+                if (len(passed) > 1 or (passed and not 0 <= passed[0] < 1 << 64)
+                        or name + "ns" in row or not (0 <= index < total and 1 <= commands <= total - index)
+                        or draws < commands or texture < 0 or not 0 <= area <= draws * 960 * 540
+                        or not 0 <= ns <= samples.get(i, ns) or
+                        any(len(key) != 16 or not 0 < int(key, 16) < 1 << 64 for key in (ps, vs))):
+                    raise ValueError(f"invalid GPU effects group at attempt {i}")
+                data = dict(ps=ps, vs=vs, texture=texture, total=total, index=index,
+                            commands=commands, draws=draws, scissor_px=area, ns=ns)
+                if passed:
+                    data["passed_samples"] = passed[0]
+                row.update({name + key: value for key, value in data.items()})
+    return result
+
+
+def effect_summary(effects):
+    for tag in ("ninpo_spend", "izuna_candidate", "fall"):
+        marks = [i for i, data in effects.items() if "fx_" + tag in data]
+        if marks:
+            yield f"{tag} observed at attempts " + ", ".join(map(str, sorted(marks)))
+    for kind in (*FX_KINDS.values(), "other_blend"):
+        key = "fx_" + kind + "_"
+        groups = [(i, data) for i, data in effects.items() if key + "ns" in data]
+        if groups:
+            i, peak = max(groups, key=lambda item: item[1][key + "ns"])
+            yield (f"GPU {kind}, sampled groups n={len(groups)}, "
+                   f"peak={peak[key+'ns']/1e6:.3f} ms at attempt {i}, "
+                   f"{peak[key+'draws']} draws in {peak[key+'commands']} commands, "
+                   f"passed samples={peak.get(key+'passed_samples', 'unavailable')}")
+
+
 def draw_summary(probes):
+    paths = {}
+    coverage = {}
     for kind in DRAW_CLASSES:
         times = [d[kind + "_ns"] for d in probes.values() if kind + "_ns" in d]
+        for d in probes.values():
+            if kind + "_path" in d:
+                paths.setdefault(d[kind + "_path"], []).append(d[kind + "_ns"])
+            if kind + "_passed_samples" in d:
+                tag = d.get(kind + "_path", "ordinary")
+                coverage.setdefault((kind, tag), []).append((d[kind + "_passed_samples"], d[kind + "_ns"]))
         if times:
             yield (f"GPU {kind}, individual draws n={len(times)}, "
                    f"median={median(times)/1000:.2f} us, peak={max(times)/1000:.2f} us")
+    for tag, times in sorted(paths.items()):
+        yield (f"  GPU path {tag}, sampled draws n={len(times)}, "
+               f"median={median(times)/1000:.2f} us, peak={max(times)/1000:.2f} us")
+    for (kind, tag), pairs in sorted(coverage.items()):
+        empty = [ns for passed, ns in pairs if not passed]
+        median_empty = f"{median(empty)/1000:.2f} us" if empty else "unavailable"
+        yield (f"  GPU {kind}/{tag}, zero passed samples {len(empty)}/{len(pairs)}, "
+               f"median time for zero samples={median_empty}, "
+               f"median passed samples={median(passed for passed, _ in pairs):g}")
 
 
 def stage_summary(marks):
@@ -526,23 +873,38 @@ def stage_summary(marks):
                f"peak={max(values)/1e6:.3f} ms")
 
 
-def export_csv(path, rows, samples, cuts, tails, stages=None, probes=None):
+def export_csv(path, rows, samples, cuts, tails, stages=None, probes=None, effects=None, *,
+               between=None, milestones=None):
     # The GPU batch can trail the last present report. Missing timestamps
     # must not remove late frames from the comparison or become zero costs.
     with path.open("x", newline="") as out:
         columns = ("tail_source", "tail_ns", "tail_submit_ns", "tail_fence_ns", "tail_early")
         phase_columns = [f"gpu_{key}_offset_ns" for key in (*PHASES, "end")] if stages else []
         draw_columns = [f"{k}_{name}" for k in DRAW_CLASSES
-                        for name in ("draws", "index", "ps", "ns")] if probes else []
+                        for name in ("draws", "index", "ps", "ns", "path")] if probes else []
+        if probes:
+            draw_columns += [k + "_passed_samples" for k in DRAW_CLASSES
+                             if any(k + "_passed_samples" in row for row in probes.values())]
+        effect_columns = sorted({k for data in (effects or {}).values() for k in data})
+        elapsed = ["gpu_between_ns", "gpu_end_interval_ns"] if between else []
+        if milestones:
+            elapsed.extend(MILESTONES)
         writer = csv.DictWriter(out, fieldnames=[*rows[0], "gpu_main_ns", "gpu_readback_mark_ns",
-                                                 *columns, *phase_columns, *draw_columns])
+                                                 *elapsed, *columns, *phase_columns, *draw_columns, *effect_columns])
         writer.writeheader()
         for row in rows:
             attempt = row["attempt"]
+            interval = {}
+            if between and attempt in between:
+                gap = between[attempt]
+                interval = {"gpu_between_ns": gap, "gpu_end_interval_ns": gap + samples[attempt]}
             writer.writerow(dict(row, gpu_main_ns=samples.get(attempt, ""),
                                  gpu_readback_mark_ns=cuts.get(attempt, ""),
+                                 **interval,
+                                 **dict(zip(MILESTONES, (milestones or {}).get(attempt, ()))),
                                  **dict(zip(columns, tails.get(attempt, ()))),
                                  **(probes or {}).get(attempt, {}),
+                                 **(effects or {}).get(attempt, {}),
                                  **{f"gpu_{k}_offset_ns": v for k, v in (stages or {}).get(attempt, {}).items()}))
 
 
@@ -615,9 +977,23 @@ def report(capture, expected, csv_path=None, mission=9):
     print(describe_minimum(rows, "gap_ns"))
     for line in swap_summary(capture.path, rows, mission):
         print(line)
-    samples, groups, cuts, tails = telemetry(capture.path, rows)
+    between, milestones = {}, {}
+    samples, groups, cuts, tails = telemetry(capture.path, rows, between=between, milestones=milestones)
+    if milestones:
+        print(f"CPU timings on {len(milestones)}/{len(rows)} intervals, median replay delay "
+              f"{median(v[1] for v in milestones.values())/1e6:.3f} ms, guest memory finish "
+              f"{median(v[3]-v[2] for v in milestones.values())/1e6:.3f} ms, finish to submit "
+              f"{median(v[4]-v[3] for v in milestones.values())/1e6:.3f} ms")
+    if between:
+        peak = max(between, key=between.get)
+        print(f"GPU time between main lists on {len(between)} adjacent attempts, "
+              f"median {median(between.values())/1e6:.3f} ms, "
+              f"peak {between[peak]/1e6:.3f} ms before {peak} (includes transfers)")
     stages = stage_marks(capture.path, rows, samples, cuts)
     probes = draw_probes(capture.path, rows, samples)
+    effects = effect_probes(capture.path, rows, samples)
+    for line in effect_summary(effects):
+        print(line)
     for line in draw_summary(probes):
         print(line)
     if stages:
@@ -631,7 +1007,8 @@ def report(capture, expected, csv_path=None, mission=9):
     for line in transitions(rows, samples, tails):
         print(line)
     if csv_path:
-        export_csv(csv_path, rows, samples, cuts, tails, stages, probes)
+        export_csv(csv_path, rows, samples, cuts, tails, stages, probes, effects,
+                   between=between, milestones=milestones)
     if tails:
         peak = max(tails, key=lambda i: tails[i][1])
         source_attempt, total, submit, fence, early = tails[peak]
@@ -714,6 +1091,10 @@ def report(capture, expected, csv_path=None, mission=9):
         if totals.get("mesh_draws"):
             print(f"native mesh uploads {totals['mesh_copy_bytes']:,} bytes for "
                   f"{totals['mesh_draws']:,} draws, {totals['mesh_copy_bytes'] / frames:,.0f} bytes/frame")
+            if "mesh_reused_bytes" in totals:
+                cached = totals["mesh_reused_bytes"]
+                print(f"native mesh bytes reused {cached:,} "
+                      f"({cached / (cached + totals['mesh_copy_bytes']):.2%} of local mesh input)")
         if totals.get("tested_instances"):
             tested, hidden = totals["tested_instances"], totals["hidden_instances"]
             print(f"outside one common clip plane {hidden:,}/{tested:,} instances "
@@ -738,7 +1119,7 @@ def report(capture, expected, csv_path=None, mission=9):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
-    parser.add_argument("--mission", type=int, choices=(1, 9), default=9)
+    parser.add_argument("--mission", type=int, choices=tuple(SCENARIOS), default=9)
     parser.add_argument("--build", help="require the matching NRO calibration ID")
     parser.add_argument("--csv", type=Path, help="export all matching intervals and available GPU timings")
     parser.add_argument("--check", action="store_true", help=f"require every measured Switch interval to meet {TARGET} FPS")

@@ -5,7 +5,8 @@ from types import SimpleNamespace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from calibrate import Capture
-from mission09 import draw_probes, draw_summary, swap_summary, trace_bytes
+from mission09 import draw_probes, draw_summary, effect_probes, effect_summary, swap_summary, trace_bytes
+from mission09 import submitted_density
 from mission09 import stage_marks, stage_summary, residency, budget_pressure, sensitivity, transitions, check_mesh_batch
 from mission09 import describe_estimate, describe_minimum, gameplay, measure, meets_target, telemetry, export_csv, workload, report
 
@@ -45,9 +46,10 @@ valid = dict(first_attempt=1, hardware_instances=512, tested_instances=512,
              matrix_copy_bytes=24576, mesh_draws=1, mesh_copy_bytes=10240,
              instance_used=4095, instance_eligible=4095, instance_indices=4095)
 check_mesh_batch(valid)
+check_mesh_batch(dict(valid, mesh_copy_bytes=0, mesh_reused_bytes=10240))
 check_mesh_batch(dict(instance_used=1))
 check_mesh_batch(dict(valid, indirect_draws=1, compacted_instances=19, compacted_indices=133))
-for change in (dict(mesh_copy_bytes=29), dict(mesh_copy_bytes=10260), dict(mesh_draws=0),
+for change in (dict(mesh_reused_bytes=20), dict(mesh_reused_bytes=-20), dict(mesh_copy_bytes=29), dict(mesh_copy_bytes=10260), dict(mesh_draws=0),
                dict(indirect_draws=1), dict(indirect_draws=2, compacted_instances=1, compacted_indices=7),
                dict(indirect_draws=1, compacted_instances=21, compacted_indices=133),
                dict(indirect_draws=1, compacted_instances=20, compacted_indices=141),
@@ -122,16 +124,61 @@ with TemporaryDirectory() as folder:
     assert "small placement wall on 1/126 intervals, median 2.000" in evidence
     assert "large placement wall on 30/126 intervals, median 0.500 ms, p95 0.500 ms" in evidence
     assert "peak 6.500 ms at attempt 32" in evidence
-    log.write_text("\n".join((valid, blocks, jobs, handoff)))
+    rigid = "NG2 NX rigid first=33 last=64 streams=12 stationary=8 culled=7"
+    debris = ("NG2 NX debris first=33 last=64 stable=12 outside=9 paired=10 "
+              "cut_hits=7 cut_draws=2 saved_indices=140")
+    late = ("NG2 NX late first=33 last=64 slot=2 frames=10 requested=40960 covered=10240 "
+            "compared=30720 transferred=5120 check_ns=4000 palette_ns=2500000 upload_ns=1000000")
+    association = ("NG2 NX association first=33 last=64 crowded=6 history=840 history_culled=12 "
+                   "no_slot=78 distortion=87 modulation=113 modulation_tests=51 modulation_greater=31")
+    strips = ("NG2 NX strip_blocks first=33 last=64 calls=5 input=10240 built=12 tested=80 "
+              "reduced=3 omitted=1 saved=3072 uploaded_bytes=4000")
+    rest = "NG2 NX rest_ranges first=33 last=64 tested=10 trimmed=2 saved=500"
+    merge = "NG2 NX modulate first=33 last=64 merged=25"
+    prefix = "NG2 NX prologue first=33 last=64 early=32 joined=14 restarts=2 peak=32"
+    # Exact threshold, clipped edges, a missing window, then a below-threshold window.
+    counts = {1: 1800, 33: 960, 65: 970, 129: 1120, 161: 959, 193: 965, 225: 1728}
+    windows = {k: {"submitted": v} for k, v in reversed(counts.items())}
+    assert submitted_density(windows, 2, 255) == (35, 4, 64)
+    assert submitted_density(windows, 225, 256) == (54, 1, 32)
+    log.write_text("\n".join((valid.replace("late=0", "late=81920"), blocks, jobs, handoff, rigid, debris, merge, association,
+                               strips, rest, prefix,
+                               "NG2 NX scenery first=33 last=64 early=13 parent=0 reused=64 views=0 hashes=1 "
+                               "bytes=4096 prepared=2 used=4 submits=1 quads=3 grouped=44 prefix=64 pose=1",
+                               "NG2 NX streaming first=33 last=64 queued=7 budget=1 busy=2 skipped=1 failed=0 "
+                               "held=4 matched=2 stale=0 lookups=99 hits=88 warm_checks=9 warm_bytes=4096 expired=2",
+                               late + " diff_ns=400000 cleanup_ns=100000 pending=2 spans=3",
+                               late.replace("slot=2", "slot=0"))))
     lines = "\n".join(swap_summary(log, rows))
-    for part in ("start 3-128", "1 below 45 FPS", "29 over 30/126", "frame ready to swap median 2.000",
+    for part in ("13 materials avoided", "start 3-128", "1 below 45 FPS", "29 over 30/126", "frame ready to swap median 2.000",
                  "last completion to swap median 0.500", "16 early releases, mean ms tail 0.500",
-                 "wake 0.250", "handoff on 32/126", "hashed 1.000", "BC3 changes 1/1", "all 3-130"):
+                 "wake 0.250", "handoff on 32/126", "hashed 1.000", "BC3 changes 1/1", "all 3-130",
+                 "late slot 2 on 10 frames", "late slot 0 on 10 frames", "transferred 0.50",
+                 "7 hints, 1 over budget", "88/99 buffer directory hits", "3 copy spans for 2 comparisons",
+                 "palette 0.250, upload 0.100", "12 streams, 8 stationary, 7 outside",
+                 "shortened strips 2, indices saved 140", "historical submissions 828",
+                 "3,072/10,240 indices saved (30.00%)", "trimmed 2/10 pose ranges, 500 fewer indices",
+                 "25 adjacent transparent draws merged", "largest prefix 32 copies",
+                 "ambiguous roots 6 draws, distortion 87, modulation 113", "modulation GREATER selected 31/51"):
         assert part in lines, (part, lines)
     cut = [r for r in rows if r["attempt"] != 44]
     lines = "\n".join(swap_summary(log, cut))
     assert "start 3-43" in lines and "handoff" not in lines and "hashed" not in lines
-    for invalid in (placement[:-12], placement + "\n" + placement, placement.replace("6500000", "-1"),
+    assert "rigid" not in lines and "debris" not in lines and "late slot" not in lines and "association" not in lines
+    assert "strip_blocks" not in lines and "rest_ranges" not in lines and "prologue" not in lines
+    for invalid in (strips.replace("omitted=1", "omitted=4"), strips.replace("saved=3072", "saved=20480"),
+                    strips.replace("bytes=4000", "bytes=3999"), rest.replace("trimmed=2", "trimmed=11"),
+                    merge.replace("merged=25", "merged=32") + "\n" + association,
+                    prefix.replace("peak=32", "peak=15"), prefix.replace(" restarts=2", ""),
+                    placement[:-12], placement + "\n" + placement, placement.replace("6500000", "-1"),
+                    rigid.replace("stationary=8", "stationary=13"), debris.replace("indices=140", "indices=1"),
+                    debris.replace("draws=2", "draws=0"), debris + "\n" + debris,
+                    association.replace("culled=12", "culled=841"), association.replace(" no_slot=78", ""),
+                    association + "\n" + association,
+                    association.replace("greater=31", "greater=52"),
+                    late + "\n" + late, late.replace("slot=2", "slot=3"), late.replace("frames=10", "frames=0"),
+                    late + " pending=1 spans=9", late + " diff_ns=900000 cleanup_ns=100001",
+                    late.replace("compared=30720", "compared=0"), late.replace("transferred=5120", "transferred=51200"),
                     jobs[:-12], jobs + "\n" + jobs, handoff.replace("early=16", "early=32"),
                     handoff.replace("peak_attempt=48", "peak_attempt=99")):
         log.write_text(invalid)
@@ -297,6 +344,26 @@ with TemporaryDirectory() as folder:
     assert csv_path.read_text().splitlines() == [
         "attempt,gpu_main_ns,gpu_readback_mark_ns,tail_source,tail_ns,tail_submit_ns,tail_fence_ns,tail_early",
         "33,11111,,,123,3,10,0", "34,22222,17000,,,,,", "35,,,34,20000,100,18000,1"]
+    gpu_rows = [{"attempt": n} for n in (33, 34, 35)]
+    for ns in (0, 880):
+        log.write_text(saved + f"NG2 NX gpu between_ns=33/120,34/{ns}\n")
+        between = {}
+        telemetry(log, gpu_rows, between=between)
+        assert between == {34: ns}
+        extra = log.with_suffix(f".{ns}.csv")
+        export_csv(extra, gpu_rows, gpu, cuts, tails, between=between)
+        cells = [line.split(",") for line in extra.read_text().splitlines()]
+        assert cells[0][3:5] == ["gpu_between_ns", "gpu_end_interval_ns"]
+        assert cells[1][3:5] == cells[3][3:5] == ["", ""]
+        assert cells[2][3:5] == [str(ns), str(ns + 22222)]
+    for bad in ("34/-1", "34/12,34/40", "35/12"):
+        log.write_text(saved + f"NG2 NX gpu between_ns={bad}\n")
+        try:
+            telemetry(log, gpu_rows)
+        except ValueError:
+            continue
+        raise AssertionError("accepted invalid GPU list gap")
+    log.write_text(saved)
     # Synthetic boundaries exercise the complete report with a readback
     # source ID. It must not overwrite the capture's platform.
     sample = dict(row, attempt=35, scenario=61, scene="gameplay", tu3_scene=1)
@@ -340,6 +407,29 @@ with TemporaryDirectory() as folder:
     else:
         raise AssertionError("GPU marker past the end of the list")
 with TemporaryDirectory() as tmp:
+    log = Path(tmp)/"milestones.log"
+    rows = [{"attempt": i} for i in (32, 33, 34)]
+    # Device and host clocks have different origins. Missing tail entries
+    # must not drop a frame or be interpreted as zero-duration work.
+    sample = ("NG2 NX gpu attempt_ns=32/50,33/100\nNG2 NX gpu between_ns=33/10\n"
+              "NG2 NX milestones attempt_ns=32/9000/1/2/3/4/7,33/9080/3/6/7/9/67\n")
+    log.write_text(sample)
+    marks = {}
+    samples, _, cuts, tails = telemetry(log, rows, milestones=marks)
+    assert marks == {32: (9000,1,2,3,4,7), 33: (9080,3,6,7,9,67)}
+    path = Path(tmp)/"clock.csv"
+    export_csv(path, rows, samples, cuts, tails, milestones=marks)
+    assert len(path.read_text().splitlines()) == 4 and "gpu_list_begin_ns" in path.read_text()
+    for bad in (sample.replace("/67", "/66"), sample.replace("/3/6/7", "/3/8/7"),
+                sample.replace("33/9080", "32/9080"), sample.replace("/9000/", "/0/")):
+        log.write_text(bad)
+        try:
+            telemetry(log, rows)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("accepted inconsistent frame timestamps")
+with TemporaryDirectory() as tmp:
     log = Path(tmp)/"stages.log"
     rows = [{"attempt": i} for i in (32, 33, 34)]
     good = "NG2 NX stages attempt_ns=33/200/-/12/14/6/60/120/150/170/50"
@@ -356,7 +446,27 @@ with TemporaryDirectory() as tmp:
         assert data[33]["blit"] == blit
         assert any("present -> blit" in text for text in stage_summary(data))
         assert any("blit -> end" in text for text in stage_summary(data))
-    for bad in (good + "\n" + good, good[:-3], good.replace("/170/", "/201/"),
+    log.write_text(f"{good}/180/136")
+    split = stage_marks(log, rows, {33: 200}, {33: 50})
+    assert split[33]["composite_done"] == 136
+    assert any("composite_done -> ui" in v for v in stage_summary(split))
+    log.write_text(good + "/180/136/140/148")
+    focus = stage_marks(log, rows, {33: 200}, {33: 50})
+    assert focus[33]["focus"] == 140 and focus[33]["focus_done"] == 148
+    assert any("focus -> focus_done" in v for v in stage_summary(focus))
+    focus_path = Path(tmp) / "focus.csv"
+    export_csv(focus_path, rows, {33: 200}, {33: 50}, {}, focus)
+    assert "gpu_focus_done_offset_ns" in focus_path.read_text()
+    log.write_text(good + "/180/136/-/-")
+    assert stage_marks(log, rows, {33: 200}, {33: 50}) == split
+    for pair in ("140/-", "-/148", "140/139", "140/151", "140"):
+        log.write_text(good + "/180/136/" + pair)
+        try:
+            stage_marks(log, rows, {33: 200}, {33: 50})
+        except ValueError:
+            continue
+        raise AssertionError("accepted invalid focus timing")
+    for bad in (good + "/180/119", good + "/180/151", good + "\n" + good, good[:-3], good.replace("/170/", "/201/"),
                 good + "/169", good + "/201", good + "/190/200", good.replace("/170/", "/-/") + "/190",
                 good.replace("/200/", "/201/"), good.replace("/50", "/51")):
         log.write_text(bad)
@@ -369,6 +479,9 @@ print("Mission 09 scene, averaging, strict target and GPU association passed")
 
 
 assert gameplay(SimpleNamespace(frames=[dict(scenario=62, scene="gameplay")]), 1)[0]["scenario"] == 62
+fight20 = dict(scenario=81, scene="gameplay", attempt=33040)
+assert gameplay(SimpleNamespace(frames=[dict(scenario=81, scene="menu"), dict(scenario=61, scene="gameplay"),
+                                        fight20]), 20) == [fight20]
 with TemporaryDirectory() as tmp:
     path = Path(tmp) / "probes.log"
     data = "121/12:3:ff00112233445566:113/20:-/4:0:abababababababab:37"
@@ -379,6 +492,36 @@ with TemporaryDirectory() as tmp:
     assert probes[121]["mesh_draws"] == 20 and "mesh_ns" not in probes[121]
     assert probes[121]["skin_index"] == 3 and probes[121]["blend_ns"] == 37
     assert len(list(draw_summary(probes))) == 2 and 122 not in probes
+    extra = "NG2 NX remains attempt_path_ps_ns=121/settled/ff00112233445566/113,121/quad_same/abababababababab/37"
+    path.write_text(extra + "\n" + marker + data + "\n")
+    paths = draw_probes(path, frames, {121: 170})
+    assert paths[121]["skin_path"] == "settled" and paths[121]["blend_path"] == "quad_same"
+    assert len(list(draw_summary(paths))) == 4
+    count = "NG2 NX coverage attempt_kind_path_ps_ns_samples=121/0/settled/ff00112233445566/113/0"
+    path.write_text(count + "\n" + extra + "\n" + marker + data + "\n")
+    covered = draw_probes(path, frames, {121: 170})[121]
+    assert covered["skin_passed_samples"] == 0 and "blend_passed_samples" not in covered
+    assert "skin/settled, zero passed samples 1/1" in list(draw_summary({121: covered}))[-1]
+    path.write_text(count[:-1] + "37\n" + marker + data + "\n")
+    sample = draw_probes(path, frames, {121: 170})
+    assert "skin/settled, zero passed samples 0/1" in list(draw_summary(sample))[-1]
+    for bad in (count + "\n" + count, count.replace("/113/", "/114/"), count.replace("/0/", "/3/"),
+                count.replace("/settled/", "/unknown/"), count[:-1] + str(1 << 64)):
+        path.write_text(bad + "\n" + marker + data + "\n")
+        try:
+            draw_probes(path, frames, {121: 170})
+        except ValueError:
+            continue
+        raise AssertionError("invalid coverage accepted")
+    path.write_text(extra.replace("/settled/", "/history/") + "\n" + marker + data + "\n")
+    assert draw_probes(path, frames, {121: 170})[121]["skin_path"] == "history"
+    for bad in (extra + "\n" + extra, extra.replace("/113", "/114"), extra.replace("settled", "unknown")):
+        path.write_text(marker + data + "\n" + bad + "\n")
+        try:
+            draw_probes(path, frames, {121: 170})
+        except ValueError:
+            continue
+        raise AssertionError("invalid draw tag accepted")
     for invalid in (data + "," + data, data.replace("12:3", "12:12"), data.replace(":113", ":171"),
                     data.replace("/20:-", "/-1:-"), data.replace("ff00", "gg00"), data[:-3]):
         path.write_text(marker + invalid + "\n")
@@ -388,4 +531,30 @@ with TemporaryDirectory() as tmp:
             pass
         else:
             raise AssertionError(f"invalid draw probe accepted {invalid}")
-print("Rotating GPU draw samples and both TU3 arena selectors verified")
+print("Rotating GPU draw samples and all three TU3 arena selectors verified")
+
+with TemporaryDirectory() as tmp:
+    path = Path(tmp) / "effects.log"
+    frames = [dict(attempt=i, tick=90 if i < 123 else 91) for i in range(121, 124)]
+    data = "121/6f7368cce12b52a9/c28f5e6d180958a2/16/24/20/2/6/3110400/37"
+    label = "NG2 NX fx groups="
+    path.write_text(label + data + "\nNG2 NX action ninpo_spend tick=90 stage=80 used=200 left=400\n"
+                    "NG2 NX action izuna_candidate tick=91 stage=80 finish=20\n")
+    effects = effect_probes(path, frames, {121: 100})
+    assert effects[121]["fx_quad_tint_ns"] == 37 and effects[121]["fx_quad_tint_draws"] == 6
+    assert "fx_ninpo_spend" in effects[122] and "fx_quad_tint_ns" not in effects[122]
+    assert "fx_izuna_candidate" in effects[123] and len(list(effect_summary(effects))) == 3
+    assert "fx_quad_tint_passed_samples" not in effects[121]
+    for count in (0, 6144000):
+        path.write_text(label + data + "/" + str(count))
+        assert effect_probes(path, frames, {121: 100})[121]["fx_quad_tint_passed_samples"] == count
+    for bad in (data + "," + data, data + "/-1", data + "/0/1",
+                data.replace("/37", "/101"), data.replace("/20/", "/23/"),
+                data.replace("3110400", "3110401"), data.replace("/6/", "/1/")):
+        path.write_text(label + bad + "\n")
+        try:
+            effect_probes(path, frames, {121: 100})
+        except ValueError:
+            continue
+        raise AssertionError("invalid GPU effect group accepted")
+print("Action ticks, contiguous GPU group boundaries and partial sampling verified")

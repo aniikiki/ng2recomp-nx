@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NG2 · 逐帧耗时</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f1f4f6;color:#182d38;font:15px/1.6 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1190px;margin:auto;padding:26px}
+header,nav,.line,.head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+h1,h2,p{margin:0}h1{font-size:25px}h2{font-size:16px}
+small,.note,#meta{color:#536975;font-size:13px}
+section,article{border:1px solid #d9e1e6;background:white;border-radius:12px;padding:18px;margin-top:14px;min-width:0}
+button,input{border:1px solid #c4d2da;border-radius:7px;padding:7px 10px;font:inherit;background:white;color:inherit}
+input{width:116px}button,canvas{cursor:pointer}button:hover{background:#edf5f8}
+button:disabled{opacity:.42;cursor:default}button:focus-visible,input:focus-visible,canvas:focus-visible{outline:2px solid #09778c}
+nav{justify-content:flex-start;margin-top:12px}#pos{margin-left:auto}
+canvas{display:block;width:100%;height:85px;margin:10px 0}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.grid section{margin:0}#detail{margin-top:14px}
+.line{border-bottom:1px solid #edf0f2;padding:4px 0;flex-wrap:nowrap}
+.line span:last-child{white-space:nowrap;font-family:ui-monospace,monospace}
+.line:last-child{border:none}.head{margin-bottom:8px}
+.total{font-weight:700;font-size:21px;color:#126d81;white-space:nowrap}
+.warn,.late{color:#aa4024}
+h3{font-size:14px;margin:15px 0 4px;border-top:1px solid #cad5db;padding-top:10px}
+.accent{font-weight:650;background:#eff6f8;padding:5px 7px}
+footer{padding:12px 0 20px}#place{font-weight:550}
+.lane{display:grid;grid-template-columns:90px 1fr 62px;align-items:center;font-size:13px;gap:6px}
+.lane span:last-child{text-align:right}
+.track{height:18px;background:#eff3f5;position:relative;margin:3px 0}
+.track i{position:absolute;top:0;bottom:0;background:var(--ink)}
+.track::after{content:"";position:absolute;left:var(--zero);top:-3px;bottom:-3px;border-left:1px solid #172631}
+@media(max-width:740px){main{padding:12px}.grid{grid-template-columns:1fr}section,article{padding:13px}#pos{margin-left:0}h1{font-size:21px}button,input{font-size:14px;padding:6px 8px}}
+</style>
+<main>
+<header><h1>NG2 · 逐帧耗时</h1><small id="meta"></small></header>
+<article>
+<div class="head"><h2>相邻两次呈现的间隔</h2><span id="result" class="total"></span></div>
+<p class="note">每列保留该范围内的最长一帧。橙色超过 60 FPS 预算，竖线为当前帧。点击图表或用左右方向键选帧。</p>
+<canvas id="strip" tabindex="0" aria-label="帧时间图，按左右键选帧"></canvas>
+<nav><button id="prev">上一帧</button><label>提交序号 <input id="attempt" type="number"></label><button id="next">下一帧</button>
+<button id="slow">下一超时帧</button><button id="peak">最长帧</button><small id="pos"></small></nav>
+</article>
+<article><div id="place"></div><p id="condition" class="note"></p></article>
+<article id="aligned" hidden>
+<div class="head"><h2>本帧各段在时间线上的位置</h2><small id="range"></small></div>
+<div id="lanes"></div>
+<p class="note">竖线是本帧首次提交，浅色边缘是 CPU 与 GPU 对时的不确定范围。右侧为各段时长，单位为毫秒。</p>
+</article>
+<div id="detail" class="grid" aria-live="polite"></div>
+<footer class="note">单位为毫秒，数值独立四舍五入。每个分组内的分段可以加回该组总时长。CPU 提交、GPU 完成与应用呈现的起止点不同，三列时间彼此重叠，不能相加。呈现以程序调用返回为准，屏幕实际扫描时刻未采集。GPU 分段按相邻标记计算，可能包含这一段内的其他命令及等待。</footer>
+</main>
+<script>
+"use strict";
+/*FRAME_DATA*/
+const $ = id => document.getElementById(id);
+const budget=Math.floor(1e9/60);
+const fields=Object.fromEntries(keys.map((k,i)=>[k,i]));
+const val=(i,key)=>data[i][fields[key]];
+const ms=n=>n==null || n<0 ? "—" : (n/1e6).toFixed(3);
+const cpu={
+  until_logic:"至逻辑开始",logic:"逻辑开始到发出交接",until_ready:"交接到就绪",wake:"就绪到渲染开始",
+  handoff:"交接到渲染开始",until_render:"至渲染开始",setup:"画面准备",record:"生成绘制命令",before_request_unknown:"请求前未细分",
+  backlog:"请求到工作线程处理",ui:"交换准备与界面",finish:"收尾与同步游戏内存",until_queue:"收尾至渲染入队",
+  queue:"渲染队列等待",before_acquire:"获取缓冲前准备",acquire:"获取显示缓冲",before_clock:"完成显示命令",
+  clock:"读取 GPU 时钟",split_submit:"单独提交前置命令",after_finish_unknown:"收尾后未细分"
+};
+const gap={
+  before_submit:"确定在 CPU 提交前",clock_uncertain:"对时误差范围",submit_to_top:"已提交到队列前端",
+  top_to_begin:"队列前端到首个 GPU 完成标记",post_submit:"已提交到首个标记",transfer:"前置复制及屏障",
+  to_main_top:"前置结束到主列表前端",main_top_to_begin:"主列表前端至起始标记",
+  after_transfer:"复制结束到主列表开始",unknown:"无法归因"
+};
+const mainLabels={
+  initial:"列表开始至首个标记",shadow:"阴影几何",horizontal:"横向滤波",vertical:"纵向滤波",scene:"场景绘制",
+  tone:"色调映射",composite:"合成",composite_done:"合成后续",focus:"景深",focus_done:"景深后续",ui:"界面及后续",
+  present:source==="switch"?"显示图像等待段":"呈现准备",readback:"回读及后续",blit:"最终显示复制",unknown:"未采集分段"
+};
+const delivery={to_request:"上次返回到本次交换请求",to_submit:"请求后到主提交",driver:"提交调用",to_present:"其余呈现准备",pacing:"帧节奏控制",unknown:"呈现调用前未细分",present:"呈现调用"};
+const states={
+  bracketed:"已对齐 CPU 与 GPU 时钟。提交前的时间也可能包含等待，不能全部视为 CPU 运算。",
+  bracketed_no_top:"已对时，缺少有效的队列前端时间。",
+  no_dispatch:"该帧没有提交与前置复制记录。",no_clock:"缺少设备时钟，无法区分提交前后。",
+  invalid_clock:"设备时钟顺序异常，已停止跨时钟归因。",missing_or_invalid_transfer:"前置命令时间缺失或顺序异常。"
+};
+function box(root,name,value) {
+  const s=document.createElement("section");
+  s.innerHTML='<div class="head"><h2>'+name+'</h2><span class="total">'+(value==null?"":ms(value)+" ms")+'</span></div>';
+  root.appendChild(s);
+  return s;
+}
+function note(s,text){const p=document.createElement("p");p.className="note";p.textContent=text;s.appendChild(p)}
+function group(s,text,total){
+  const h=document.createElement("h3");
+  h.textContent=text+(total==null?"":"  ·  "+ms(total)+" ms");
+  s.appendChild(h);
+}
+function line(s,name,v,cls=""){
+  if(v==null)return;
+  const el=document.createElement("div");
+  el.className="line "+cls;
+  el.innerHTML="<span>"+name+"</span><span>"+ms(v)+"</span>";
+  s.appendChild(el);
+}
+function parts(s,r,prefix,labels){
+  const entries=Object.entries(labels).filter(([key])=>r[prefix+key+"_ns"]!=null);
+  if(!entries.length){note(s,"无对应分段记录");return}
+  for(const [key,label] of entries)line(s,label,r[prefix+key+"_ns"],key.includes("unknown")?"warn":"");
+}
+function aligned(r) {
+  $("aligned").hidden=true;
+  if(r.main_start_min_ns==null || r.cpu_cycle_ns==null || r.present_from_submit_ns==null)return;
+  const s=r.main_from_submit_ns, p=r.present_from_submit_ns;
+  const m=r.main_start_max_ns, w=r.clock_bracket_ns;
+  const rows=[
+    ["CPU 提交周期",s-r.cpu_cycle_ns,r.cpu_cycle_ns,0,"#285e88"],
+    ["GPU 间隔",m-r.gpu_between_ns,r.gpu_between_ns,w,"#a65131"],
+    ["GPU 主渲染",m,r.gpu_main_ns,w,"#138477"],
+    ["呈现间隔",p-r.gap_ns,r.gap_ns,0,"#665b92"]
+  ];
+  const lo=Math.min(0,...rows.map(a=>a[1]-a[3]));
+  const hi=Math.max(0,...rows.map(a=>a[1]+a[2]));
+  const pct=d=>String(100*d/(hi-lo))+"%";
+  const lanes=$("lanes");
+  lanes.replaceChildren();
+  lanes.style.setProperty("--zero",pct(-lo));
+  $("range").textContent=(lo/1e6).toFixed(3)+" 至 "+ms(hi)+" ms";
+  for(const [label,left,duration,uncertainty,color] of rows){
+    const lane=document.createElement("div");
+    lane.className="lane";
+    lane.style.setProperty("--ink",color);
+    lane.innerHTML="<span>"+label+'</span><div class="track"></div><span>'+ms(duration)+"</span>";
+    function bar(start,len,alpha){
+      if(len<=0)return;
+      const i=document.createElement("i");
+      i.style.left=pct(start-lo);i.style.width=pct(len);i.style.opacity=alpha;
+      lane.querySelector(".track").appendChild(i);
+    }
+    if(duration)bar(left-uncertainty,duration+uncertainty,.32);
+    bar(left,duration-uncertainty,1);
+    lanes.appendChild(lane);
+  }
+  $("aligned").hidden=false;
+}
+function showFrame(r) {
+  const root=$("detail");
+  root.replaceChildren();
+  aligned(r);
+  const c=box(root,"CPU 提交周期",r.cpu_cycle_ns);
+  note(c,"上次主提交开始 → 本次主提交开始，包含等待。");
+  parts(c,r,"cycle_",cpu);
+  const g=box(root,"GPU 完成周期",r.gpu_cycle_ns);
+  note(g,"上个主列表结束 → 本次主列表结束，包含两帧间隔。");
+  line(g,"主列表之间的间隔",r.gpu_between_ns,"accent");
+  parts(g,r,"gap_",gap);
+  line(g,"主渲染列表",r.gpu_main_ns,"accent");
+  parts(g,r,"main_",mainLabels);
+  const a=box(root,"应用呈现间隔",r.gap_ns);
+  note(a,"上次有效呈现返回 → 本次有效呈现返回。");
+  parts(a,r,"delivery_",delivery);
+  group(a,"超出 60 FPS 预算",Math.max(0,r.gap_ns-budget));
+  note(a,"这段时间已包含在呈现间隔内。分项只计算落在该间隔内的部分。");
+  const b=box(root,"GPU 间隔中确认在提交前的部分",r.gap_before_submit_ns);
+  note(b,"按 CPU 进度细分，已包含在上方 GPU 间隔内。时间边界有歧义的部分单列。");
+  parts(b,r,"pre_",{...cpu,unassigned:"时钟误差或超出 CPU 周期"});
+  if(r.clock_bracket_ns!=null){
+    group(b,"设备时钟读数");
+    line(b,"采样窗口",r.clock_bracket_ns);
+    line(b,"提交到队列前端下限",r.submit_to_top_min_ns);
+    line(b,"提交到队列前端上限",r.submit_to_top_max_ns);
+  }
+  const extra=box(root,"各线程实际 CPU 用时");
+  note(extra,"按线程采样，线程可能并行，采样边界与提交不同。负值代表缺测。");
+  for(const [k,label] of Object.entries({logic:"游戏逻辑",producer:"绘制命令生成",worker:"绘制回放",render:"渲染提交"}))line(extra,label,r[k+"_ns"]);
+  group(extra,"线程内计时，可相互包含");
+  for(const [k,label] of Object.entries({draw:"绘制",sync:"同步",texture:"纹理",pipeline:"管线",resolve:"解析与复制",prep:"资源准备",create_texture:"创建纹理",create_pipeline:"创建管线",create_shader:"创建着色器"}))
+    if(r[k+"_us"]!=null)line(extra,label,r[k+"_us"]*1000);
+  const wait=box(root,"等待与交接明细");
+  note(wait,"以下区间可能与其他工作重叠，不能累加到帧时间。");
+  parts(wait,r,"",{handoff_wait:"逻辑交接等待",vblank_wait:"垂直同步等待",frame_wait:"渲染帧等待",guest_fence:"游戏侧栅栏",resume_delay:"生成线程恢复",replay_span:"回放跨度",empty:"回放缺命令等待",replay_tail:"回放尾段",tail:"回读等待",tail_submit:"其中等待提交",tail_fence:"其中等待 GPU 栅栏"});
+  for(const [k,label] of Object.entries({wait:"工作线程等待",submit_wait:"其中等待提交",fence:"其中等待栅栏"}))if(r[k+"_us"]!=null)line(wait,label,r[k+"_us"]*1000);
+}
+const n=data.length;
+let peak=0,late=0,current=0,columns=[];
+for(let i=0;i<n;i++){
+  if(val(i,"gap_ns")>val(peak,"gap_ns"))peak=i;
+  if(val(i,"gap_ns")>budget)late++;
+}
+const platform=source==="switch"?"Switch · deko3d":"Docker · 软件 Vulkan";
+$("meta").textContent=platform+"  /  "+build+"  /  "+n+" 帧  /  "+late+" 帧超预算";
+function plot(){
+  const strip=$("strip"),w=strip.clientWidth,h=strip.clientHeight,d=window.devicePixelRatio||1;
+  if(!w)return;
+  strip.width=w*d;strip.height=h*d;
+  const ctx=strip.getContext("2d");
+  ctx.scale(d,d);
+  const scale=Math.max(25e6,val(peak,"gap_ns"));
+  const y=v=>Math.round((1-v/scale)*(h-2));
+  columns=[];
+  // Downsample by maximum so a lone hitch is visible at every scale.
+  for(let x=0;x<w;x++){
+    let i=Math.floor(n*x/w);
+    for(let j=i+1;j<Math.floor(n*(x+1)/w);j++)if(val(j,"gap_ns")>val(i,"gap_ns"))i=j;
+    const v=val(i,"gap_ns");
+    ctx.fillStyle=v>budget?"#db794b":"#218698";
+    ctx.fillRect(x,y(v),1,h-y(v));
+    columns.push(i);
+  }
+  ctx.fillStyle="#132d3b";
+  ctx.fillRect(0,y(budget),w,1);
+  ctx.fillRect(Math.floor((current+.5)*w/n),0,2,h);
+}
+function select(index){
+  current=Math.min(n-1,Math.max(0,index));
+  const r=Object.fromEntries(keys.map((k,j)=>[k,data[current][j]]));
+  $("attempt").value=r.attempt;
+  $("prev").disabled=current===0;$("next").disabled=current===n-1;
+  $("slow").disabled=!late;
+  $("pos").textContent=(current+1)+" / "+n;
+  $("result").textContent=ms(r.gap_ns)+" ms · "+(1e9/r.gap_ns).toFixed(1)+" FPS";
+  $("result").classList.toggle("late",r.gap_ns>budget);
+  const scene=({menu:"菜单",gameplay:"游戏中",cutscene:"过场",other:"其他"})[r.scene]||r.scene;
+  $("place").textContent="第 "+r.frame+" 帧  ·  "+scene+"  ·  场景 "+r.scenario+
+    (r.stage==null?"":"  ·  区域 "+r.stage+"  ·  位置 ("+[r.x,r.y,r.z].join(", ")+")")+
+    "  ·  绘制 "+r.draws+" 次  ·  "+r.vertices+" 个顶点";
+  $("condition").textContent=(source==="docker"?"仅验证采集流程，不能用于推算 Switch 性能。":"")+
+    (states[r.gap_status]||"缺少连续的 GPU 时间戳。")+
+    (r.cpu_cycle_ns==null||r.delivery_present_ns==null?" 部分 CPU 或呈现记录缺失。":"");
+  showFrame(r);
+  plot();
+}
+$("prev").onclick=()=>select(current-1);
+$("next").onclick=()=>select(current+1);
+$("peak").onclick=()=>select(peak);
+$("slow").onclick=()=>{
+  for(let i=1;i<=n;i++){const j=(current+i)%n;if(val(j,"gap_ns")>budget){select(j);return}}
+};
+$("attempt").onchange=()=>{
+  const index=data.findIndex(r=>r[fields.attempt]===Number($("attempt").value));
+  if(index<0){$("pos").textContent="该序号没有记录";return}
+  select(index);
+};
+$("strip").onclick=e=>select(columns[Math.min(columns.length-1,Math.floor(e.offsetX))]);
+window.addEventListener("resize",plot);
+window.addEventListener("keydown",event=>{
+  if(event.target===$("attempt"))return;
+  if(event.key==="ArrowRight")select(current+1);
+  if(event.key==="ArrowLeft")select(current-1);
+});
+select(peak);
+</script>
+</html>
