@@ -12,7 +12,7 @@ from shaders import TONE_INPUTS, tone_table, tone_shader
 from shaders import SHADOW_VARIANTS, shadow_name, shadow_pixel, shadow_table
 from shaders import geometry_table, geometry_vertex
 from shaders import PARTICLE_PROGRAMS, particle_table, particle_shader, FOG_VERTICES, particle_vertex
-from shaders import UNORM_INPUTS, UNORM_INTACT, unorm_table, unorm_pixel
+from shaders import UNORM_INPUTS, UNORM_SOURCES, unorm_table, unorm_pixel
 from shaders import COMPOSITE_PS, composite_pixel, COMPOSITE_VS, composite_vertex, SCENE_PIXELS, scene_pixel, GREATER_NAMES, greater_pixel
 from shaders import POST_FILTERS
 
@@ -82,7 +82,7 @@ def generate(output):
     particle_table(lines, particles)
     unorm = []
     for name in UNORM_INPUTS:
-        base = (OUT/'hlsl'/(UNORM_INTACT.get(name, name)+'.hlsl')).read_text()
+        base = (OUT/'hlsl'/(UNORM_SOURCES.get(name, name)+'.hlsl')).read_text()
         unorm.append(embed('unorm_' + name, unorm_pixel(base, name)))
     unorm_table(lines, unorm)
     base = (OUT/'hlsl'/f'{COMPOSITE_PS}.hlsl').read_text()

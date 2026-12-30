@@ -75,6 +75,7 @@
 #include "high_fps/state_bridge.h"
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
 #include "packaging/switch/diagnostics.h"
+#include "packaging/switch/frame_checks.h"
 #include "packaging/switch/native.h"
 #include "packaging/switch/frame_event.h"
 #include "packaging/switch/frame_pipeline.h"
@@ -133,7 +134,15 @@ void Backoff(ng2::video::WaitKind kind) {
 }  // namespace
 
 void ng2::video::NoteWait(WaitKind kind, int64_t ns) {
-  if (CollectWaits()) g_waitNs[int(kind)].fetch_add(ns, std::memory_order_relaxed);
+  if (!CollectWaits()) return;
+  g_waitNs[int(kind)].fetch_add(ns, std::memory_order_relaxed);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  auto& tr = ng2::nx::scriptTrace;
+  if (kind == WaitKind::kHandoff) tr.handoff += ns;
+  if (kind == WaitKind::kVblank) tr.vblank += ns;
+  if (kind == WaitKind::kFrame) tr.frameWait += ns;
+  if (kind == WaitKind::kFence) tr.fence += ns;
+#endif
 }
 
 void ng2::video::TakeWaitTimes(int64_t* ns) {
@@ -174,6 +183,10 @@ bool Park(ng2::nx::FrameEvent& event, ng2::video::WaitKind kind, Predicate ready
 }  // namespace
 
 // TU3 sets the second word midway through its post-copy work here.
+void ng2::nx::NotifyChecks() {
+  frameTaken.TrySignal();
+}
+
 void Ng2NxNotifyFrameReady() {
   if (ng2::nx::perfEnabled) ng2::nx::ObserveFrameReady();
   frameReady.Signal();
@@ -191,11 +204,19 @@ void Ng2FrameHandoffWait(PPCRegister& r11) {
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
   if (ng2::nx::NativeEnabled()) {
     thread_local ng2::nx::HandoffDelay delay;
+    // The handoff loop has one waiter. Check for release between jobs,
+    // then let the original loop inspect its quit flags before taking more.
+    if (r11.u32 && ng2::nx::frameChecks.queued() && ObserveWord(0x84C53430)) {
+      ng2::nx::HelpCheck();
+      return;
+    }
     // TU3's next two instructions compare r11 and branch back to reload
     // this same word. Consume only an observed zero. A timeout returns to
     // the original loop, with fewer wakeups on long presentation waits.
     if (!r11.u32 || Park(frameTaken, ng2::video::WaitKind::kHandoff,
-                         [] { return ObserveWord(0x84C53430) == 0; }, delay.us)) {
+                         [] { return ObserveWord(0x84C53430) == 0 || ng2::nx::frameChecks.queued(); },
+                         delay.us)) {
+      if (r11.u32 && ObserveWord(0x84C53430)) return;
       r11.u64 = 0;
       delay.Reset();
     } else {
@@ -319,14 +340,25 @@ REX_HOOK_RAW(sub_822F0CA8) {
     g_posePendingNew = true;
   }
   ng2::video::NoteFrameKicked();  // (NG2_LATENCY_LOG)
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  if (ng2::nx::perfEnabled) ng2::nx::LogLogicKick();
+#endif
   __imp__sub_822F0CA8(ctx, base);
 }
 
 // Game's logic->render table copy & buffer flip (runs on main thread before
 // setting 0x84C53434 = 1 to release the render thread).
 REX_EXTERN(__imp__sub_837548F0);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+REX_EXTERN(nx_sub_837548F0);
+#endif
 REX_HOOK_RAW(sub_837548F0) {
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  if (ng2::nx::NativeEnabled()) nx_sub_837548F0(ctx, base);
+  else __imp__sub_837548F0(ctx, base);
+#else
   __imp__sub_837548F0(ctx, base);
+#endif
   if (ng2::high_fps::IsLogicActive()) {
     ng2::high_fps::state_bridge::OnPostRenderCopy();
   }
@@ -620,10 +652,30 @@ thread_local uint32_t t_pendingQueueDrainArg = 0;
 
 void Ng2RenderSubFrameBegin() {
   t_inRenderSubFrame = true;
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  if (ng2::nx::perfEnabled) {
+    auto& tr = ng2::nx::scriptTrace;
+    tr.renderBegin = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    tr.passBegin = tr.predicted = 0;
+  }
+#endif
   ng2::high_fps::OnRenderSubFrameBegin();
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  if (ng2::nx::perfEnabled) {
+    auto& tr = ng2::nx::scriptTrace;
+    tr.prepared = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    tr.pass = ng2::high_fps::SubFrameIndex();
+    tr.alphaPpm = uint32_t(ng2::high_fps::SubFrameAlpha() * 1000000.0f + 0.5f);
+  }
+#endif
   const bool isFirst = ng2::high_fps::IsFirstSubFrame() ||
                        ng2::high_fps::CurrentPhase() == ng2::high_fps::Phase::kDisabled;
   if (isFirst) {
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+    ng2::video::BeginTextureChecks();
+#endif
     t_pendingQueueDrain = false;
   }
 }

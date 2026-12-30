@@ -10,11 +10,55 @@ struct Fetch {
 };
 
 int main() {
+  {
+    ng2::nx::ChapterHud hud;
+    for (unsigned i = 0; i < 4; ++i) assert(!hud.release(1, true, true, 0xffff));
+    assert(!hud.release(1, false, true, 3));
+    // A direct checkpoint must release promptly. A retry gets a fresh
+    // transition even if the previous HUD was still up at the reload.
+    assert(hud.release(1, true, false, 0xffff));
+    for (unsigned i = 0; i < 4; ++i) assert(!hud.release(2, true, true, 0xffff));
+    for (unsigned i = 0; i < 4; ++i) assert(!hud.release(3, true, true, 0xffff));
+    assert(hud.release(3, true, true, 0xffff));
+    assert(hud.release(4, true, true, 7));
+  }
+  using Budget = ng2::nx::StreamBudget;
+  static_assert(Budget::spare(1,11000000,false) && !Budget::spare(1,11000001,false));
+  static_assert(!Budget::spare(0,15,false) && !Budget::spare(15,14,false) && !Budget::spare(1,2,true));
+  static_assert(!Budget::fits(0,0,0) && !Budget::fits(Budget::perSwap+1,0,0));
+  static_assert(!Budget::fits(1,0,Budget::images) && !Budget::fits(2,Budget::bytes-1,0));
+  static_assert(Budget::fits(1,Budget::bytes-1,Budget::images-1));
+  static_assert(Budget::candidate(18,128,128) && Budget::candidate(20,256,512));
+  static_assert(!Budget::candidate(18,127,120) && !Budget::candidate(20,256,513));
+  static_assert(!Budget::candidate(21,128,128) && !Budget::candidate(18,0xfffffffdu,128));
+  static_assert(Budget::retain(64,6u<<20) && !Budget::retain(0,0));
+  static_assert(!Budget::retain(65,1024) && !Budget::retain(1,(6u<<20)+1));
+  {
+    ng2::nx::TextureNeighborhood pages;
+    assert(!pages.active(3));
+    pages.note(3, 60*4096, 4*4096);
+    for (unsigned gap = 0; gap <= 10; ++gap) {
+      assert(pages.near(2,(64+gap)*4096,8192) == (gap <= 8));
+      assert(pages.near(3,(58-gap)*4096,8191) == (gap <= 8));
+    }
+    assert(!pages.near(3,61*4096,8192));
+    assert(!pages.near(5,64*4096,8192));
+    pages.note(5,0,1);
+    assert(!pages.near(4,64*4096,8192) && pages.near(4,4096,8192));
+    constexpr unsigned limit = 512u<<20;
+    pages.note(5,limit-4096,4096);
+    assert(pages.near(5,limit-8192,4096));
+    assert(!pages.near(5,limit-4096,8192) && !pages.near(5,limit,1));
+    assert(!pages.near(5,1,4096) && !pages.near(5,4096,UINT64_MAX));
+  }
+  for (unsigned stage = 0; stage < 115; ++stage)
+    assert(ng2::nx::MissionLoad(stage) == (stage >= 58 && stage < 109));
+  static_assert(!ng2::nx::MissionLoad(0xffff));
   ng2::nx::TextureSchedule<Fetch> schedule;
   std::vector<uint32_t> pages;
   std::vector<uint32_t> later, interior, late;
   std::vector<uint32_t> enemy;
-  bool mission = false;
+  uint32_t mission = 0;
   auto push = [&](uint32_t address, uint32_t format, uint32_t page, uint32_t w, uint32_t h) {
     schedule.Observe(address, {format, page, {w - 1, h - 1}},
                      [&](const Fetch& f, ng2::nx::TexturePhase phase) {
@@ -97,7 +141,7 @@ int main() {
   push(304, 20, 56, 128, 128);
   push(356, 20, 60, 128, 128);
   assert(late.size() == 3 && late[2] == 56);
-  mission = true;
+  mission = 61;
   pages.clear();
   late.clear();
   for (unsigned i = 0; i < 400; ++i) push(200 + i * 52, 20, 100 + i * 4, 128, 128);
@@ -109,10 +153,10 @@ int main() {
   pages.clear();
   push(200, 18, 500, 128, 128);
   push(252, 18, 502, 128, 128);
-  mission = false;
+  mission = 0;
   push(304, 18, 504, 128, 128);
   assert(pages.empty());
-  mission = true;
+  mission = 62;
   push(200, 18, 500, 128, 128);
   push(252, 18, 502, 128, 128);
   push(304, 18, 505, 128, 128);
@@ -187,6 +231,44 @@ int main() {
   }
   assert(pages.empty());
   assert(enemy.front() == 240 && enemy.back() == 240 + 27 * 8);
+
+  // Different TU3 missions can share the same opening assets. Check
+  // relocation, descriptor corruption, the long effects array, and a
+  // stage transition without a gap in the object addresses.
+  for (unsigned stage : {58u, 65u, 81u, 107u, 108u}) {
+    mission = stage;
+    const unsigned base = stage * 200;
+    for (unsigned bad : {0u, 2u, 17u, 20u, 21u, 22u, 23u, 24u}) {
+      for (unsigned i = 0; i < 21; ++i)
+        push(100 + 52*i, 20, base + 4*i + (i == bad), 128, 128);
+      push(100 + 52*21, 18, base + 84 + (bad == 21), 1024, 512);
+      push(100 + 52*22, 18, base + 148, 512, 512 + (bad == 22));
+      assert(pages.empty());
+      push(100 + 52*23, bad == 23 ? 20 : 18, base + 196, 512, 1024);
+      assert(pages.size() == (bad == 24 ? 24 : 0));
+      for (unsigned i = 24; i < 45; ++i) push(100 + 52*i, 18, base + 300 + i, 512, 512);
+      assert(pages.size() == (bad == 24 ? 41 : 0));
+      if (!pages.empty()) {
+        assert(pages[0] == base && pages[38] == base + 338 && pages[39] == base + 340);
+        assert(pages[40] == base + 341);
+      }
+      pages.clear();
+    }
+    for (unsigned i = 0; i < 424; ++i) push(100 + i*52, 20, base + i*4, 128, 128);
+    for (unsigned i = 0; i < 28; ++i) push(100 + i*52, 18, base + i*8, 256, 256);
+    assert(pages.empty() && enemy.size() == 28);
+    push(100, 20, base, 512, 1024);
+    push(152, 20, base + 128, 256, 128);
+    push(204, 20, base + 136, 256, 256);
+    for (unsigned i = 3; i < 24; ++i) push(100 + i*52, 20, base + 160 + i*4, 128, 128);
+    assert(pages.size() == 23);
+    pages.clear();
+    push(100, 20, base, 512, 1024);
+    push(152, 20, base + 128, 256, 128);
+    mission = 61;
+    push(204, 20, base + 136, 256, 256);
+    assert(pages.empty());
+  }
 
   using Window = ng2::nx::MissionEnemyWindow;
   Window sizes;

@@ -801,7 +801,9 @@ bool PrepareVfrSwapContinue() {
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
 static thread_local struct OpeningDecisions {
   unsigned prepare{}, queue{}, horizon{}, deadline{}, quit{};
+  unsigned nearSlot{}, admitted{};
 } openingDecisions;
+static thread_local int64_t phaseResidualNs;
 #endif
 
 bool LatchVfrContinueAfterSwap(bool mightLoop, int64_t queuedSwapWaitNs, bool fifoPresent) {
@@ -812,7 +814,12 @@ bool LatchVfrContinueAfterSwap(bool mightLoop, int64_t queuedSwapWaitNs, bool fi
   }
   if (!mightLoop) {
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
-    if (nx::perfEnabled && !SubFrameIndex()) ++openingDecisions.prepare;
+    if (nx::perfEnabled && !SubFrameIndex()) {
+      ++openingDecisions.prepare;
+      const auto now = SteadyNs();
+      nx::LogPassDecision(nx::PassDecision::Prepare, phaseResidualNs, 0,
+                          g_windowEndNs - now, now - g_vfrPassBeginNs);
+    }
 #endif
     g_passWillLoop = false;
     g_passDecisionLatched = true;
@@ -880,19 +887,52 @@ bool LatchVfrContinueAfterSwap(bool mightLoop, int64_t queuedSwapWaitNs, bool fi
   const int64_t winPresentEndNs = winPresentStartNs + g_windowPeriodNs;
   const int64_t nextSlotNs =
       g_vfrLastPredictedPresentNs > 0 ? g_vfrLastPredictedPresentNs + horizonStepNs : SteadyNs();
-  const vfr_predict::ContinueInput cont{
-      SteadyNs(), nextSlotNs, horizonStepNs, winPresentEndNs, g_windowPeriodNs,
+  const auto decisionNs = SteadyNs();
+  vfr_predict::ContinueInput cont{
+      decisionNs, nextSlotNs, horizonStepNs, winPresentEndNs, g_windowPeriodNs,
       int64_t(queuedTotal), int64_t(maxQueued),
       std::clamp<int64_t>(tel.renderActiveWorkNs, 0, 5'000'000LL), frontNeedNs,
       // One horizon door, with the caller's paced tolerance (displayNs / 4)
       // and the pacedPresent escape hatch; a separate presentFits test used to
       // override both with max(250 us, P/64).
       horizonEpsNs, pacedPresent && g_vfrPresentOffsetInit};
-  const vfr_predict::ContinueReason gateReason = vfr_predict::ContinuePassReason(cont);
+  auto gateReason = vfr_predict::ContinuePassReason(cont);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  bool adjusted = false;
+  if (gateReason == vfr_predict::ContinueReason::kHorizon && g_window30Fps &&
+      !SubFrameIndex() && g_vfrPassesThisFrame == 1 && tel.drawWorkerActive) {
+    const auto drift = nextSlotNs - winPresentEndNs;
+    const auto remaining = g_windowEndNs - decisionNs;
+    const bool fits = nx::SecondSlotFits(g_windowPeriodNs, horizonStepNs, drift, queuedTotal,
+                                         g_vfrAvgFrontPassNs, backendNs,
+                                         decisionNs - g_vfrPassBeginNs, remaining);
+    if (nx::perfEnabled && drift <= horizonStepNs / 2) ++openingDecisions.nearSlot;
+    // Keep the previous narrow correction for the original opening path.
+    // The capacity check above is independent of the guest scene and HUD.
+    if (fits || (nx::OpeningSlotFits(g_windowPeriodNs, horizonStepNs, drift, queuedTotal,
+                                     g_vfrAvgFrontPassNs, backendNs, remaining) && nx::OpeningActive())) {
+      cont.horizonEpsNs = fits ? drift : nx::openingPhaseLimitNs;
+      gateReason = vfr_predict::ContinuePassReason(cont);
+      adjusted = true;
+    }
+  }
+#endif
   const bool marginOk = (SteadyNs() + marginNs < g_windowEndNs);
   const bool running = (ng2::guest::Load32(kQuitFlag) == 0);
   const bool loop = (gateReason == vfr_predict::ContinueReason::kContinue) && marginOk && running;
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  if (nx::perfEnabled && adjusted && loop) ++openingDecisions.admitted;
+  if (nx::perfEnabled && !SubFrameIndex()) {
+    using D = nx::PassDecision;
+    const auto cause = !running ? D::Quit
+        : gateReason == vfr_predict::ContinueReason::kQueueFull ? D::Queue
+        : gateReason == vfr_predict::ContinueReason::kHorizon ? D::Horizon
+        : !marginOk ? D::Deadline : D::Continue;
+    nx::LogPassDecision(cause, phaseResidualNs, nextSlotNs - winPresentEndNs,
+                        g_windowEndNs - decisionNs, decisionNs - g_vfrPassBeginNs,
+                        g_vfrAvgFrontPassNs, backendNs, horizonStepNs, queuedTotal,
+                        marginNs, cont.checkHorizon ? cont.horizonEpsNs : 0, tel.inFlightPresents);
+  }
   if (nx::perfEnabled && !loop && !SubFrameIndex()) {
     if (!running) ++openingDecisions.quit;
     else if (gateReason == vfr_predict::ContinueReason::kQueueFull) ++openingDecisions.queue;
@@ -1165,12 +1205,18 @@ void OnRenderSubFrameBegin() {
                                    offsetJumpNs > stepNs / 2 ||
                                    slotSubdiv != s_lastSlotSubdiv;
       s_lastSlotSubdiv = slotSubdiv;
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+      if (nx::perfEnabled) phaseResidualNs = 0;
+#endif
       if (hardResetOffset) {
         g_vfrPresentOffsetNs = targetOffsetNs;
         g_vfrPresentOffsetInit = true;
       } else {
         g_vfrPresentOffsetNs =
             vfr_predict::SlideOffset(g_vfrPresentOffsetNs, targetOffsetNs);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+        if (nx::perfEnabled) phaseResidualNs = targetOffsetNs - g_vfrPresentOffsetNs;
+#endif
       }
       const int64_t winPresentStartNs = g_windowStartNs + g_vfrPresentOffsetNs;
 
@@ -1193,6 +1239,12 @@ void OnRenderSubFrameBegin() {
         g_vfrPublishedWindowPeriodNs = effectivePeriodNs;
       }
       g_vfrPassBeginNs = nowNs;
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+      if (nx::perfEnabled) {
+        nx::scriptTrace.passBegin = nowNs;
+        nx::scriptTrace.predicted = predNs;
+      }
+#endif
 
       // Step 6: the single-pass clamp is a hysteresis on the CAPACITY estimate,
       // not a frame-count hold. Enter when backend work stays above 14.0 ms
@@ -1388,6 +1440,12 @@ void OnRenderSubFrameBegin() {
     }
     g_vfrPassBeginNs = nowNs;
     const int64_t predNs = PredictPassPresentNs(nowNs, tel, stepNs);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+    if (nx::perfEnabled) {
+      nx::scriptTrace.passBegin = nowNs;
+      nx::scriptTrace.predicted = predNs;
+    }
+#endif
     const int64_t prevPresentNs = g_vfrPrevPresentNs;
     const double dtSec =
         (prevPresentNs > 0)
@@ -1469,6 +1527,7 @@ bool ShouldLoopRenderSubFrame() {
         const auto& d = openingDecisions;
         REXLOG_INFO("NG2 NX opening renders ticks={} extra={} prepare={} queue={} horizon={}"
                     " deadline={} quit={}", ticks, extra, d.prepare, d.queue, d.horizon, d.deadline, d.quit);
+        REXLOG_INFO("NG2 NX opening phase near={} admitted={}", d.nearSlot, d.admitted);
         openingDecisions = {};
         ticks = extra = 0;
       }

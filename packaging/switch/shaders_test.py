@@ -7,14 +7,17 @@ import subprocess
 import tempfile
 from unittest.mock import patch
 
+from shaders import prune_projection
 from shaders import instance_lights, instance_transform, INSTANCE_HASH, projection_profile, project_shadow, SHADOW_HELPERS
 from shaders import fog_selection, QUAD_TINT, QUAD_BATCH_TINT
 from shaders import PARTICLE_KEYS, PARTICLE_VS, particle_shader, check_particle_blob, FOG_VERTICES, particle_vertex
 from shaders import STRIP_NO_FOG, FADE_VERTICES, FADE_BATCH, FADE_STRIP
 from shaders import PARTICLE_UNORM, PARTICLE_BATCH, QUAD_VERTICES, STRIP_VERTICES
 from shaders import LIT_STRIP, LIT_STRIP_VS, BOUNDED_STRIP
-from shaders import PARTICLE_PROGRAMS, RAMP_PARTICLES, particle_ramp
-from shaders import UNORM_INPUTS, UNORM_SHADOWS, UNORM_NORMALS, UNORM_JOINTS, UNORM_INTACT, JOINT_MATERIAL, unorm_pixel, check_unorm_blob
+from shaders import PARTICLE_PROGRAMS, RAMP_PARTICLES, particle_ramp, PAIRED_FADE, PAIRED_TINT, EARLY_QUADS
+from shaders import improves_game, game_cost, EARLY_EFFECTS
+from shaders import DETAIL_PRODUCTS, unorm_source
+from shaders import early_opaque, CUTOUT_DETAIL, UNORM_INPUTS, UNORM_SHADOWS, UNORM_NORMALS, UNORM_JOINTS, UNORM_INTACT, JOINT_MATERIAL, unorm_pixel, check_unorm_blob
 from shaders import instance_name, InstanceFog, instance_scene, geometry_modes, paired_vertex, directional_vertex, VertexMode
 from shaders import FETCH_GUARD, NX_FETCH_GUARD, NX_FETCH_SWAP, NX_SWAP, OUT, XENOS_SWAP, lower_game
 from shaders import INSTANCE_VS, INSTANCE_BITS, INSTANCE_MASK, instance_vertex
@@ -26,7 +29,7 @@ from shaders import STRIP_PIXELS, GEOMETRY_PIXELS, MATERIAL_PIXELS, MATERIAL_MAS
 from shaders import GEOMETRY, SKIN_DEPTH, STATIC_DEPTH, COLOR_STRIPS, LIGHT_ALTERNATES, check_geometry, geometry_name, geometry_vertex
 from shaders import SECOND_JOINT_RUN
 from shaders import ROOT, lower_internal
-from shaders import source_key
+from shaders import source_key, BOUNDED_VIEWS, bounded_view, SHARED_DETAIL
 from shaders import BLOOM_PS, bloom_pixel, COMPOSITE_PS, composite_pixel, vertex_outputs
 from shaders import DOWNSAMPLE_PS, downsample_pixel, POST_FILTERS
 from shaders import CLUSTER_TAG, SHADOW_VERTICAL, schedule_filter
@@ -37,9 +40,11 @@ from shaders import SHADOW_PIXELS, SHADOW_VARIANCE, shadow_name, shadow_pixel, c
 from shaders import ZERO_DETAIL_ALPHA, check_detail_alpha
 from shaders import BUMP_SHADOW, JOINT_SHADOW, SHADOW_VARIANTS, check_joint_output
 from shaders import scene_math, scene_pixel, SCENE_PIXELS, join_predicates, join_cuts
+from shaders import DISTORT_PS, distortion_pixel
+from shaders import LUMINANCE_PS, REDUCE_PS, exposure_pixel
 from shaders import fold_register_moves, fold_product_masks, fold_local_masks
 from shaders import fold_row_masks, select_ordered
-from shaders import BOUNDED_DIRECTION, point_direction_ftz, point_vector_ftz
+from shaders import BOUNDED_DIRECTION, point_direction_ftz, point_vector_ftz, check_fmul_ftz
 
 
 def check_receiver_mask():
@@ -195,31 +200,32 @@ def check_point_ftz():
             dot = re.search(r'(nxMeshDotZXY|nxDot|dotz)\(([^)]+)\)', reads)
             light = dot[2].split(', ')[-1 if dot[1] == 'dotz' else 0]
             assert light == reg + '.' + zxy or (dot[1] == 'dotz' and light == reg + '.' + lanes)
-        blob = path.with_suffix('.dksh').read_bytes()
-        _, _, control, size, offset, _ = struct.unpack_from('<6I', blob)
-        _, entry, _, cb, cb_size, _ = struct.unpack_from('<6I', blob, offset)
-        code = blob[control + entry + 0x50:control + (cb if cb_size else size)]
-        # See UAM CodeEmitterGM107::emitFMUL. Each group has a control
-        # word and three instructions. Require the FMUL.FTZ mode.
-        count = 0
-        for index, (word,) in enumerate(struct.iter_unpack('<Q', code)):
-            if index % 4 == 0:
-                continue
-            op = word >> 48
-            if (op & 0xfff8) in (0x5c68, 0x4c68) or (op & 0xfef8) == 0x3868:
-                shift = 44
-            elif (op & 0xfe00) == 0x1e00:
-                shift = 53
-            else:
-                continue
-            assert (word >> shift) & 3 == 1, path.name
-            count += 1
-        assert count > 0
-    assert programs == 120, programs
+        check_fmul_ftz(path.with_suffix('.dksh').read_bytes(), path.name)
+    assert programs == 144, programs
     assert vectors == 89, vectors
 
 
 check_point_ftz()
+
+
+def check_specular_code():
+    # Each mock group starts with a scheduling word. One valid FMUL
+    # must not hide another multiply with the wrong mode or a fusion.
+    header = struct.pack('<12I', 0, 0, 48, 112, 24, 1, 0, 0, 0, 0, 0, 0)
+    def check(op):
+        code = struct.pack('<4Q', 0, 0x5c68100000000000, op << 40, 0)
+        check_fmul_ftz(header + bytes(80) + code, 'test', separate=True)
+    for op in (0x5c6810, 0x4c6810, 0x386810, 0x1e2000):
+        check(op)
+    for op in (0x5c6800, 0x4c6820, 0x386830, 0x1e0000, 0x598000, 0x518000, 0x328000, 0x0c0000):
+        try:
+            check(op)
+        except AssertionError:
+            continue
+        raise AssertionError(hex(op))
+
+
+check_specular_code()
 
 for operation in ('min', 'max'):
     scalar = f'isnan(_6) ? _6 : (isnan(_6) ? _6 : {operation}(_6, _6))'
@@ -285,7 +291,17 @@ for name in TONE_INPUTS:
         assert 's2_Texture' not in body and 's3_Texture' not in body
 print('Exposure samples and c15.x moved together, scene and bloom still evaluated per pixel')
 
-assert len(set(GREATER_NAMES)) == 4 and not set(GREATER_NAMES).intersection(SCENE_PIXELS)
+for name in EARLY_EFFECTS:
+    check_particle_blob(name, (OUT/'nx'/('particle_' + name + '.blob')).read_bytes())
+    assert game_cost((OUT/'nx'/('particle_' + name + '.dksh')).read_bytes())[0] > 0
+baseline_cost = [(32, 0, 4096), (32, 0, 4096)]
+assert improves_game([(31, 0, 4096), (32, 0, 4096)], baseline_cost)
+assert not improves_game([(31, 0, 4096), (33, 0, 4096)], baseline_cost)
+assert not improves_game([(31, 0, 4096), (32, 256, 4096)], baseline_cost)
+assert not improves_game([(31, 0, 8192), (32, 0, 4096)], baseline_cost)
+assert not improves_game([(31, 0, 4096)], baseline_cost)
+assert not improves_game(baseline_cost, baseline_cost)
+assert len(set(GREATER_NAMES)) == 5 and not set(GREATER_NAMES).intersection(SCENE_PIXELS)
 for name in GREATER_NAMES:
     raw = (OUT/'hlsl'/f'{name}.hlsl').read_text()
     src = lower_game(raw, 'ps')
@@ -306,6 +322,10 @@ for name in GREATER_NAMES:
     if name in (GREATER_NAMES[0], GREATER_NAMES[2]):
         cut = prefix.index('\toC0.w =')
         prefix = prefix[:cut] + color + prefix[cut:]
+    elif name == '91c2a24292abb82d_ps':
+        alpha = '\toC0.w = mulz(r0.w, r1.w);\n'
+        assert prefix.endswith(alpha) and color == '\toC0.xyz = mulz(r0.xyz, r1.xyz);\n'
+        prefix = prefix[:-len(alpha)] + '\toC0.xyzw = mulz(r0.xyzw, r1.xyzw);\n'
     else:
         prefix += color
     assert prefix + restored[begin:end] + restored[end_rgb:] == src
@@ -317,13 +337,14 @@ for name in GREATER_NAMES:
     for bad in (src.replace('case 4: return alpha >', 'case 4: return alpha >='),
                 src.replace('float reference = g_AlphaThreshold;', 'float reference = 0;'),
                 src + '[[vk::constant_id(1)]] const uint conflict = 0;',
-                src.replace('oC0.w = mulz(', 'oC0.w = oC0.x + mulz(')):
+                src.replace('oC0.w = mulz(', 'oC0.w = oC0.x + mulz(').replace(
+                    'oC0.xyzw = mulz(r0.xyzw, r1.xyzw);', 'oC0.xyzw = mulz(r0.xyzw, r1.wxyz);')):
         try:
             greater_pixel(bad)
         except AssertionError:
             continue
         raise AssertionError('unsupported alpha comparison accepted')
-print('Four particle shaders keep the dynamic threshold, general alpha test and disabled path')
+print('Five blend shaders keep the dynamic threshold, general alpha test and disabled path')
 
 for name in FOG_VERTICES:
     raw = (OUT/'hlsl'/f'{name}.hlsl').read_text()
@@ -436,7 +457,9 @@ for name, (shadow, specular) in JOINT_BUMP_READS.items():
     expected = ([14, 3, 0, 2] if specular else [2, 0, 14]) if shadow else ([0, 2, 3] if specular else [0, 2])
     assert order == expected and reads[1] == reads[0] + 1
     assert ('discard;' in text[:text.index('texture(')]) == ('intact' not in name)
-    assert 'discard;' in text[text.rindex('texture('):]
+    opaque = name.startswith('intact_shadow_') or (name.startswith('unorm_') and 'intact' in name)
+    assert ('discard;' in text[text.rindex('texture('):]) != opaque
+    assert ('layout(early_fragment_tests) in;' in text) == opaque
     if shadow:
         assert reads[-1] == reads[0] + len(reads) - 1
     elif specular:
@@ -523,6 +546,37 @@ for name in SCENE_PIXELS:
     for suffix in ('.glsl', '.alpha.glsl'):
         check_inputs(path.with_suffix(suffix).read_text(), name)
 print(f'{len(SCENE_PIXELS)} scene pixels retain every texture fetch, clipping and alpha test')
+
+base = (OUT/'hlsl'/(DISTORT_PS+'.hlsl')).read_text()
+path = OUT/'nx'/DISTORT_PS
+optimized = distortion_pixel(base)
+assert lower_game(optimized, 'ps') == distortion_pixel(lower_game(base, 'ps')) == path.with_suffix('.hlsl').read_text()
+for pattern in (r'tfetch2D\([^\n]+', r'if \(!alphaTestPasses[^\n]+', r'memExport\([^\n]+'):
+    assert re.findall(pattern, base) == re.findall(pattern, optimized)
+for suffix in ('.glsl', '.alpha.glsl'):
+    glsl = path.with_suffix(suffix).read_text()
+    assert glsl.count('texture(') == 2 and glsl.count('sin(') == 1
+    check_inputs(glsl, DISTORT_PS)
+print('Screen distortion retains both texture reads, phase, edge falloff and alpha test')
+
+for name in (LUMINANCE_PS, REDUCE_PS):
+    base = (OUT/'hlsl'/(name+'.hlsl')).read_text()
+    path = OUT/'nx'/name
+    optimized = exposure_pixel(base, name)
+    assert lower_game(optimized, 'ps') == exposure_pixel(lower_game(base, 'ps'), name)
+    assert lower_game(optimized, 'ps') == path.with_suffix('.hlsl').read_text()
+    for pattern in (r'tfetch2D\([^\n]+', r'if \(!alphaTestPasses[^\n]+', r'memExport\([^\n]+',
+                    r'for \(aL[^\n]+', r'g_avSampleOffsets\([^\n]+', r'log2\(abs\([^\n]+'):
+        assert re.findall(pattern, base) == re.findall(pattern, optimized)
+    if name == LUMINANCE_PS:
+        assert optimized.count('precise float nxLum') == optimized.count(' + c255.w)') == 9
+    for suffix in ('.glsl', '.alpha.glsl'):
+        glsl = path.with_suffix(suffix).read_text()
+        assert glsl.count('texture(') == (9 if name == LUMINANCE_PS else 3)
+        for i in range(3):
+            assert f'out_var_SV_Target{i} =' in glsl
+        check_inputs(glsl, name)
+print('TU3 luminance and reduction retain all three outputs, original taps and adaptation inputs')
 
 def check_normal_lights(body, detail):
     length = 'r0.x' if detail else 'r1.x'
@@ -690,7 +744,14 @@ for ps, vs in JOINT_SHADOW.items():
             guard = 'or(abs(r4.yzw) < asfloat(0x00800000), or(abs(r4.xxx) < asfloat(0x00800000), nxDark))'
             expected = expected.replace('oC0.w = r4.x + r1.w;', 'oC0.w = r4.x + 0.0;')
         expected = expected.replace(f'mulz({rgb}, r4.xxx)', f'select({guard}, (float3)0.0, {rgb} * r4.xxx)')
-    assert fast == expected
+    assert fast == early_opaque(expected)
+    # The active cut version must still be rejected by the early path.
+    try:
+        early_opaque(shadow_pixel(src, ps))
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError('early depth admitted an active severance discard')
     try:
         shadow_pixel(src.replace('#define TextureSampler_Texture2DDescriptorIndex ',
                                  '#define Other_Texture2DDescriptorIndex '), ps, True)
@@ -718,7 +779,8 @@ for ps, vs in JOINT_SHADOW.items():
                 pass
             else:
                 raise AssertionError(f'accepted nonzero detail factor in {vs:x}')
-        for old, new in [('packed0.w >> 24u', 'packed0.w >> 16u'),
+        for old, new in [(')).yx * exp2(float(0))', ')).xy * exp2(float(0))'),
+                         ('packed0.w >> 24u', 'packed0.w >> 16u'),
                          ('0x3DCCCCCD', '0x7F800000'), ('oTexCoord6.xy =', 'oTexCoord6.yx =')]:
             try:
                 check_joint_output(vs_src.replace(old, new), profile)
@@ -726,6 +788,27 @@ for ps, vs in JOINT_SHADOW.items():
                 continue
             raise AssertionError(f'accepted changed joint output in {vs:x}')
 print(f'{len(JOINT_SHADOW)} skinned shadow pairs retain all taps with an empty joint mask')
+
+def check_empty_shadows():
+    # A change to the filters, slot, moment equality test or final select
+    # invalidates the exact-clear proof in PictureWrite and MaterialPixel.
+    for name, signature in {
+        '1a99b35e6c14aab7_ps': 'f2b81ad940f1f1d0',
+        '1b603bc72ee58a7c_ps': '228eb880c4661887',
+        '855d739ccff31104_ps': '3d1cc937052130e0',
+        'f7bec68d4b861b81_ps': '47e946dea6167420',
+    }.items():
+        text = (OUT/'hlsl'/f'{name}.hlsl').read_text()
+        body = text.split('void main(')[1]
+        assert sha256(body.encode()).hexdigest()[:16] == signature, name
+        if name[0] != '1':
+            assert 'ShadowMapSamp_Texture2DDescriptorIndex : packoffset(c3.z)' in text
+            assert body.count('tfetch2D(ShadowMapSamp_') == 1
+            assert body.count('g_Booleans(4) & 1u') == 1
+
+
+check_empty_shadows()
+
 
 def check_small_passes():
     # The CPU accepts full coverage only for this TU3 code. Changes to
@@ -739,6 +822,7 @@ def check_small_passes():
         'c3da37c2489a55e0_ps': '1448908d95f33757',
         'f2e4130ec264aa3d_ps': '14f7590df729808b',
         '9fcccc0c66a30bc3_ps': '4fdae5bf05f6d447',
+        '9fca50359d3f1717_ps': '8f8ed2a97c0a096b',
         'a810695033f9e534_ps': '5bdd38080687796a',
     }.items():
         body = (OUT/'hlsl'/f'{name}.hlsl').read_text().split('void main(')[1]
@@ -831,7 +915,8 @@ for name in ('present_ps', 'present_single_ps'):
         assert all(v in glsl for v in ('textureSize(', 'dFdx', 'dFdy', 'for ('))
 print('Full-window and general presentation filters verified with gamma interpolation')
 
-assert len(MATERIAL_PIXELS) == len({p for v, p, r in MATERIAL_PIXELS}) == 18
+assert len(MATERIAL_PIXELS) == len({material_name(p) for p in MATERIAL_PIXELS}) == 22
+assert len({p for v, p, r in MATERIAL_PIXELS}) == 19
 assert MATERIAL_MASK == 3
 geometry_pairs = {(v, p) for v, p, *_ in LIGHT_PROGRAMS} | set(LIGHT_ALTERNATES.items())
 assert {(v, p) for v, p, _ in GEOMETRY_PIXELS} <= geometry_pairs
@@ -842,7 +927,7 @@ for program in MATERIAL_PIXELS:
     name = f"{ps:016x}_ps"
     base = (OUT/'hlsl'/(name+'.hlsl')).read_text()
     original = lower_game(base, 'ps')
-    if vs == POST_VS:
+    if vs == POST_VS or register in ('focus', 'focus_mirror'):
         path = OUT/'nx'/material_name(program)
         optimized = material_pixel(original, program)
         assert lower_game(material_pixel(base, program), 'ps') == optimized
@@ -853,7 +938,14 @@ for program in MATERIAL_PIXELS:
             check_material_layout(program, text, generic)
             assert text.count("texture(") == generic.count("texture(") > 0
             assert text.count("discard;") == generic.count("discard;")
+        large = register.endswith('_1024')
+        register = register.removesuffix('_1024')
         if register in ("horizontal", "vertical"):
+            side = 1024 if large else 512
+            assert f"offset * (1.0 / {side}.0)" in optimized
+            if large:
+                original512 = material_pixel(original, (vs, ps, register))
+                assert optimized == original512.replace('1.0 / 512.0', '1.0 / 1024.0')
             taps = 5 if register == "horizontal" else 4
             body = optimized.split('void main(', 1)[1]
             assert body.count('tfetch2D(') == taps and 'dotz(' not in body and 'mulz(' not in body
@@ -874,6 +966,35 @@ for program in MATERIAL_PIXELS:
                 pass
             else:
                 raise AssertionError('accepted a changed shadow kernel')
+        if register in ('focus', 'focus_mirror'):
+            if register == 'focus_mirror':
+                assert optimized.count('nxMirror = oC0;') == 1
+                regular = material_pixel(original, (vs, ps, 'focus'))
+                plain = optimized.replace(', out float4 nxMirror : SV_Target1', '')
+                assert plain.split('precise float nxWeight')[0] == regular.split('precise float nxWeight')[0]
+                assert 'nxAmount < nxLimit' in plain and 'nxSpan > 0.0, nxDelta * nxWeight.xxxx' in plain
+                assert 'mulz(r2.xyzw + -r1.xyzw, nxWeight.xxxx)' in regular
+                assert 'precise float nxEye = DOFParam4.x * nxInv;' in regular
+                try:
+                    check_material_layout(program, text.replace('out_var_SV_Target1 = ', 'bad = '), generic)
+                except AssertionError:
+                    pass
+                else:
+                    raise AssertionError('accepted a missing second color export')
+            assert optimized.count('nxSpan * nxLimit') == 1
+            assert text.count('texture(') == 3
+            for suffix in ('.dksh', '.alpha.dksh'):
+                before = game_cost((OUT/'nx'/name).with_suffix(suffix).read_bytes())
+                after = game_cost(path.with_suffix(suffix).read_bytes())
+                assert improves_game([after], [before]), (after, before)
+            for old, new in [('DOFParam4.wz', 'DOFParam4.zw'), ('Constants + 480', 'Constants + 448')]:
+                assert old in base
+                try:
+                    material_pixel(base.replace(old, new), program)
+                except AssertionError:
+                    pass
+                else:
+                    raise AssertionError('accepted changed focus constants')
         bad = base.replace("tfetch2D(", "unexpected(")
         try:
             material_pixel(bad, program)
@@ -958,7 +1079,7 @@ for program in MATERIAL_PIXELS:
             pass
         else:
             raise AssertionError(f"accepted changed pixel guard in {name}")
-print("15 materials and 3 post effects verified with both alpha variants")
+print("15 materials and 6 post programs verified with both alpha variants")
 
 # Every half pattern and every combination of the two byte-sized joint
 # IDs. The branch uses a bit test because an ordered float comparison
@@ -1206,6 +1327,75 @@ for vs in [INSTANCE_HASH] + [p[0] for p in LIGHT_PROGRAMS]:
             raise AssertionError(f'accepted a changed {name} mapping')
 for name in UNORM_INPUTS:
     check_unorm_blob(name, (OUT/'nx'/('unorm_' + name + '.blob')).read_bytes())
+    if name in DETAIL_PRODUCTS:
+        raw = (OUT/'hlsl'/(SHARED_DETAIL.get(name, name) + '.hlsl')).read_text()
+        assert unorm_pixel(raw, name) == unorm_source(raw, name)
+        src = lower_game(raw, 'ps')
+        for idx, slot in enumerate(('TextureSampler', 'TextureSampler2')):
+            for kind in ('Texture2D', 'Sampler'):
+                binding = f'#define {slot}_{kind}DescriptorIndex nx{kind.removesuffix("2D")}{idx}'
+                assert binding in src
+                try:
+                    unorm_pixel(src.replace(binding, binding[:-1] + '3'), name)
+                except (AssertionError, ValueError):
+                    continue
+                raise AssertionError('accepted a different UNORM product binding')
+        reference = unorm_source(src, name)
+        fast = unorm_pixel(src, name)
+        assert reference != fast
+        for x in 'xyz':
+            token = f'abs(nxMix{x})' if name in (UNORM_INPUTS[1], CUTOUT_DETAIL) else f'abs(nxRaw.{x})'
+            assert token + ' < asfloat(0x00800000)' in fast
+        assert re.findall(r'tfetch2D\([^\n]+', fast) == re.findall(r'tfetch2D\([^\n]+', reference)
+    if name in SHARED_DETAIL:
+        base = (OUT/'hlsl'/(SHARED_DETAIL[name]+'.hlsl')).read_text()
+        for src in (base, lower_game(base, 'ps')):
+            result = unorm_pixel(src, name).split('void main(')[1]
+            assert result.count('tfetch2D(TextureSampler3_') == int(name.startswith('uv_'))
+            assert result.count('tfetch2D(TextureSampler_') == 1
+            assert result.count('tfetch2D(TextureSampler2_') == 1
+            if name.endswith('_material_ps'):
+                size = 3 if 'cbuffer Registers {' in src else 4
+                assert result.count(f'any(bool{size}(') == 3
+                assert 'precise float3 nxRaw = r1.xyz * r7.xyz;' in result
+                assert 'precise float3 nxLit = nxRaw * r4.xyz;' in result
+                for x in 'xyz':
+                    assert f'abs(nxLit.{x}) < asfloat(0x00800000)' in result
+                for token in ('TextureSampler2_SamplerDescriptorIndex', 'TextureSampler2_Texture2DDescriptorIndex'):
+                    try:
+                        unorm_pixel(src.replace('#define ' + token + ' ', '#define Other '), name)
+                    except (ValueError, AssertionError):
+                        continue
+                    raise AssertionError('changed detail slot accepted')
+            for changed in (src.replace('#define TextureSampler3_SamplerDescriptorIndex ', '#define Other '),
+                            src.replace('TextureSampler3_SamplerDescriptorIndex, r1.xy,',
+                                        'TextureSampler3_SamplerDescriptorIndex, r1.yx,')):
+                try:
+                    unorm_pixel(changed, name)
+                except (AssertionError, ValueError):
+                    continue
+                raise AssertionError('changed shared texture coordinates or sampler accepted')
+        continue
+    if name == CUTOUT_DETAIL:
+        raw = (OUT/'hlsl'/(name+'.hlsl')).read_text()
+        for src in (raw, lower_game(raw, 'ps')):
+            result = unorm_pixel(src, name)
+            assert re.findall(r'tfetch2D\([^\n]+', result) == re.findall(r'tfetch2D\([^\n]+', src)
+            assert 'ps = -AlphaRef.x - -r1.w;' in result and 'if (c255.x > r4.x) discard;' in result
+            assert 'oC0.w = mulz(r1.w, r2.w);' in result
+            assert 'oC0.xyz = mulz(r0.xyz, r3.www) + r2.xyz;' in result
+            for x in 'xyz':
+                assert f'precise float nxMix{x} = r1.{x} * r0.{x};' in result
+                assert f'precise float nxLit{x} = nxMix{x} * r2.{x};' in result
+            for change in ('#define TextureSampler2_SamplerDescriptorIndex ', 'c255.x > r4.x',
+                           'ps = -AlphaRef.x - -r1.w;', 'TextureSampler2_SamplerDescriptorIndex, r0.zw,'):
+                assert change in src
+                try:
+                    unorm_pixel(src.replace(change, 'changed'), name)
+                except (AssertionError, ValueError):
+                    continue
+                raise AssertionError(f'changed cutout input accepted {change}')
+        continue
     if name == UNORM_INPUTS[1]:
         src = lower_game((OUT/'hlsl'/(name + '.hlsl')).read_text(), 'ps')
         body = unorm_pixel(src, name)
@@ -1215,7 +1405,7 @@ for name in UNORM_INPUTS:
         for x in 'xyz':
             assert f'precise float nxMix{x} = r0.{x} * r1.{x};' in body
             assert f'precise float nxLit{x} = nxMix{x} * r2.{x};' in body
-            assert (f'r2.{x} = select(any(bool3(abs(r1.{x}) < asfloat(0x00800000), '
+            assert (f'r2.{x} = select(any(bool2('
                     f'abs(nxMix{x}) < asfloat(0x00800000), abs(r2.{x}) < asfloat(0x00800000))), '
                     f'0.0, nxLit{x});') in body
         for kind in ('Texture2D', 'Sampler'):
@@ -1226,6 +1416,28 @@ for name in UNORM_INPUTS:
             except AssertionError:
                 continue
             raise AssertionError('accepted a different detail binding')
+    if name == 'ea0d6bca49ac35f4_ps':
+        host = (OUT/'hlsl'/(name + '.hlsl')).read_text()
+        unorm_pixel(host, name)
+        for offset in (4, 516):
+            try:
+                unorm_pixel(host.replace(f'SharedConstants + {offset})', f'SharedConstants + {offset+4})'), name)
+            except AssertionError:
+                continue
+            raise AssertionError('accepted changed host detail input')
+        src = lower_game(host, 'ps')
+        body = unorm_pixel(src, name)
+        assert re.findall(r'tfetch2D\([^\n]+', body) == re.findall(r'tfetch2D\([^\n]+', src)
+        assert 'oC0.xyz = mulz(r0.xyz, r5.www) + r4.xyz;' in body and 'oC0.w = ps;' in body
+        for a, b in (('DescriptorIndex nxTexture1\n', 'DescriptorIndex nxTexture2\n'),
+                     ('DescriptorIndex nxSampler1\n', 'DescriptorIndex nxSampler2\n'),
+                     ('r1.xyz = mulz(r1.xyz, r3.xyz);', 'r1.xyz = mulz(r1.xyz, r6.xyz);')):
+            try:
+                unorm_pixel(src.replace(a, b), name)
+            except AssertionError:
+                continue
+            raise AssertionError('accepted changed static detail input')
+        continue
     if name in UNORM_INPUTS[2:]:
         detail = name in UNORM_INPUTS[2:5] or name.startswith('5e3a')
         slot = int(detail)
@@ -1260,7 +1472,13 @@ for name in UNORM_INPUTS:
             base = unorm_pixel(src, source)
             clip = 'clip(any(c255.xxxx > r5.xyzw) ? -1 : 1);'
             assert base.count(clip) == 1 and base.count('clip(') == 2
-            assert base.replace(clip, '') == unorm_pixel(src, name)
+            assert early_opaque(base.replace(clip, '')) == unorm_pixel(src, name)
+            try:
+                early_opaque(base)
+            except AssertionError:
+                pass
+            else:
+                raise AssertionError('enabled early write on a severance clip')
             for old, new in [('SupDel regs[30]', 'SupDel regs[29]'), ('-r5.yyyy + SupDel', '-r5.xxxx + SupDel')]:
                 assert old in src
                 try:
@@ -1296,8 +1514,13 @@ for name in UNORM_INPUTS:
         if int(name[:16], 16) in UNORM_SHADOWS:
             body = unorm_pixel(src, name)
             ref = shadow_pixel(src, int(name[:16], 16))
+            assert '[earlydepthstencil]' in body and 'discard;' not in body and 'SV_Depth' not in body
             assert re.findall(r'tfetch2D\([^\n]+', ref) == re.findall(r'tfetch2D\([^\n]+', body)
             assert re.findall(r'clip\([^\n]+', ref) == re.findall(r'clip\([^\n]+', body)
+            if name.startswith('6b73'):
+                assert 'bool4(abs(r3.w) < asfloat(0x00800000), false, false, false)' in body
+                assert 'select(or(abs(r5.yxzw)' in body and 'mulz(r5.yzw, r3.xxx)' in body
+                continue
             count = 2 if name.startswith('855d') else 1
             assert body.count('bool3 nxDark = abs(') == count
             if name.startswith(('855d', 'f7be')):
@@ -1492,6 +1715,21 @@ for name, parent in QUAD_VERTICES.items():
     assert 'vfetchLoad(' not in code.split('void main(')[1]
     check_particle_blob(name, (OUT/'nx'/('particle_' + name + '.blob')).read_bytes())
 
+pair = particle_shader((OUT/'hlsl'/(PARTICLE_PROGRAMS[PAIRED_FADE]+'.hlsl')).read_text(), PAIRED_FADE)
+assert pair.index('ddx(r0.xy)') < pair.index('discard;') < pair.index('.SampleGrad(')
+assert pair.count('.SampleGrad(') == 2 and '[earlydepthstencil]' in pair
+assert 'nxOpacity = abs(iColor0.w) * r0.x;' in pair
+check_particle_blob(PAIRED_FADE, (OUT/'nx'/('particle_' + PAIRED_FADE + '.blob')).read_bytes())
+pair = particle_shader((OUT/'hlsl'/(PARTICLE_PROGRAMS[PAIRED_TINT]+'.hlsl')).read_text(), PAIRED_TINT)
+assert pair.count('.SampleGrad(') == 2 and 'nxOpacity = r0.w * abs(iColor0.w);' in pair
+assert 'if (abs(iColor0.w) <= g_AlphaThreshold) discard;' in pair and 'r1.w >= 1.0' not in pair
+check_particle_blob(PAIRED_TINT, (OUT/'nx'/('particle_' + PAIRED_TINT + '.blob')).read_bytes())
+for early, base in EARLY_QUADS.items():
+    raw = (OUT/'hlsl'/(PARTICLE_PROGRAMS[early]+'.hlsl')).read_text()
+    assert particle_shader(raw, early) == particle_shader(raw, base).replace(
+        'void main(', '[earlydepthstencil]\nvoid main(')
+    check_particle_blob(early, (OUT/'nx'/('particle_' + early + '.blob')).read_bytes())
+
 for name, ps in PARTICLE_UNORM.items():
     raw = (OUT/'hlsl'/(ps + '.hlsl')).read_text()
     code = particle_shader(raw, name)
@@ -1504,7 +1742,10 @@ for name, ps in PARTICLE_UNORM.items():
                 'oC0.w = nxFalloff + r0.x;' in code)
         assert 'oC0.xyz = select(abs(r0.yzw) < asfloat(0x00800000), (float3)0.0, nxTint);' in code
     else:
-        assert 'oC0.xyz = mulz(r2.xyz, r1.www) + r0.xyz;' in code
+        fog = code.index('[branch] if (!(abs(r1.w) < asfloat(0x00800000)))')
+        assert code.index('precise float3 nxFog = (float3)0.0;') < fog < code.index('r2.xyz = -r0.xyz + r1.xyz;')
+        assert 'nxFog = select(abs(r2.xyz) < asfloat(0x00800000), (float3)0.0, r2.xyz * r1.www);' in code
+        assert 'oC0.xyz = nxFog + r0.xyz;' in code
         assert 'r0.xyz = select(abs(r0.xyz) < asfloat(0x00800000), (float3)0.0, nxTint);' in code
     check_particle_blob(name, (OUT/'nx'/('particle_' + name + '.blob')).read_bytes())
 
@@ -1572,20 +1813,202 @@ for v in (0x18161e8508c7fb4d, 0x628d7474badf8c87, 0x776907c0bbff3a2c, 0x9373e6b1
                 continue
             raise AssertionError('accepted changed static mesh UV order or stride')
 
-assert len(GEOMETRY) == 18 and len(COLOR_STRIPS) == 2 and len(STATIC_DEPTH) == 2 and len(LIGHT_ALTERNATES) == 4
+assert len(GEOMETRY) == 19 and len(COLOR_STRIPS) == 3 and len(STATIC_DEPTH) == 2 and len(LIGHT_ALTERNATES) == 4
+bounded_gates = 0
 for program in GEOMETRY:
     base = (OUT/'nx'/f"{program[0]:016x}_vs.hlsl").read_text()
     for three, mode in geometry_modes(program):
         path = OUT/'nx'/geometry_name(program, three, mode)
         assert geometry_vertex(base, program, three, mode) == path.with_suffix('.hlsl').read_text()
-        check_geometry(path.with_suffix('.glsl').read_text(), program, mode)
+        check_geometry(path.with_suffix('.glsl').read_text(), program, mode, three)
+        if program in COLOR_STRIPS:
+            expected = int(program == COLOR_STRIPS[0] or mode == VertexMode.FULL)
+            if program == COLOR_STRIPS[2]:
+                expected = 2 * int(mode in (VertexMode.FULL, VertexMode.PAIRED, VertexMode.MIDDLE_COLOR))
+            code = path.with_suffix('.glsl').read_text()
+            assert len(re.findall(r'unpackHalf2x16\(_\d+\)\.y', code)) == expected, path
+        if program[0] == 0x736d6a13f0311afd and not mode.native_uv:
+            expected = 0 if (mode.middle_base or mode).uv_base is not None else 3 if mode == VertexMode.FOG and three else 2
+            code = path.with_suffix('.glsl').read_text()
+            assert len(re.findall(r'unpackHalf2x16\(_\d+\)\.y', code)) == expected, path
         emitted = path.with_suffix('.hlsl').read_text().split('void main(')[1]
+        # BoundedView::inactivePoints uses only dynamic point gates
+        # on these exact vertex programs. Keep all other word-0 users.
+        view = mode.middle_base or mode
+        view = view.uv_base or view
+        if view.view_base is not None and view.view_base.curve:
+            assert program[0] in BOUNDED_VIEWS
+            dynamic = [4096] if three else [512, 1024]
+            code = path.with_suffix('.glsl').read_text()
+            for text, flag in ((emitted, 'g_Booleans(0)'), (code, 'Shared.sc[40].x')):
+                reads = [int(x) for x in re.findall(re.escape(flag) + r' & (\d+)u', text)]
+                assert text.count(flag) == len(reads)
+                assert [x for x in reads if x != 1] == dynamic, (path, reads)
+            bounded_gates += 1
+        if mode.middle_base is not None:
+            parent = mode.middle_base
+            ref = OUT/'nx'/geometry_name(program, three, parent)
+            new = game_cost(path.with_suffix('.dksh').read_bytes())
+            old = game_cost(ref.with_suffix('.dksh').read_bytes())
+            assert all(x <= y for x, y in zip(new, old)), (path, old, new)
+            if mode.native_uv:
+                assert mode.gray_ambient and 'in uint2 packed1 : TEXCOORD1' in emitted
+                assert 'packed1.z' not in emitted and 'nxFetchSwap(packed' not in emitted
+                assert emitted.count('r5.xy = r4.yx;') == 1
+                source = geometry_name(program, three, VertexMode(int(mode) - 4))
+                base_cost = game_cost((OUT/'nx'/(source + '.dksh')).read_bytes())
+                assert all(x <= y for x, y in zip(new, base_cost)), (path, new, base_cost)
+            assert mode.paired == parent.paired and 'nxMiddle' not in emitted and 'nxX =' not in emitted
+            if parent.uv_base is not None:
+                check_fmul_ftz(path.with_suffix('.dksh').read_bytes(), path.name, separate=True)
+                assert emitted.count('rsqrt(nxCameraSq)') == 1
+                if mode.gray_ambient:
+                    assert emitted.count('rsqrt(r0.x)') == 1
+                    assert emitted.count('((r0.x * AmbientLightP2.x) + AmbientLightP1.x).xxx') == 1
+                    assert 'AmbientLightP2.xyz' not in emitted
+                    assert 'vec3(-1.0)' not in path.with_suffix('.glsl').read_text()
+                else:
+                    assert 'rsqrt(select(r0.x > 0.0, r0.x, 1.0))' in emitted
+                    assert 'AmbientLightP2.xyz' in emitted
+                assert emitted.count('and(nxBase > 0.0, r0.x >= asfloat(0x00800000))') == 4
+                assert emitted.count('nxNonzero(r4.xyz, SpeqObjCol.xyz)') == 1
+                code = path.with_suffix('.glsl').read_text()
+                if mode.gray_ambient:
+                    assert len(re.findall(r'Registers\.regs\[_\d+\]\.xyz \* max\(_\d+,0\.0\);', code)) == 4
+                    assert code.count('log2(max(') == (4 if mode.paired else 0)
+                if not (mode.gray_ambient and mode.paired):
+                    assert len(re.findall(r'Registers\.regs\[_\d+\]\.xyz \* \(\(_\d+ > 0\.0\) \?', code)) == 4
+            assert emitted.count('nxD = sqrt(abs(r0.x))') == 1
+            assert emitted.count('nxY = (nxD + -FogNearMiddleFar.y) * FogNMFdist.y;') == 1
+            assert emitted.count('precise float4 nxDelta = asfloat(sc[104]);') == 1
+            assert emitted.count('nxY * nxDelta.xyz + FogMiddleCol.xyz;') == 1
+            assert emitted.count('nxY * nxDelta.w + FogNearMiddleFar.w;') == 1
+            for raw in (base, (OUT/'hlsl'/f'{program[0]:016x}_vs.hlsl').read_text()):
+                original = geometry_vertex(raw, program, three, parent)
+                variant = geometry_vertex(raw, program, three, mode)
+                assert original != variant and 'bool nxMiddle =' in original
+                load = ('asfloat(sc[104])' if 'cbuffer Shared {' in raw else
+                        'vk::RawBufferLoad<float4>(g_PushConstants.SharedConstants + 1664, 0x10)')
+                assert variant.count(f'precise float4 nxDelta = {load};') == 1
+                if mode.light_pair(three):
+                    main = variant.split('void main(')[1]
+                    for slot in range(2):
+                        for field, reads in enumerate((2, 1, 3)):
+                            row = 96 + slot * 3 + field
+                            source = (f'asfloat(sc[{row}])' if 'cbuffer Shared {' in raw else
+                                      f'vk::RawBufferLoad<float4>(g_PushConstants.SharedConstants + {row*16}, 0x10)')
+                            assert main.count(source) == reads
+                    assert not any(f'PointLight{field}({slot})' in main
+                                   for field in ('Pos', 'Col', 'Att') for slot in range(2))
+                assert 'bool nxMiddle =' not in variant
+                assert 'oPos.xy = oPos.xy * g_NdcTransform.xy + g_NdcTransform.zw * oPos.w;' in original
+                assert 'g_NdcTransform' not in variant.split('void main(')[1]
+                assert original.count('VcolMultiple.wxyz') == variant.count('VcolMultiple.wxyz')
+            continue
+        if mode.projected_base is not None:
+            assert program == COLOR_STRIPS[2] and mode.paired == mode.projected_base.paired
+            old = OUT/'nx'/geometry_name(program, False, mode.projected_base)
+            assert improves_game([game_cost(path.with_suffix('.dksh').read_bytes())],
+                                 [game_cost(old.with_suffix('.dksh').read_bytes())])
+            for raw in (base, (OUT/'hlsl'/f'{program[0]:016x}_vs.hlsl').read_text()):
+                reference = geometry_vertex(raw, program, False, mode.projected_base)
+                variant = geometry_vertex(raw, program, False, mode)
+                pattern = r'(?:nxProjectY?|mulz)\((r7\.\w{4}), ((?:WorldViewProj|ShadowMat_WLPB)\(\d\).xyzw)\)'
+                expected, count = re.subn(pattern, r'(\1 * \2)', reference)
+                assert count == (3 if mode.paired else 6) and expected == variant
+                for bad in (raw.replace('ShadowMat_WLPB(3).xyzw', 'ShadowMat_WLPB(2).xyzw'),
+                            raw.replace('r7.yyyy, WorldViewProj(1)', 'r7.zzzz, WorldViewProj(1)'),
+                            raw.replace('r7.xxxx, ShadowMat_WLPB(0)', 'r7.xxxy, ShadowMat_WLPB(0)')):
+                    assert bad != raw
+                    try:
+                        geometry_vertex(bad, program, False, mode)
+                    except (AssertionError, ValueError):
+                        continue
+                    raise AssertionError('accepted an altered static projection')
+            continue
+        if mode.uv_base is not None:
+            ref = OUT/'nx'/geometry_name(program, three, mode.uv_base)
+            assert improves_game([game_cost(path.with_suffix('.dksh').read_bytes())],
+                                 [game_cost(ref.with_suffix('.dksh').read_bytes())])
+            stores = 'oTexCoord1.xy = r5.yx;\n\toTexCoord1.z = 0.0;\n\toTexCoord1.w = 0.0;'
+            for raw in (base, (OUT/'hlsl'/f'{program[0]:016x}_vs.hlsl').read_text()):
+                original = geometry_vertex(raw, program, three, mode.uv_base)
+                variant = geometry_vertex(raw, program, three, mode)
+                uv = 'r1.zw = max(r4.xy, r4.xy);'
+                assert uv in original and uv not in variant
+                assert original.replace(stores, '').replace(uv, 'r1.zw = r4.xy;') == variant
+                source = geometry_vertex(raw, program, three, mode.uv_base.view_base)
+                assert bounded_view(source, program[0]) == original
+                for changed in (source.replace('r1.zw = max(r4.xy,', 'r1.zw = max(r4.yx,'),
+                                source.replace('oTexCoord1.xy = r5.yx;', 'oTexCoord1.xy = r5.xy;')):
+                    assert changed != source
+                    try:
+                        bounded_view(changed, program[0])
+                    except (AssertionError, ValueError):
+                        continue
+                    raise AssertionError('changed output mapping accepted')
+            continue
+        if mode.view_base is not None:
+            assert program[0] in BOUNDED_VIEWS and not program[3] and mode.paired == mode.view_base.paired
+            old = OUT/'nx'/geometry_name(program, three, mode.view_base)
+            assert improves_game([game_cost(path.with_suffix('.dksh').read_bytes())],
+                                 [game_cost(old.with_suffix('.dksh').read_bytes())])
+            for raw in (base, (OUT/'hlsl'/f'{program[0]:016x}_vs.hlsl').read_text()):
+                original = geometry_vertex(raw, program, three, mode.view_base)
+                variant = geometry_vertex(raw, program, three, mode)
+                assert variant.count('rsqrt(select(nxCameraSq > 0.0, nxCameraSq, 1.0))') == 1
+                text = variant.split('void main(')[1]
+                assert text.count(' * WorldViewProj(') == 3 and 'nxProject' not in text
+                assert text.count(' * ShadowMat_LPB(') == (0 if mode.paired else 3)
+                tail = original.split('precise float3 nxProduct1_0')[1]
+                for row, op in enumerate(('nxColor', 'nxShadowY', 'nxColor')):
+                    pattern = rf'{op}\((r[23]\.\w{{3}}), (ShadowMat_LPB\({row}\)\.\w{{3}})\)'
+                    tail, count = re.subn(pattern, r'(\1 * \2)', tail)
+                    assert count == int(not mode.paired)
+                assert variant.split('precise float3 nxProduct1_0')[1] == tail
+                assert variant.split('PointLightPos(0).xyz;')[1].split('nxCameraSq = r0.x;')[0] == \
+                       original.split('PointLightPos(0).xyz;')[1].split('nxCameraSq = r0.x;')[0]
+                for changed in (original.replace('#define CamPos ', '#define Other '),
+                                original.replace('nxProjectY(', 'nxProject('),
+                                original.replace('vectorResult.y = nxCameraSq;', 'vectorResult.y = 0.0;'),
+                                original.replace('r9.w + r9.w', 'r9.w - r9.w')):
+                    try:
+                        bounded_view(changed, program[0])
+                    except (AssertionError, ValueError):
+                        continue
+                    raise AssertionError('changed view math passed the range proof')
+            continue
+        if mode == VertexMode.RIGID:
+            assert program[0] == 0xd7a4920fb48702d3
+            for src, swap in ((base, 'nxFetchSwap'), ((OUT/'hlsl'/f'{program[0]:016x}_vs.hlsl').read_text(), 'memExportSwap32')):
+                full = geometry_vertex(src, program, three).split('void main(')[1]
+                native = geometry_vertex(src, program, three, mode).split('void main(')[1]
+                assert native == re.sub(rf'{swap}\((packed[01]\.\w), [12]u\)', r'\1', full)
+                assert native.count('f16tof32(') == 3 and native.count('nxDecodeNormal(') == 2
+            continue
+        if program[0] == 0xd7a4920fb48702d3 and mode == VertexMode.FULL:
+            assert emitted.count('g_Booleans(0) & 256u') == 1
+            assert emitted.replace('g_Booleans(0) & 256u', '0u') == geometry_vertex(
+                base, program, three, rigid=False).split('void main(')[1]
         if program[0] in MESH_POINTS:
             host = (OUT/'hlsl'/f'{program[0]:016x}_vs.hlsl').read_text()
             preview = geometry_vertex(host, program, three, mode).split('void main(')[1]
             assert 'nxDecodeNormal(memExportSwap32(packed0.w, 2u))' in preview
             for op in ('nxMeshDotZXY(', 'nxPointDirection(', 'nxDot(', 'nxLightVector0 = '):
                 assert preview.count(op) == emitted.count(op)
+            if three and mode.curve:
+                # Static strip bounds can prove lights 2 and 3 out of range.
+                # The smaller variant must differ only in the four gates.
+                for source, high in ((base, emitted), (host, preview)):
+                    low = geometry_vertex(source, program, False, mode).split('void main(')[1]
+                    assert len(low.splitlines()) == len(high.splitlines())
+                    changes = [(a.strip(), b.strip()) for a, b in zip(low.splitlines(), high.splitlines()) if a != b]
+                    assert changes == [
+                        ('if ((g_Booleans(0) & 512u) != 0)', 'if ((512u) != 0)'),
+                        ('if ((g_Booleans(0) & 1024u) != 0)', 'if ((1024u) != 0)'),
+                        ('if ((0u) != 0)', 'if ((2048u) != 0)'),
+                        ('if ((0u) != 0)', 'if ((g_Booleans(0) & 4096u) != 0)'),
+                    ], (program, mode, changes)
         halves = re.findall(r'f16tof32\(uint2\(nxFetchSwap\(packed\d+\.\w, (\du)\)', emitted)
         if program[3]:
             assert 'nxFetchSwap(' not in emitted
@@ -1602,14 +2025,26 @@ for program in GEOMETRY:
                 assert emitted.count('if (p0)') < base.count('if (p0)')
                 assert re.findall(r'if \(p0\)\n\s*\{\n\s*r1\.xyz = mulz\([^\n]+ \+ r1\.xyz;', emitted) == \
                        re.findall(r'if \(p0\)\n\s*\{\n\s*r1\.xyz = mulz\([^\n]+ \+ r1\.xyz;', base)
-            assert not three and mode in (VertexMode.FULL, VertexMode.PAIRED)
+            assert not three and (mode in (VertexMode.FULL, VertexMode.PAIRED) or
+                                  (program == COLOR_STRIPS[2] and mode in (VertexMode.FOG, VertexMode.FOG_FULL)))
             text = path.with_suffix('.hlsl').read_text()
-            word = 'packed0.w' if program == COLOR_STRIPS[0] else 'packed1.x'
+            word = 'packed1.x' if program == COLOR_STRIPS[1] else 'packed0.w'
+            if program == COLOR_STRIPS[2]:
+                assert emitted.count('f16tof32(') == 2 and 'nxDecodeNormal(' not in emitted
+                for lane in 'xy':
+                    assert emitted.count(f'nxFetchSwap(packed1.{lane}, 1u)') == 2
             assert f'uint4({word} >> 8, {word} >> 16, {word} >> 24, {word}) & 0xFF' in emitted
             assert f'nxFetchSwap({word},' not in emitted
-            for b in (1, 4, 512, 1024, 2048, 4096):
+            for b in (1, 4, 8, 512, 1024, 2048, 4096):
                 read = f'g_Booleans(0) & {b}u'
-                assert base.count(read) == text.count(read)
+                if b == 1 and mode.paired:
+                    assert base.count(read) == 2 and text.count(read) == 0
+                    assert 'oTexCoord7.xyzw =' not in emitted
+                    assert 'ShadowMat_WLPB(' not in emitted
+                elif program == COLOR_STRIPS[2] and mode.fog and b in (4, 8):
+                    assert base.count(read) > 0 and text.count(read) == 0
+                else:
+                    assert base.count(read) == text.count(read)
             for bad in (base.replace('0, false).zyxw;', '0, false).wxyz;'),
                         base.replace('0, false).yx;', '0, false).xy;'),
                         base.replace('g_Booleans(0) & 8388608u', 'g_Booleans(0) & 8u')):
@@ -1653,12 +2088,19 @@ for program in GEOMETRY:
                 assert not additions
             bad = path.with_suffix('.glsl').read_text().replace('<< 1u) != 0u)', '<< 1u) > 1u)')
             try:
-                check_geometry(bad, program, mode)
+                check_geometry(bad, program, mode, three)
             except AssertionError:
                 pass
             else:
                 raise AssertionError("accepted altered skin weight branch")
             text = path.with_suffix('.glsl').read_text()
+            # A cache hit publishes the selector only. No palette row
+            # may be read before or after the dynamic fallback branch.
+            branch = re.search(r'(?ms)^    if \(Palette\.boneMeta\.w != 0u\)\n    \{\n'
+                               r'(.*?)^    \}\n    else\n    \{\n(.*?)^    \}', text)
+            assert branch and 'Guest.' in branch[1] and 'gl_VertexID' in branch[1]
+            assert 'Guest.' not in branch[2] and 'Palette.boneRow[' in branch[2]
+            assert text.count('Palette.boneRow[') == branch[2].count('Palette.boneRow[')
             two = program[0] in SECOND_JOINT_RUN
             assert ('Palette.boneMeta.y' in text) == two
             op = '!=' if two else '<'
@@ -1673,7 +2115,7 @@ for program in GEOMETRY:
                             text.replace('255u][2]', '255u][0]')):
                 assert changed != text
                 try:
-                    check_geometry(changed, program, mode)
+                    check_geometry(changed, program, mode, three)
                 except (AssertionError, ValueError):
                     continue
                 raise AssertionError("accepted unsafe skin prefix or changed palette layout")
@@ -1685,12 +2127,60 @@ for program in GEOMETRY:
             else:
                 raise AssertionError("accepted altered joint swizzle")
         if mode == VertexMode.PAIRED:
-            assert paired_vertex(geometry_vertex(base, program, three)) == path.with_suffix('.hlsl').read_text()
-        if mode in (VertexMode.DIRECTIONAL, VertexMode.DIRECTIONAL_FULL) or mode.fog:
+            from shaders import DEAD_PROJECTIONS
+            complete = geometry_vertex(base, program, three)
+            specialized = paired_vertex(complete, program[0])
+            assert specialized == path.with_suffix('.hlsl').read_text()
+            if program[0] in DEAD_PROJECTIONS:
+                untrimmed = paired_vertex(complete).split('void main(')[1]
+                reduced = specialized.split('void main(')[1]
+                matrix = 'ShadowMat_WLPB' if program in COLOR_STRIPS else 'ShadowMat_LPB'
+                assert matrix + '(' in untrimmed and matrix + '(' not in reduced
+                assert reduced == prune_projection(untrimmed, program[0])
+                assert 'oTexCoord7.xyzw =' in complete
+                # A changed source, a late use of any projection lane,
+                # or a different profile must retain the whole block.
+                altered = untrimmed.replace(matrix + '(3)', matrix + '(4)')
+                assert altered != untrimmed and prune_projection(altered, program[0]) == altered
+                assert prune_projection(untrimmed, 0x9373e6b1b65c15fb) == untrimmed
+                for reg, lanes in re.findall(r'(r\d+)\.([xyzw]+) = [^;]*' + matrix, untrimmed):
+                    for lane in lanes:
+                        read = untrimmed + f'\noColor0.x = {reg}.{lane};'
+                        assert prune_projection(read, program[0]) == read
+            else:
+                assert specialized == paired_vertex(complete)
+        if program == COLOR_STRIPS[2] and mode.fog:
+            prior = VertexMode.PAIRED if mode.paired else VertexMode.FULL
+            old = OUT/'nx'/geometry_name(program, False, prior)
+            before = game_cost(old.with_suffix('.dksh').read_bytes())
+            after = game_cost(path.with_suffix('.dksh').read_bytes())
+            assert all(a <= b for a, b in zip(after, before)) and after[2] < before[2], (mode, before, after)
+            for src in (base, (OUT/'hlsl'/f'{program[0]:016x}_vs.hlsl').read_text()):
+                text = geometry_vertex(src, program, False, mode)
+                original = geometry_vertex(src, program, False, prior)
+                gate = 'ps = -abs(r0.x) > 0.0;'
+                assert text.rsplit(gate, 1)[1] == original.rsplit(gate, 1)[1]
+                assert 'r5.xy = max(r2.xy, r2.xy);' in text and 'r0.x = nxLengthSq3(r0.zxy);' in text
+                assert 'r1.wxyz * VcolMultiple.wxyz' in text and 'AmbientLight.w * r1.x' in text
+                body = text.split('void main(')[1]
+                assert 'Scroll0' not in body and 'Scroll1' not in body
+                assert 'nxY * (FogFarCol.xyz + -FogMiddleCol.xyz) + FogMiddleCol.xyz' in text
+                assert 'nxD = sqrt(abs(r0.x))' in text and 'nxProjectY(r7.yyyy, WorldViewProj(1).xyzw)' in text
+                for bad in (src.replace('FogFarCol.xzy', 'FogFarCol.xyz'),
+                            src.replace('Scroll1.xy', 'Scroll1.yx'),
+                            src.replace('VcolMultiple.wxyz', 'VcolMultiple.xyzw'),
+                            src.replace('dotz(r0.zxy, r0.zxy)', 'dotz(r0.xyz, r0.xyz)')):
+                    assert bad != src
+                    try:
+                        geometry_vertex(bad, program, False, mode)
+                    except (AssertionError, ValueError):
+                        continue
+                    raise AssertionError("accepted changed dual UV fog input")
+        elif mode in (VertexMode.DIRECTIONAL, VertexMode.DIRECTIONAL_FULL) or mode.fog:
             # Both fog variants must start at the original TU3 block.
             with patch('shaders.fog_selection', lambda source, vs: source), \
                  patch('shaders.group_mesh_lights', lambda source, vs: source):
-                ref = geometry_vertex(base, program, three, VertexMode.PAIRED if mode.paired else VertexMode.FULL)
+                ref = geometry_vertex(base, program, three, VertexMode.PAIRED if mode.paired else VertexMode.FULL, rigid=False)
             compiled = path.with_suffix('.hlsl').read_text()
             expected = directional_vertex(ref, program[0], mode.fog, mode.curve, mode.points)
             if not mode.fog and program in LIGHT_PROGRAMS:
@@ -1786,9 +2276,16 @@ for program in GEOMETRY:
                 assert compiled.count('precise float nxFarFog =') == 1
                 assert compiled.count('[branch] if (FogNearMiddleFar.y > nxD)') == 1
                 assert 'precise float nxY = (nxD + -FogNearMiddleFar.y) * FogNMFdist.y;' in compiled
-                assert 'nxY * -FogMiddleCol.xyz + FogMiddleCol.xyz' in compiled
+                colored = program[0] in MESH_POINTS and (mode.curve or mode.points == 0)
+                if colored:
+                    assert 'nxY * (FogFarCol.xyz + -FogMiddleCol.xyz) + FogMiddleCol.xyz' in compiled
+                    assert 'select(nxMiddle, nxMid, FogFarCol.xyz)' in compiled
+                    assert compiled.count('FogFarCol.') == 2
+                else:
+                    assert 'nxY * -FogMiddleCol.xyz + FogMiddleCol.xyz' in compiled
+                    assert 'FogFarCol.' not in compiled
                 assert 'nxFarFog = nxY * (-FogNearMiddleFar.w + 1.0) + FogNearMiddleFar.w;' in compiled
-                assert 'FogFarCol.' not in compiled and 'FogMiddleCol.xyz' in compiled
+                assert 'FogMiddleCol.xyz' in compiled
                 for changed in (ref.replace('FogNMFdist.xy', 'FogNMFdist.yx', 1),
                                 ref.replace('#define FogFarCol ', '#define InvalidCol ', 1),
                                 ref.replace('FogNearMiddleFar.xyz >', 'FogNearMiddleFar.xyz >=', 1)):
@@ -1804,8 +2301,16 @@ for program in GEOMETRY:
         except (ValueError, AssertionError):
             continue
         raise AssertionError("accepted changed vertex stream")
-assert sum(len(geometry_modes(p)) for p in GEOMETRY) == 257
-print("257 geometry programs verified with guarded byte indices and integer vertex inputs")
+geometry_count = sum(len(geometry_modes(p)) for p in GEOMETRY)
+assert geometry_count == 303
+print(f"{geometry_count} geometry programs verified with guarded byte indices and integer vertex inputs")
+
+assert bounded_gates == 24, bounded_gates
+for name in ('ea0d6bca49ac35f4', 'f7bec68d4b861b81', '6b73ef334f5b4ae3', '6a0b41f22f54ebfd'):
+    assert 'g_Booleans(0)' not in (OUT/'hlsl'/(name + '_ps.hlsl')).read_text()
+    for pixel in (OUT/'nx').glob('*' + name + '_ps*.glsl'):
+        assert 'Shared.sc[40]' not in pixel.read_text()
+
 
 def expected_outputs(src, expected):
     # Check whole assignments independently of the generator's regex.
@@ -1885,7 +2390,23 @@ for index in range(88, 92):
     except ValueError:
         continue
     raise AssertionError(index)
-for read in ("sc[0]", "sc[39u]", "sc[43]", "sc[87]", "sc[92]", "sc[106]", "sc[109]",
+check_shared_reads(shared + 'x = Shared.sc[104];', 'fog', fetch=False, fog=True)
+full = shared + ''.join(f'x = Shared.sc[{i}];' for i in (96, 97, 98, 99, 100, 101, 104))
+check_shared_reads(full, 'lamps', fetch=False, fog=True, lamps=True)
+for row in (96, 97, 98, 99, 100, 101, 104):
+    for code, enabled in ((full.replace(f'x = Shared.sc[{row}];', ''), True), (full, False)):
+        try:
+            check_shared_reads(code, 'invalid lamp inputs', fetch=False, fog=True, lamps=enabled)
+        except ValueError:
+            continue
+        raise AssertionError(row)
+for fetch, row in ((True, 104), (False, 108), (False, 105), (False, 91)):
+    try:
+        check_shared_reads(shared + f'x = Shared.sc[{row}];', 'invalid fog', fetch=fetch, fog=True)
+    except ValueError:
+        continue
+    raise AssertionError((fetch, row))
+for read in ("sc[104]", "sc[0]", "sc[39u]", "sc[43]", "sc[87]", "sc[92]", "sc[106]", "sc[109]",
              "sc[i]", "sc[88 + i]", "sc [42u]", "other[40]"):
     try:
         check_shared_reads(shared + f"x = Shared.{read};", "invalid")
@@ -2022,7 +2543,11 @@ for bits in INSTANCE_BITS:
     assert variant == (OUT/'nx'/f'instance_{bits:x}_vs.hlsl').read_text()
     path = OUT/'nx'/instance_name(bits, VertexMode.PAIRED)
     paired = instance_vertex(generic, bits, VertexMode.PAIRED)
-    assert paired == variant.replace('oTexCoord7.xyzw = r1.xyzw;', '') == path.with_suffix('.hlsl').read_text()
+    unprojected = variant.replace('oTexCoord7.xyzw = r1.xyzw;', '')
+    assert paired == prune_projection(unprojected, INSTANCE_HASH) == path.with_suffix('.hlsl').read_text()
+    assert 'ShadowMat_WLPB(' not in paired.split('void main(')[1]
+    assert 'ShadowMat_WLPB(' in unprojected.split('void main(')[1]
+    assert prune_projection(unprojected + 'oColor0.x = r1.y;', INSTANCE_HASH) == unprojected + 'oColor0.x = r1.y;'
     assert 'out_var_TEXCOORD7' not in path.with_suffix('.glsl').read_text()
     directional = OUT/'nx'/instance_name(bits, VertexMode.DIRECTIONAL)
     direct = instance_vertex(generic, bits, VertexMode.DIRECTIONAL)
@@ -2077,7 +2602,11 @@ for bits in INSTANCE_BITS:
     assert 'out_var_TEXCOORD7' in full.with_suffix('.glsl').read_text()
     assert 'Shared.sc[92u + ' in full.with_suffix('.glsl').read_text()
     host_shadow = instance_vertex((OUT/'hlsl'/f'{INSTANCE_VS}.hlsl').read_text(), bits, VertexMode.DIRECTIONAL_FULL)
-    for a, b in ((shadow, direct), (host_shadow, host_direct)):
+    with patch('shaders.prune_projection', lambda source, vs: source):
+        reference = instance_vertex(generic, bits, VertexMode.DIRECTIONAL)
+        host_reference = instance_vertex((OUT/'hlsl'/f'{INSTANCE_VS}.hlsl').read_text(), bits, VertexMode.DIRECTIONAL)
+    for a, b, trimmed in ((shadow, reference, direct), (host_shadow, host_reference, host_direct)):
+        assert prune_projection(b, INSTANCE_HASH) == trimmed
         assert a.count('oTexCoord7.xyzw = r1.xyzw;') == 1
         decl, body = b.split('void main(')
         expected = decl + SHADOW_HELPERS + 'void main(' + project_shadow(body, True)
@@ -2137,7 +2666,10 @@ for bits in INSTANCE_BITS:
         assert 'out_var_TEXCOORD7' in file.with_suffix('.glsl').read_text()
         assert 'oTexCoord7.xyzw = r1.xyzw;' in lit
         assert 'oTexCoord7.xyzw = r1.xyzw;' not in dark
-        prefix, body = dark.split('void main(')
+        with patch('shaders.prune_projection', lambda source, vs: source):
+            untrimmed = instance_vertex(generic, bits, mode)
+        assert dark == prune_projection(untrimmed, INSTANCE_HASH)
+        prefix, body = untrimmed.split('void main(')
         assert lit.replace('oTexCoord7.xyzw = r1.xyzw;', '') == (
             prefix + SHADOW_HELPERS + 'void main(' + project_shadow(body, True))
         n = INSTANCE_BITS.index(bits)

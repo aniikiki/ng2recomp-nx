@@ -2,6 +2,7 @@
 #include "frame_event.h"
 #include "native_bank.h"
 #include "native_draw.h"
+#include "register_blocks.h"
 #include "native_math.h"
 
 #include <array>
@@ -22,6 +23,32 @@ static void Put(uint8_t* dst, uint32_t value) {
 }
 
 static void TestDraw() {
+  {
+    uint8_t bytes[DrawStatePacket::maxBytes + 4];
+    std::memset(bytes, 0x6c, sizeof(bytes));
+    auto load = [](unsigned off) -> uint32_t {
+      if (off == 10560) return 7;
+      if (off == 10940) return 0x40000000;
+      if (off == 10368) return 0x7fffffff;
+      if (off == 13168) return 0x8001;
+      return 0;
+    };
+    assert(!DrawStatePacket::write(bytes, 1, ~0ull, load));
+    assert(!DrawStatePacket::write(bytes, (1ull<<57) | (1ull<<37), 1, load));
+    assert(DrawStatePacket::write(bytes, 0x101, 1, [](unsigned off) -> uint32_t {
+      return off == 10560 ? 5 : off == 11844 ? 0x20000 : 0;
+    }) == 8);
+    assert(bytes[3] == 3 && bytes[7] == 5 && bytes[8] == 0x6c);
+    assert(DrawStatePacket::write(bytes, ~0ull, ~0ull, load) == DrawStatePacket::maxBytes);
+    const uint32_t expected[] = {0x2203, 6, 0x2000, 0x7fffffff, 0x2104, 0, 0xc0006100, 0,
+        0xc0006000, 0x15555555, 0xc0012d01, 0x40203, 7, 0xc0012d01, 0x40000, 0x7fffc001,
+        0xc0012d01, 0x40104, 0, 0xc0006000, 0, 0xc0006100, 0, 0x6c6c6c6c};
+    for (unsigned i = 0; i < std::size(expected); ++i) {
+      uint32_t word;
+      std::memcpy(&word, bytes + 4*i, sizeof(word));
+      assert(__builtin_bswap32(word) == expected[i]);
+    }
+  }
   auto check = [](uint32_t bits) {
     unsigned blocks = 0;
     for (unsigned i = 0; i < 32; ++i) {
@@ -86,8 +113,33 @@ static void CheckParticleRows() {
   using R = ParticleRows;
   using C = ColorRegister;
   static_assert(R::material(C::world, C::color) == 1 && R::material(C::world, C::tint) == 2);
-  static_assert(!R::material(C::view, C::color) && !R::material(C::world, 1));
-  static_assert(R::base == 48 && R::stride == 7 && R::capacity == 16);
+  static_assert(R::material(C::view, C::color) == 1 && R::material(C::view, C::tint) == 2 && !R::material(C::world, 1));
+  static_assert(R::base == 48 && R::stride == 7 && R::capacity == 29);
+  {
+    uint32_t matrix[16]{};
+    uint32_t fetch[]{0xffc00000, 0x2};
+    float ndc[] = {1.f,-1.f,0.f,-0.f};
+    uint8_t dst[4096]{};
+    R head{}, row{};
+    head.modulation(matrix,fetch,ndc,0.f,37);
+    for (unsigned i = 0; i < R::capacity; ++i) {
+      matrix[15] = 0x7f800001u + i;
+      fetch[0] += 0x100;
+      row.modulation(matrix,fetch,ndc,0.f,37);
+      assert(head.sameModulation(row));
+      row.storeModulation(dst,i);
+      const auto* bytes = dst + 16*(48+7*i);
+      assert(!std::memcmp(bytes,matrix,64) && !std::memcmp(bytes+64,fetch,8));
+      row.modulation(matrix,fetch,ndc,0.f,38);
+      assert(!head.sameModulation(row));
+      row.modulation(matrix,fetch,ndc,.5f,37);
+      assert(!head.sameModulation(row));
+      ndc[1] = -ndc[1];
+      row.modulation(matrix,fetch,ndc,0.f,37);
+      assert(!head.sameModulation(row));
+      ndc[1] = -ndc[1];
+    }
+  }
   NativeBank bank{};
   std::mt19937 random(0x4187);
   std::array<uint8_t, 4096> actual{}, expected{};
@@ -106,6 +158,16 @@ static void CheckParticleRows() {
     }
     std::memcpy(&expected[at], bank.Words(0x1780 + 320), 16);
     assert(actual == expected);
+    R view;
+    view.capture(bank, true);
+    assert(!std::memcmp(view.rows, vs + 29 * 4, 64));
+    assert(!std::memcmp(view.rows + 24, rows.rows + 24, 16) && rows.matches(view));
+    for (bool cam : {false,true}) for (bool alternate : {false,true}) {
+      auto direct = actual, copy = actual;
+      R::stream(direct.data(), n, bank, cam, alternate);
+      (cam ? view : rows).store(copy.data(), n, alternate);
+      assert(direct == copy);
+    }
     // Every word of the camera and fog constants must break the group.
     for (unsigned i = 0; i < 256 * 4; ++i) {
       auto& word = bank.native[(0x780 - NativeBank::Begin) / 4 + i];
@@ -115,9 +177,23 @@ static void CheckParticleRows() {
       const auto slot = i / 4;
       const bool shared = slot == 16 || (slot >= 43 && slot <= 46);
       assert(rows.matches(next) == !shared);
+      assert(rows.matches(bank) == !shared);
       word ^= 0x80000000u;
     }
   }
+}
+
+static void CheckRejectedParticles() {
+  using C = ColorRegister;
+  for (auto ref : {0u, 1u, 0x00800000u, 0x3c40c0c2u, 0x3f800000u, 0x7f800000u, 0xffffffffu})
+    for (auto a : {0u, 1u, 0x00800000u, ref-1, ref, ref+1, 0x80000000u, 0x7fc00000u}) {
+      const float x = std::bit_cast<float>(a), r = std::bit_cast<float>(ref);
+      const bool certain = !(a >> 31) && (r >= std::numeric_limits<float>::min() && r <= 1) && x <= r;
+      assert(C::failsAlpha(C::tint, 2, a, ref) == certain);
+      assert(C::failsAlpha(C::color, 0, a, ref) == certain);
+      assert(!C::failsAlpha(C::color, 2, a, ref) && !C::failsAlpha(0, 0, a, ref));
+      if (certain) for (unsigned v = 0; v <= 255; ++v) assert(!(x * (v / 255.f) > r));
+    }
 }
 
 static void CheckDeferredParticles() {
@@ -135,6 +211,9 @@ static void CheckDeferredParticles() {
     assert(eligible() == changed);
     assert(ParticleRows::canDefer(bank, C::world, v, C::tint, p) == changed);
     assert(!ParticleRows::canDefer(bank, C::view, v, C::color, p));
+    const uint64_t view[4] = {C::viewMask};
+    assert(ParticleRows::canDefer(bank, C::view, view, C::color, p) ==
+           (start < 64 && ((C::viewMask >> start) & 15)));
     p[0] ^= 1;
     assert(!eligible());
     p[0] ^= 1;
@@ -177,6 +256,20 @@ static void CheckPackedColor() {
 }
 
 static void TestBank() {
+  for (unsigned mask = 1; mask < 16; ++mask) {
+    NativeBank sparse{};
+    uint8_t data[64]{};
+    for (unsigned r = 0; r < 4; ++r)
+      if (mask & (1u << r)) data[16*r + (rng() & 15)] = 128;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    assert(changedRows(vld1q_u8(data), vld1q_u8(data+16),
+        vld1q_u8(data+32), vld1q_u8(data+48)) == mask);
+#endif
+    sparse.Update(0x780 + 60*16, data, mask);
+    assert(sparse.uniformWrites[0][0] == uint64_t(mask) << 60);
+    sparse.Update(0x1780 + 128*16, data, mask);
+    assert(sparse.uniformWrites[1][2] == mask);
+  }
   NativeBank bank;
   uint8_t block[65]{};
   for (uint32_t off = bank.Begin; off < bank.End; off += 64) {
@@ -247,6 +340,24 @@ static void TestBank() {
     mask[i / 64] ^= uint64_t{1} << (i & 63);
     checkCopy(mask, 256, 0x780);
   }
+  // Check every combination of optional mesh rows, then perturb one bit
+  // in each possible position. The reference above also checks all holes.
+  auto checkMesh = [&](uint64_t first, uint64_t second, uint64_t third) {
+    uint64_t mask[4]{first, second, third, 0};
+    for (unsigned n : {63u, 64u, 87u, 127u, 150u, 151u, 255u, 256u})
+      checkCopy(mask, n, 0x780);
+    checkCopy(mask, 224, 0x1780);
+    for (unsigned i = 0; i < 256; ++i) {
+      const uint64_t bit = uint64_t{1} << (i & 63);
+      mask[i / 64] ^= bit;
+      checkCopy(mask, 256, 0x780);
+      mask[i / 64] ^= bit;
+    }
+  };
+  for (unsigned extra = 0; extra < 8; ++extra)
+    checkMesh(0x780001e10f70ull, 0xfff00017fb0ull | ((extra & 1) << 3) | ((extra & 6) << 16), 0x400000);
+  checkMesh(0x1f80001e10f0full, 0x10014, 0);
+  checkMesh(0x1f80001e10f0full, 0x30014, 0);
   for (unsigned trial = 0; trial < 2000; ++trial) {
     uint64_t mask[4];
     for (auto& m : mask) m = trial == 0 ? ~0ull : trial == 1 ? 0 : (uint64_t(rng()) << 32) | rng();
@@ -291,6 +402,17 @@ static void TestPose() {
       assert(InBounds(box, sphere) == (v >= -3 && v <= 3));
     }
   }
+  // Zero-length segments have produced opposite-signed NaNs in the
+  // multiply and add operands. Check the exact payload, in both orders.
+  for (const auto first : {0xffc00000u, 0x7fc01234u}) {
+    auto a = vreinterpretq_f32_u32(vdupq_n_u32(first));
+    auto b = float32x4_t{0.f,-0.f,-0.f,1.f};
+    auto c = vreinterpretq_f32_u32(vdupq_n_u32(first ^ 0x80000000u));
+    auto result = vreinterpretq_u32_f32(OrderedVmxBlend(a,b,c));
+    assert(vmaxvq_u32(result) == first && vminvq_u32(result) == first);
+    result = vreinterpretq_u32_f32(OrderedVmxBlend(a,c,b));
+    assert(vmaxvq_u32(result) == first && vminvq_u32(result) == first);
+  }
   auto number = [] { return std::uniform_real_distribution<float>(-10, 10)(rng); };
   for (unsigned i = 0; i < 10000; ++i) {
     float a[16], b[16], c[4], result[4];
@@ -298,6 +420,8 @@ static void TestPose() {
     for (auto& v : b) v = number();
     for (auto& v : c) v = number();
     vst1q_f32(result, Blend(vld1q_f32(a), vld1q_f32(b), vld1q_f32(c)));
+    const auto ordered = OrderedVmxBlend(vld1q_f32(a), vld1q_f32(b), vld1q_f32(c));
+    assert(!std::memcmp(&ordered, result, 16));
     for (unsigned j = 0; j < 4; ++j) assert(result[j] == a[j] * b[j] + c[j]);
     auto mul = [&](int j) { return vmulq_f32(vld1q_f32(a + j), vld1q_f32(b + j)); };
     vst1q_f32(result, DotRows(mul(0), mul(4), mul(8), mul(12)));
@@ -349,9 +473,54 @@ static void TestHandoff() {
   render.join();
 }
 
+static void CheckPredicates() {
+  static_assert(NativeBank::Predicates::coloredFog == 11);
+  NativeBank bank;
+  uint8_t block[64]{};
+  for (unsigned r = 0; r < 480; r += 4) {
+    for (unsigned id = 0; id < 32; ++id) {
+      if (id >= 16)
+        assert(NativeBank::Predicates::projection((id-16)/4, id & 2, id & 1) == id);
+      bool hit;
+      const bool original = id & 1;
+      bank.predicates.known = 0;
+      assert(bank.predicates.get(id, [=]{ return original; }, hit) == original && !hit);
+      bank.Update(0x780 + r * 16, block);
+      bank.Uploaded(r / 256);
+      const auto touches = [=](unsigned row) { return row >= r && row < r + 4; };
+      const bool dirty = id >= 16 ?
+          (touches(21) || (id >= 20 && touches(4)) || (id & 2 && touches(69)) ||
+           (id & 1 && (touches(8) || touches(150)))) :
+          id < 8 || id >= 12 ?
+          ((id < 8 && id & 4 && touches(32)) || (id & 1 && touches(67)) || (r <= 78 && r + 4 > 71)) :
+          id == 11 ? (touches(43) || touches(44)) :
+          touches(257) || (id != 8 && (touches(264) || touches(266) || touches(268)));
+      assert(bank.predicates.get(id, [=]{ return !original; }, hit) == (original ^ dirty) && hit != dirty);
+    }
+  }
+  struct Checks { bool quadratic, bounded; };
+  for (unsigned mask = 1; mask < 16; ++mask) {
+    for (unsigned r = 0; r < 480; r += 4) {
+      bool hit;
+      auto first = [] { return Checks{true, false}; };
+      auto second = [] { return Checks{false, true}; };
+      bank.predicates.meshLights(mask ^ 1, first, hit);
+      bank.predicates.meshLights(mask, first, hit);
+      assert(!hit);
+      bank.Update(0x780 + r * 16, block);
+      auto checks = bank.predicates.meshLights(mask, second, hit);
+      assert(hit == (r < 96 || r >= 108));
+      assert(checks.quadratic == hit && checks.bounded != hit);
+    }
+  }
+  std::puts("3840 projection, light, fog and material cases and 1800 point masks passed");
+}
+
 int main() {
+  CheckPredicates();
   TestDraw();
   CheckPackedColor();
+  CheckRejectedParticles();
   CheckDeferredParticles();
   CheckParticleRange();
   CheckParticleRows();

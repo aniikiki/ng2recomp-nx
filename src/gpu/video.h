@@ -32,6 +32,10 @@ void MarkFrameStart();
 // Called once at Pass 0 entry of each 60 Hz logic frame to advance g_logicFrameCount
 // in lockstep with draw records across 60 FPS, Fixed 120, and VFR modes.
 void OnLogicFrameBegin();
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+// Ordinary 60 Hz frames already advance the logic counter at Swap.
+void BeginTextureChecks();
+#endif
 
 // A full-screen movie's frame (Y, U, V planes, 4:2:0), shown instead of the
 // game's picture while frames keep coming.
@@ -61,6 +65,7 @@ void OnResolve(uint32_t device, uint32_t flags, uint32_t sourceRect, uint32_t de
 void OnTextureUnlock(uint32_t address);
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
 void OnTextureRelocated(uint32_t object);
+void OnVertexRelocated(uint32_t object, uint32_t allocation, uint32_t load);
 #endif
 void OnSwap(uint32_t device, uint32_t frontBuffer, bool keepAlive);
 // Whether a frame is presented before the D3D library's Swap (Input Latency Low, Lowest) or after it.

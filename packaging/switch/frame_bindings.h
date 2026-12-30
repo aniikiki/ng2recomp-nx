@@ -1,5 +1,7 @@
 #pragma once
 
+#include "draw_words.h"
+
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -8,6 +10,31 @@
 #include <vector>
 
 namespace ng2::nx {
+
+// The surface map owns these slots. Its node addresses survive rehash,
+// and a resolve may exchange the image inside a slot. Never cache the
+// image itself. Invalidate the hints before erasing any map nodes.
+template<class Owner>
+class SurfaceBindings {
+  struct Hint { uint64_t tag; Owner* owner; };
+  std::array<Hint, 512> hints_{};
+  static constexpr unsigned index(uint64_t tag) {
+    const uint32_t base = (tag >> 32) & 4095;
+    return ((base * 2654435761u) >> 24) | ((tag & 4) << 6);
+  }
+
+ public:
+  // Only bits 3..31 of dims encode the width and height.
+  static constexpr uint64_t key(uint32_t info, uint32_t dims, uint32_t msaa, bool depth) {
+    return (uint64_t(info) << 32) | (dims & ~7u) | (msaa & 3u) | (depth ? 4u : 0u);
+  }
+  Owner* find(uint64_t tag) const {
+    const auto& h = hints_[index(tag)];
+    return h.tag == tag ? h.owner : nullptr;
+  }
+  void remember(uint64_t tag, Owner& owner) { hints_[index(tag)] = {tag, &owner}; }
+  void invalidate() { hints_.fill({}); }
+};
 
 // Direct lookup for guest shader objects. The map still owns the objects.
 // RunCreateShader replaces a matching slot while holding the draw mutex.
@@ -195,13 +222,86 @@ struct SharedUpload {
 
 // Plume reads texture and sampler words on the CPU. Keep these snapshots
 // stable until the frame is retired, independent of the GPU upload.
-class BindingWords {
+template<bool Packed>
+class MaterialWords {
  public:
-  static constexpr uint32_t bytes = (4 * 32 + 32) * sizeof(uint32_t);
+  static constexpr uint32_t bytes = Packed ? DrawWords::bytes : (4 * 32 + 32) * sizeof(uint32_t);
 
   const uint8_t* capture(const void* shared) {
-    if (last_ && !std::memcmp(last_, shared, bytes)) return last_;
+    if (last_ && same(last_, shared)) return last_;
     return last_ = store(shared);
+  }
+
+  // Hash only for placement. Reuse requires exact equality of both
+  // variable planes in compact mode or all five in the full layout.
+  template<class Shared>
+  const uint8_t* captureMaterial(const Shared& shared) {
+    // Stream runs of unique materials, retaining adjacent reuse.
+    if (misses_ >= 64) return capture(&shared);
+    const auto* t = shared.textureIndices[0];
+    auto& words = materials_[(t[0] ^ (t[1] << 2)) & 127u];
+    if (words && same(words, &shared)) {
+      misses_ = 0;
+      return words;
+    }
+    ++misses_;
+    return words = store(&shared);
+  }
+
+  void reset() {
+    used_ = 0;
+    last_ = nullptr;
+    misses_ = 0;
+    materials_.fill(nullptr);
+  }
+
+ protected:
+  uint8_t* store(const void* shared) {
+    const auto index = used_ / perBlock;
+    if (index == blocks_.size()) blocks_.push_back(std::make_unique_for_overwrite<Block>());
+    auto* dst = blocks_[index]->words[used_++ % perBlock];
+    if constexpr (Packed) {
+      std::memcpy(dst, shared, DrawWords::stride);
+      std::memcpy(dst + DrawWords::stride, static_cast<const uint8_t*>(shared) + 512, DrawWords::stride);
+    } else {
+      std::memcpy(dst, shared, bytes);
+    }
+    return dst;
+  }
+
+ private:
+  static bool same(const uint8_t* prior, const void* shared) {
+    if constexpr (Packed) {
+      return !std::memcmp(prior, shared, DrawWords::stride) &&
+             !std::memcmp(prior + DrawWords::stride, static_cast<const uint8_t*>(shared) + 512, DrawWords::stride);
+    }
+    return !std::memcmp(prior, shared, bytes);
+  }
+  static constexpr uint32_t perBlock = 64;
+  struct alignas(64) Block {
+    uint8_t words[perBlock][bytes];
+  };
+  uint32_t misses_ = 0;
+  std::array<const uint8_t*, 128> materials_{};
+  std::vector<std::unique_ptr<Block>> blocks_;
+  const uint8_t* last_ = nullptr;
+  uint32_t used_ = 0;
+};
+
+class BindingWords : public MaterialWords<false> {
+ public:
+  // Both inputs are immutable allocations from this frame's directory.
+  // The order is significant: particles select slot zero or one in
+  // submission order. A collision can only evict a lookup, not its data.
+  const uint8_t* capturePair(const uint8_t* first, const uint8_t* second) {
+    const auto key = (uintptr_t(first) >> 7) ^ (uintptr_t(second) >> 7) * 17u;
+    auto& e = pairs_[key & (pairs_.size() - 1)];
+    if (e.first == first && e.second == second) return e.words;
+    auto* words = store(first);
+    for (unsigned offset : {0u, 512u})
+      std::memcpy(words + offset + 4, second + offset, 4);
+    e = {first, second, words};
+    return words;
   }
 
   // DrawScratch restores every inactive slot to fixed defaults. When
@@ -210,8 +310,9 @@ class BindingWords {
   // contents or a descriptor set. Collisions allocate another snapshot.
   template<class Shared>
   const uint8_t* captureDraw(const Shared& shared, uint32_t slots) {
-    if (slots != 1 || shared.textureIndices[0][0] != shared.textureIndices[3][0])
-      return capture(&shared);
+    if (slots != 1 || shared.textureIndices[0][0] != shared.textureIndices[3][0]) {
+      return captureMaterial(shared);
+    }
     const uint32_t texture = shared.textureIndices[0][0];
     const uint32_t sampler = shared.samplerIndices[0];
     auto& entry = singles_[(texture ^ (sampler * 17u)) & (singles_.size() - 1)];
@@ -221,47 +322,41 @@ class BindingWords {
   }
 
   void reset() {
-    used_ = 0;
-    last_ = nullptr;
+    MaterialWords::reset();
     singles_.fill({});
+    pairs_.fill({});
   }
 
  private:
-  static constexpr uint32_t perBlock = 64;
-  struct alignas(64) Block {
-    uint8_t words[perBlock][bytes];
-  };
-  const uint8_t* store(const void* shared) {
-    const auto index = used_ / perBlock;
-    if (index == blocks_.size()) blocks_.push_back(std::make_unique_for_overwrite<Block>());
-    auto* dst = blocks_[index]->words[used_++ % perBlock];
-    std::memcpy(dst, shared, bytes);
-    return dst;
-  }
-
   struct Single {
     uint32_t texture, sampler;
     const uint8_t* words;
   };
+  struct Pair { const uint8_t *first, *second, *words; };
+  std::array<Pair, 64> pairs_{};
   std::array<Single, 128> singles_{};
-  std::vector<std::unique_ptr<Block>> blocks_;
-  const uint8_t* last_ = nullptr;
-  uint32_t used_ = 0;
 };
 
 // One worker owns the table. Group fetches by physical page so a resolve
 // can forget every view of an address without a second hash table. Links
 // and the 32 recent slots are one-based indices, stable across growth.
+template<class Texture = void>
 class FrameBindings {
  public:
-  struct Entry {
+  struct alignas(64) Entry {
     uint32_t words[6];
     uint32_t base, next;
     uint32_t descriptor = 0;
     bool valid = false;
     bool smooth = false;
+    bool resident = false;
+    uint32_t epoch = 0;
     int32_t bias = 0, aniso = 0;
     uint32_t sampler = UINT32_MAX;
+    // The owning map never erases a node during rendering. Reuse only
+    // its identity on an exact fetch. Neither a descriptor nor a layout
+    // is implied by this pointer after a resolve, unlock or frame change.
+    Texture* node = nullptr;
 
     bool matches(const void* fetch, uint32_t address) const {
       return base == address && !std::memcmp(words, fetch, sizeof(words));
@@ -275,25 +370,37 @@ class FrameBindings {
     if (frame != frame_ || unlock != unlock_) {
       frame_ = frame;
       unlock_ = unlock;
-      recent_.fill(0);
-      heads_.fill(0);
-      entries_.clear();
+      // Immutable sampler objects outlive a frame. Image descriptors
+      // never do. Bound catalogue growth even across level transitions.
+      if (++epoch_ == 0 || entries_.size() > 4096) {
+        epoch_ = 1;
+        recent_.fill({});
+        heads_.fill(0);
+        entries_.clear();
+      }
     }
     auto& recent = recent_[slot];
-    if (recent && entries_[recent - 1].matches(fetch, base)) return entries_[recent - 1];
+    // A slot alternates between many materials. Test the address here
+    // before touching the previous material's cache line. The catalogue
+    // never replaces a key in place. Still compare all six fetch words.
+    if (recent.base == base && recent.id &&
+        !std::memcmp(entries_[recent.id - 1].words, fetch, sizeof(Entry::words)))
+      return current(entries_[recent.id - 1]);
     auto& head = heads_[bucket(base)];
     for (uint32_t id = head; id; id = entries_[id - 1].next) {
       auto& entry = entries_[id - 1];
       if (entry.matches(fetch, base)) {
-        recent = id;
-        return entry;
+        recent = {id, base};
+        return current(entry);
       }
     }
     auto& entry = entries_.emplace_back();
     std::memcpy(entry.words, fetch, sizeof(entry.words));
     entry.base = base;
     entry.next = head;
-    head = recent = uint32_t(entries_.size());
+    entry.epoch = epoch_;
+    head = uint32_t(entries_.size());
+    recent = {head, base};
     return entry;
   }
 
@@ -305,11 +412,22 @@ class FrameBindings {
   }
 
  private:
-  static constexpr uint32_t bucket(uint32_t base) {
-    return ((base >> 12) * 0x9e3779b9u) >> 22;
+  Entry& current(Entry& e) const {
+    if (e.epoch != epoch_) {
+      e.epoch = epoch_;
+      e.valid = false;
+      if (!e.resident) e.sampler = UINT32_MAX;
+    }
+    return e;
   }
-  std::array<uint32_t, 1024> heads_{};
-  std::array<uint32_t, 32> recent_{};
+  uint32_t epoch_ = 0;
+  static constexpr uint32_t bucket(uint32_t base) {
+    // Fold high page bits so allocations 16 MiB apart do not all alias.
+    return ((base >> 12) ^ (base >> 24)) & 4095u;
+  }
+  struct Recent { uint32_t id, base; };
+  std::array<uint32_t, 4096> heads_{};
+  std::array<Recent, 32> recent_{};
   std::vector<Entry> entries_;
   uint64_t frame_ = ~0ull, unlock_ = ~0ull;
 };

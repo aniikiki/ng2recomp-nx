@@ -11,6 +11,72 @@ namespace ng2::nx {
 
 enum class Scene { Other, Menu, Cutscene, Gameplay, Mixed };
 
+// TU3's pad edges are post-rebind. A sequence is evidence of intent
+// only. Observe the landing separately, relative to the launch height.
+struct CombatEvents {
+  struct Edge { uint64_t tick; uint32_t button; float y; };
+  struct Result {
+    unsigned spend = 0;
+    bool candidate = false, fall = false;
+    uint64_t finish = 0;
+    float peak = 0, previousY = 0;
+  };
+  Edge history[8]{};
+  uint32_t head = 0;
+  uint16_t stage = 0, limit = 0, energy = 0;
+  uint64_t tick = 0, finish = 0;
+  float launch = 0, peak = 0, y = 0;
+
+  Result observe(uint64_t now, uint16_t area, uint16_t maxEnergy, uint16_t current,
+                 uint32_t pressed, float height) {
+    Result out{};
+    if (!area || area == 0xffff || !(height > -100000 && height < 100000)) {
+      *this = {};
+      return out;
+    }
+    if (stage != area || now < tick || now - tick > 1) {
+      *this = {};
+      stage = area;
+      y = height;
+    }
+    if (maxEnergy && maxEnergy <= 0x2000 && maxEnergy == limit && energy <= limit &&
+        energy > current && (energy - current) % 200 == 0)
+      out.spend = energy - current;
+    limit = maxEnergy;
+    energy = current;
+    tick = now;
+    if (uint32_t edge = pressed & 0xf0u) {
+      history[head++ % 8] = {now, edge, height};
+      if (edge == 0x80 && head >= 8) {
+        constexpr uint32_t combo[] = {0x40,0x80,0x40,0x40,0x40,0x40,0x40,0x80};
+        const auto& first = history[head % 8];
+        bool match = now - first.tick <= 180;
+        for (unsigned i = 0; i < 8; ++i)
+          match &= history[(head+i) % 8].button == combo[i];
+        if (match) {
+          finish = now;
+          launch = first.y;
+          peak = height;
+        }
+      }
+    }
+    if (finish && now - finish > 150) finish = 0;
+    out.previousY = y;
+    out.fall = y - height >= 1.5f;
+    if (finish) {
+      peak = std::max(peak, height);
+      if (peak - launch >= 2.5f && height <= launch + .5f && y > launch + .5f) {
+        out.candidate = true;
+        out.finish = finish;
+        out.peak = peak;
+        finish = 0;
+      }
+    }
+    y = height;
+    return out;
+  }
+};
+
 // Host elapsed times. The draw scopes include sync, texture and pipeline work.
 // Passed along the render queue with the swap that collected these counters.
 struct FrameDetails {

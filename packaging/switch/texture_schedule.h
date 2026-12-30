@@ -4,6 +4,26 @@
 #include <cstdint>
 
 namespace ng2::nx {
+// The TU3 chapter card exposes the HUD for four input updates between
+// closing the menu and starting event 3. Keep the already prepared images
+// across that transition. This affects only resource lifetime, never input,
+// the streaming flag or the cutscene and gameplay clocks.
+struct ChapterHud {
+  uint32_t load = 0;
+  unsigned updates = 0;
+  bool release(uint32_t generation, bool playing, bool chapterStart, uint16_t event) {
+    if (generation != load || !playing) {
+      load = generation;
+      updates = 0;
+    }
+    return playing && (!chapterStart || event != 0xffff || ++updates > 4);
+  }
+};
+
+// Stage table entries 58..108 are the mission scenarios. Only recognised
+// pack layouts are queued and live contents are always checked at first use.
+constexpr bool MissionLoad(uint32_t scenario) { return scenario >= 58 && scenario <= 108; }
+
 // TU3 packs are arrays of 52-byte objects. Identify a few high-use arrays by
 // their first texture shapes and relative page offsets, never guest pointers.
 // A match only schedules speculative work. The real draw still has to match
@@ -14,6 +34,73 @@ struct PackTexture {
 };
 
 enum class TexturePhase { Opening, Exterior, Interior, Late, MissionEnemy };
+
+// Room streaming is independent of the loading profiles below. Spend
+// spare draw-worker time only on small packs. Timings never determine
+// which image the real draw sees.
+struct StreamBudget {
+  static constexpr unsigned capacity = 512, images = 48, bytes = 3u << 20;
+  static constexpr unsigned maxNs = 250'000, cooldown = 60;
+  static constexpr unsigned perSwap = 128u << 10, age = 180;
+  static constexpr unsigned probes = 6, holdFrames = 1800;
+  static constexpr bool retain(unsigned count, uint64_t size) {
+    return count && count <= 64 && size <= (6u << 20);
+  }
+  static constexpr bool candidate(uint32_t format, uint32_t width, uint32_t height) {
+    if (format < 18 || format > 20 || width > 4096 || height > 4096) return false;
+    const unsigned size = ((width+3)/4) * ((height+3)/4) * (format == 18 ? 8u : 16u);
+    return size >= 8192 && size <= perSwap;
+  }
+  static constexpr bool spare(int64_t start, int64_t end, bool readback) {
+    return !readback && start > 0 && end >= start && end-start < 11'000'000;
+  }
+  static constexpr bool fits(uint64_t size, uint64_t ready, unsigned count) {
+    return size && size <= perSwap && ready <= bytes-size && count < images;
+  }
+};
+
+// Track base-level page boundaries of confirmed loads, never mip aliases.
+// A large, cold pack can otherwise consume the entire CPU staging budget.
+// Proximity is only a scheduling hint. It never authorizes a cache hit.
+class TextureNeighborhood {
+  static constexpr uint32_t pages = (512u << 20) >> 12, radius = 8;
+  using Marks = std::array<uint64_t, pages/64>;
+  Marks starts{}, ends{};
+  uint32_t serial = 0;
+  bool known = false;
+
+  static bool valid(uint32_t base, uint64_t bytes) {
+    return bytes && !(base & 4095) && base < (pages << 12) && bytes <= (pages << 12) - base;
+  }
+  static void mark(Marks& map, unsigned page) {
+    map[page >> 6] |= uint64_t{1} << (page & 63);
+  }
+  static bool has(const Marks& map, unsigned page) {
+    return page < pages && (map[page >> 6] & (uint64_t{1} << (page & 63)));
+  }
+
+ public:
+  void note(uint32_t load, uint32_t base, uint64_t bytes) {
+    if (!valid(base, bytes)) return;
+    if (serial != (load >> 1)) {
+      starts.fill(0);
+      ends.fill(0);
+      serial = load >> 1;
+    }
+    known = true;
+    const uint32_t first = base >> 12, end = first + ((bytes + 4095) >> 12);
+    for (unsigned i = 0; i <= radius; ++i) {
+      if (first >= i) mark(starts, first-i);
+      if (end+i < pages) mark(ends, end+i);
+    }
+  }
+  bool active(uint32_t load) const { return known && serial == (load >> 1); }
+  bool near(uint32_t load, uint32_t base, uint64_t bytes) const {
+    if (!active(load) || !valid(base, bytes)) return false;
+    const uint32_t first = base >> 12, end = first + ((bytes + 4095) >> 12);
+    return has(ends, first) || has(starts, end);
+  }
+};
 
 // One TU3 enemy can reach its first draw at swap 24 or around swap 51.
 // Reserve only part of the existing mission cache for that later use.
@@ -168,17 +255,35 @@ inline bool MissionOpeningTexture(const std::array<PackTexture, kPackProbe>& h, 
   }
 }
 
+// The opening scenery and the shared effect array both begin with small
+// BC3 images. Buffer only the distinguishing prefix. Never schedule the
+// 424-entry effect array just because the first three images matched.
+constexpr uint32_t kSceneryPrefix = 24;
+template<typename Fetch>
+bool MissionScenery(const std::array<Fetch, kSceneryPrefix>& first) {
+  auto shape = [&](unsigned i) {
+    const auto& f = first[i];
+    return PackTexture{uint32_t(f.format), f.size_2d.width + 1u, f.size_2d.height + 1u,
+                       uint32_t(f.base_address) - first[0].base_address};
+  };
+  if (shape(21) != PackTexture{18,1024,512,84} || shape(22) != PackTexture{18,512,512,148} ||
+      shape(23) != PackTexture{18,512,1024,196}) return false;
+  for (unsigned i = 0; i < 21; ++i)
+    if (shape(i) != PackTexture{20,128,128,i * 4}) return false;
+  return true;
+}
+
 template <typename Fetch>
 class TextureSchedule {
   uint32_t next_ = 0, count_ = 0;
   PackPlan plan_;
-  bool mission_ = false;
-  std::array<Fetch, kPackProbe> first_{};
+  uint32_t mission_ = 0;
+  std::array<Fetch, kSceneryPrefix> first_{};
   std::array<PackTexture, kPackProbe> head_{};
 
  public:
   template <typename Queue>
-  void Observe(uint32_t object, const Fetch& f, Queue queue, bool mission = false) {
+  void Observe(uint32_t object, const Fetch& f, Queue queue, uint32_t mission = 0) {
     if (object != next_ || mission_ != mission) {
       mission_ = mission;
       count_ = 0;
@@ -186,13 +291,27 @@ class TextureSchedule {
     }
     next_ = object + 52;
     const uint32_t i = count_++;
+    // Keep the two established wave profiles. In other stages, identical
+    // enemy packs can first appear far past the 24/56-swap retention window.
+    const bool waves = mission == 61 || mission == 62;
     if (mission && !plan_.length && i >= 3) {
+      if (!waves) {
+        if (i < first_.size()) {
+          first_[i] = f;
+          if (i + 1 == first_.size() && MissionScenery(first_)) {
+            plan_ = {42};
+            for (const auto& image : first_) queue(image, plan_.phase);
+          }
+        }
+        return;
+      }
       const PackTexture t{uint32_t(f.format), f.size_2d.width + 1u, f.size_2d.height + 1u,
                           uint32_t(f.base_address) - first_[0].base_address};
       if (MissionOpeningTexture(head_, i, t)) queue(f, TexturePhase::Opening);
       return;
     }
     if (plan_.length) {
+      if (mission && plan_.length == 42 && i == 39) return;
       // Skip the long unused runs in the arena array. Any texture
       // requested by another camera or costume still loads on demand.
       if (mission && plan_.length == 203 &&
@@ -214,6 +333,12 @@ class TextureSchedule {
       head_[i] = {uint32_t(f.format), f.size_2d.width + 1u, f.size_2d.height + 1u,
                   uint32_t(f.base_address) - first_[0].base_address};
       plan_ = mission ? IdentifyMissionPack(head_, count_) : IdentifyPack(head_, count_);
+      if (mission && !waves) {
+        // The common costume, weapon and accessory arrays are first-use
+        // resources. Leave the last costume variant and later waves cold.
+        if (plan_.length == 24) plan_.length = 23;
+        else if (plan_.length != 10 && plan_.length != 7) plan_ = {};
+      }
       if (plan_.length)
         for (uint32_t n = 0; n < count_; ++n) queue(first_[n], plan_.phase);
     }

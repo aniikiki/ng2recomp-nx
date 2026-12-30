@@ -9,80 +9,34 @@
 #endif
 
 namespace ng2::nx {
-// Single writer on the draw worker. The CPU copy is the original byte
-// stream. The GPU receives the swapped indices once, in a separate buffer.
-// Pages referenced by pending draws may only grow, never be overwritten.
-class IndexCache {
+// Independent arenas can share the frame-slot pinning protocol without
+// evicting one another's input snapshots.
+template<unsigned Pages>
+class IndexPages {
  public:
   static constexpr uint32_t pageBytes = 256 * 1024;
-  static constexpr uint32_t pages = 8;
+  static constexpr uint32_t pages = Pages;
   static constexpr uint32_t capacity = pages * pageBytes;
   static constexpr uint32_t minBytes = 1024;
   static constexpr uint32_t maxBytes = 64 * 1024;
   static constexpr uint32_t miss = capacity;
-
-  // Save the largest vertex referenced by a 16-bit strip at conversion
-  // time. Restart markers remain in the GPU copy and never fetch a vertex.
-  // A cache hit has already compared every byte against this exact copy.
-  static constexpr uint16_t unavailable = 0xffff;
-  static uint16_t convertStrip(uint8_t* out, const uint8_t* in, uint32_t count) {
-    if (!count) return unavailable;
-    uint16_t high = 0;
-#if defined(__aarch64__) && defined(__ARM_NEON)
-    auto maxima = vdupq_n_u16(0);
-    while (count >= 8) {
-      const auto v = vrev16q_u8(vld1q_u8(in));
-      vst1q_u8(out, v);
-      const auto ids = vreinterpretq_u16_u8(v);
-      maxima = vmaxq_u16(maxima, vbicq_u16(ids, vceqq_u16(ids, vdupq_n_u16(unavailable))));
-      count -= 8;
-      in += 16;
-      out += 16;
-    }
-    high = vmaxvq_u16(maxima);
-#endif
-    for (; count; --count, in += 2, out += 2) {
-      uint16_t value;
-      std::memcpy(&value, in, 2);
-      value = __builtin_bswap16(value);
-      std::memcpy(out, &value, 2);
-      if (value != unavailable && value > high) high = value;
-    }
-    return high;
-  }
-
-  struct Result {
-    uint32_t offset = miss;
-    bool reused = false;
-    uint16_t maximum = unavailable;
-  };
 
   // Only after the slot's GPU fence has completed.
   void retire(uint32_t slot) {
     for (auto& page : pool_) page.slots &= ~(1u << slot);
   }
 
-  Result store(uint32_t slot, uint32_t address, const uint8_t* data, uint32_t size,
-               uint8_t* shadow, uint8_t* mapped) {
-    if (size < minBytes || size > maxBytes || (size & 1) || slot >= 3) return {};
-    auto& ways = directory_[(address * 0x9e3779b1u) >> 23];
-    Entry* replace = nullptr;
-    for (auto& e : ways) {
-      auto& page = pool_[e.offset / pageBytes];
-      if (e.generation != page.generation || !e.size) {
-        replace = &e;
-      } else if (e.address == address && e.size == size) {
-        // No frame-based freshness guesses. Even a single changed byte
-        // invalidates a hit. The old entry can still be in use by the GPU.
-        if (std::memcmp(data, shadow + e.offset, size) != 0) {
-          e.size = 0;
-          return {};
-        }
-        page.slots |= 1u << slot;
-        return {e.offset, true, e.maximum};
-      }
-    }
-    if (!replace) return {};
+  uint64_t generation(unsigned offset) const { return pool_[offset / pageBytes].generation; }
+
+  // Derived strips live in the same append-only pages. A page may be
+  // reused only after the last command referencing either view retires.
+  bool pin(unsigned slot, uint32_t offset, uint64_t expected) {
+    if (offset >= capacity || slot >= 3 || generation(offset) != expected) return false;
+    pool_[offset / pageBytes].slots |= 1u << slot;
+    return true;
+  }
+  uint32_t reserve(unsigned slot, unsigned size) {
+    if (!size || slot >= 3 || size > maxBytes) return miss;
     const auto aligned = (size + 15u) & ~15u;
     if (pool_[active_].used + aligned > pageBytes) {
       uint32_t i = 1;
@@ -95,32 +49,134 @@ class IndexCache {
         ++page.generation;
         break;
       }
-      if (i > pages) return {};
+      if (i > pages) return miss;
     }
     auto& page = pool_[active_];
     const uint32_t offset = active_ * pageBytes + page.used;
+    page.used += aligned;
+    page.slots |= 1u << slot;
+    return offset;
+  }
+
+ protected:
+  struct Page {
+    uint32_t used, slots;
+    uint64_t generation;
+  };
+  std::array<Page, pages> pool_{};
+  uint32_t active_ = 0;
+};
+
+// Single writer on the draw worker. The CPU copy is the original byte
+// stream. The GPU receives the swapped indices once, in a separate buffer.
+// Pages referenced by pending draws may only grow, never be overwritten.
+// A 2 MiB arena can stay pinned across all three frame slots even with
+// static geometry. Leave room to admit the remaining strips without
+// touching a page that the GPU is still reading.
+class IndexCache : public IndexPages<12> {
+ public:
+  static bool sameBytes(const uint8_t* a, const uint8_t* b, uint32_t bytes) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    // Reuse only needs equality. Reduce once per 128 bytes and keep all
+    // loads inside the supplied ranges, including unaligned guest data.
+    for (; bytes >= 128; bytes -= 128, a += 128, b += 128) {
+      uint8x16_t x0{}, x1{}, x2{}, x3{};
+      for (unsigned i = 0; i < 128; i += 64) {
+        x0 = vorrq_u8(x0, veorq_u8(vld1q_u8(a+i), vld1q_u8(b+i)));
+        x1 = vorrq_u8(x1, veorq_u8(vld1q_u8(a+i+16), vld1q_u8(b+i+16)));
+        x2 = vorrq_u8(x2, veorq_u8(vld1q_u8(a+i+32), vld1q_u8(b+i+32)));
+        x3 = vorrq_u8(x3, veorq_u8(vld1q_u8(a+i+48), vld1q_u8(b+i+48)));
+      }
+      const auto any = vorrq_u8(vorrq_u8(x0, x1), vorrq_u8(x2, x3));
+      if (vmaxvq_u32(vreinterpretq_u32_u8(any))) return false;
+    }
+#endif
+    return !bytes || std::memcmp(a, b, bytes) == 0;
+  }
+
+  // Save both ends of the vertex range of a 16-bit strip at conversion
+  // time. Restart markers remain in the GPU copy and never fetch a vertex.
+  // A cache hit has already compared every byte against this exact copy.
+  static constexpr uint16_t unavailable = 0xffff;
+  static uint16_t convertStrip(uint8_t* out, const uint8_t* in, uint32_t count, uint16_t* minimum = nullptr) {
+    if (!count) {
+      if (minimum) *minimum = 0;
+      return unavailable;
+    }
+    uint16_t high = 0, low = unavailable;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    auto maxima = vdupq_n_u16(0);
+    auto minima = vdupq_n_u16(unavailable);
+    while (count >= 8) {
+      const auto v = vrev16q_u8(vld1q_u8(in));
+      vst1q_u8(out, v);
+      const auto ids = vreinterpretq_u16_u8(v);
+      minima = vminq_u16(minima, ids);
+      maxima = vmaxq_u16(maxima, vbicq_u16(ids, vceqq_u16(ids, vdupq_n_u16(unavailable))));
+      count -= 8;
+      in += 16;
+      out += 16;
+    }
+    high = vmaxvq_u16(maxima);
+    low = vminvq_u16(minima);
+#endif
+    for (; count; --count, in += 2, out += 2) {
+      uint16_t value;
+      std::memcpy(&value, in, 2);
+      value = __builtin_bswap16(value);
+      std::memcpy(out, &value, 2);
+      if (value < low) low = value;
+      if (value != unavailable && value > high) high = value;
+    }
+    if (minimum) *minimum = low == unavailable ? 0 : low;
+    return high;
+  }
+
+  struct Result {
+    uint32_t offset = miss;
+    bool reused = false;
+    uint16_t maximum = unavailable;
+    uint16_t minimum = 0;
+  };
+
+  Result store(uint32_t slot, uint32_t address, const uint8_t* data, uint32_t size,
+               uint8_t* shadow, uint8_t* mapped, bool smallStrip = false) {
+    if (size < (smallStrip ? 64u : minBytes) || size > maxBytes || (size & 1) || slot >= 3) return {};
+    auto& ways = directory_[(address * 0x9e3779b1u) >> 23];
+    Entry* replace = nullptr;
+    for (auto& e : ways) {
+      auto& page = pool_[e.offset / pageBytes];
+      if (e.generation != page.generation || !e.size) {
+        replace = &e;
+      } else if (e.address == address && e.size == size) {
+        // No frame-based freshness guesses. Even a single changed byte
+        // invalidates a hit. The old entry can still be in use by the GPU.
+        if (!sameBytes(data, shadow + e.offset, size)) {
+          e.size = 0;
+          return {};
+        }
+        page.slots |= 1u << slot;
+        return {e.offset, true, e.maximum, e.minimum};
+      }
+    }
+    if (!replace) return {};
+    const auto offset = reserve(slot, size);
+    if (offset == miss) return {};
     std::memcpy(shadow + offset, data, size);
     // Do not let the compiler substitute a second read of guest memory.
     std::atomic_signal_fence(std::memory_order_seq_cst);
-    const auto maximum = convertStrip(mapped + offset, shadow + offset, size / 2);
-    page.used += aligned;
-    page.slots |= 1u << slot;
-    *replace = {address, size, offset, maximum, page.generation};
-    return {offset, false, maximum};
+    uint16_t minimum;
+    const auto maximum = convertStrip(mapped + offset, shadow + offset, size / 2, &minimum);
+    *replace = {address, size, offset, maximum, minimum, generation(offset)};
+    return {offset, false, maximum, minimum};
   }
 
  private:
   struct Entry {
     uint32_t address, size, offset;
-    uint16_t maximum;
-    uint64_t generation;
-  };
-  struct Page {
-    uint32_t used, slots;
+    uint16_t maximum, minimum;
     uint64_t generation;
   };
   std::array<std::array<Entry, 4>, 512> directory_{};
-  std::array<Page, pages> pool_{};
-  uint32_t active_ = 0;
 };
 }  // namespace ng2::nx

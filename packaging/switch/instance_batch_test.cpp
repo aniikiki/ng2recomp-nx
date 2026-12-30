@@ -46,6 +46,57 @@ static void test(uint8_t* base) {
     plane[j / 2] = j % 2 ? -1 : 1;
     StoreFloats(base + stack - 496 + 16 * j, plane);
   }
+  {
+    alignas(16) uint8_t frame[1152]{}, record[112]{};
+    auto* sp = frame + 480;
+    auto* distances = sp - 464 + 256;
+    std::memcpy(sp + 432, view, 64);
+    std::memcpy(sp - 464 + 160, base + stack - 496, 96);
+    StoreFloats(sp + 288, Vec{0, 0, 0, .5f});
+    PointBatch points;
+    using Path = PointBatch::Path;
+    uint8_t stream[184]{};
+    assert(!points.canAppend(stream));
+    PutBigWord(stream + 180, 3);
+    for (unsigned ring = 0; ring < 3; ++ring) {
+      PutBigWord(stream + 124, ring);
+      PutBigWord(stream + 112 + ring * 4, 2);
+      assert(points.canAppend(stream));
+      PutBigWord(stream + 112 + ring * 4, 3);
+      assert(!points.canAppend(stream));
+    }
+    PutBigWord(stream + 124, 3);
+    assert(!points.canAppend(stream));
+    PutBigWord(stream + 124, 0);
+    PutBigWord(stream + 180, 0xffffffff);
+    assert(!points.canAppend(stream));
+    StoreFloats(record, Vec{11, 0, 0, 9000});
+    assert(points.classify(record) == Path::Original);
+    points.observe(sp, .5f);
+    assert(points.classify(record) == Path::Outside);
+    assert(BigFloats(distances)[0] == 1 && BigWord(distances + 16) == 0);
+    StoreFloats(record, Vec{-11, 0, 0, 0});
+    assert(points.classify(record) == Path::Outside);
+    assert(BigFloats(distances)[3] == -21 && BigFloats(distances + 16)[0] == 1);
+    StoreFloats(record, Vec{0, 0, 10.5f, 1});
+    assert(points.classify(record) == Path::Original);
+    StoreFloats(record, Vec{0, 0, 9.5f, 1});
+    assert(points.classify(record) == Path::Original);
+    StoreFloats(record, Vec{0, 0, 9.25f, 1});
+    assert(points.classify(record) == Path::Inside);
+    assert(BigFloats(distances + 64)[1] == -.75f);
+    assert(BigFloats(distances + 80)[3] == -19.25f);
+    StoreFloats(record, Vec{0, 0, 11, 1});
+    assert(points.classify(record) == Path::Outside && BigFloats(distances + 64)[2] == 1);
+    StoreFloats(record + 32, Vec{0, std::numeric_limits<float>::quiet_NaN(), 0, 0});
+    assert(points.classify(record) == Path::Original);
+    StoreFloats(record + 32, Vec{});
+    points.observe(sp, std::numeric_limits<float>::infinity());
+    assert(points.classify(record) == Path::Original);
+    StoreFloats(sp + 288, Vec{.001f, 0, 0, .5f});
+    points.observe(sp, .5f);
+    assert(points.classify(record) == Path::Original);
+  }
   auto reset = [&] {
     PutBigWord(a, first);
     PutBigWord(b, second);

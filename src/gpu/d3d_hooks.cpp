@@ -46,16 +46,31 @@
 #include "../high_fps/high_fps.h"
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
 #include "packaging/switch/diagnostics.h"
+#include "packaging/switch/frame_checks.h"
 #include "packaging/switch/native.h"
 #include "packaging/switch/native_draw.h"
 
+// TU3 XGOffsetResourceAddress also fixes up packed vertex fetches.
+// The descriptor is valid on this thread after relocation.
+REX_EXTERN(__imp__sub_838828E0);
+REX_HOOK_RAW(sub_838828E0) {
+  const uint32_t object = ctx.r3.u32, allocation = ctx.r4.u32;
+  __imp__sub_838828E0(ctx, base);
+  const auto load = ng2::nx::TextureLoad();
+  if ((load & 1u) && object && allocation && ng2::guest::Load32(object) == 1u)
+    ng2::video::OnVertexRelocated(object, allocation, load);
+}
+
 // TU3 XGOffsetBaseTextureAddress. Keep the guest's relocation intact and
-// pass only the resulting descriptor to the renderer while loading.
+// pass only the resulting descriptor to the renderer. Streaming also
+// relocates packs during play, long after the original loading screen.
 REX_EXTERN(__imp__sub_83882878);
 REX_HOOK_RAW(sub_83882878) {
   const uint32_t tex = ctx.r3.u32;
   __imp__sub_83882878(ctx, base);
-  if (ng2::nx::PreparingChapter() || ng2::nx::PreparingMission()) ng2::video::OnTextureRelocated(tex);
+  if ((ng2::nx::TextureLoad() & 1u) || ng2::nx::StreamingTextures() ||
+      ng2::nx::PreparingChapter() || ng2::nx::PreparingMission())
+    ng2::video::OnTextureRelocated(tex);
 }
 #endif
 
@@ -173,10 +188,12 @@ REX_HOOK_RAW(sub_83759978) {
     ng2::nx::Compared("texture", checked, Load32(object) == tex && Load64(dev + 24) == mask &&
         (!stamp || Load32(previous + 8) == stamp) && ctx.r3.u32 == binding.minMip &&
         !std::memcmp(dst, binding.data, sizeof(binding.data)));
+    if (ng2::nx::checkIssuer.pass) ng2::nx::BindCheck(binding.data[1]);
     return;
   }
 #endif
   std::memcpy(dst, binding.data, sizeof(binding.data));
+  if (ng2::nx::checkIssuer.pass) ng2::nx::BindCheck(binding.data[1]);
   Store64(dev + 24, mask);
   Store32(object, tex);
   if (stamp) Store32(previous + 8, stamp);
@@ -259,11 +276,21 @@ uint32_t SubmitDraw(PPCContext& ctx, uint8_t* base, Original original, uint32_t 
       sub_837687A8(ctx, base);
       state = ctx.r3.u64;
     }
-    if (state & Load64(dev + 40)) {
-      ctx.r3.u64 = dev;
-      ctx.r4.u64 = state;
-      ctx.r5.u64 = Load32(dev + 10560);
-      sub_837672D8(ctx, base);
+    const auto enabled = Load64(dev + 40);
+    if (state & enabled) {
+      using Writer = ng2::nx::DrawStatePacket;
+      const auto head = Load32(dev + 48), end = Load32(dev + 56);
+      if (head && !(head & 3) && head <= end && end - head >= Writer::maxBytes &&
+          (!(state & 0x100) || !(Virtual(dev)[10943] & 0x20))) {
+        const auto bytes = Writer::write(Virtual(head + 4), state, enabled,
+                                        [dev](unsigned off) { return Load32(dev + off); });
+        if (bytes) Store32(dev + 48, head + bytes);
+      } else {
+        ctx.r3.u64 = dev;
+        ctx.r4.u64 = state;
+        ctx.r5.u64 = Load32(dev + 10560);
+        sub_837672D8(ctx, base);
+      }
     }
     Store64(dev + 16, 0);
   }

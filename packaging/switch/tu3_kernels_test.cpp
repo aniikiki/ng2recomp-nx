@@ -16,6 +16,80 @@
 using namespace ng2::nx;
 static std::mt19937 rng(0x120540);
 
+static void CheckWordCopies() {
+  static_assert(CanCopyWords(0x10000, 0x10008, 8) && CanCopyWords(0x10008, 0x10000, 8));
+  static_assert(!CanCopyWords(0x10000, 0x10008, 7) && CanCopyWords(0x10000, 0x10007, 8));
+  static_assert(!CanCopyWords(0x10007, 0x10000, 8) && !CanCopyWords(0x10000, 0x10000, 8));
+  static_assert(!CanCopyWords(0x20000, 0xffff, 8) && !CanCopyWords(0x9ffffff9, 0x11000, 8));
+  static_assert(!CanCopyWords(0xe0000000, 0x11000, 8) && !CanCopyWords(0x11000, 0xaff00000, 8));
+  struct Reg { uint64_t u64; };
+  struct State { Reg r3, r4, r5, r6, r7, r8, r9, r10; };
+  std::array<uint8_t, 320> input, actual, expected;
+  for (unsigned i = 0; i < input.size(); ++i) input[i] = uint8_t(i * 73u + 23u);
+  for (unsigned d = 0; d < 4; ++d) for (unsigned s = 0; s < 4; ++s) {
+    for (unsigned n = 2; n <= 288; ++n) {
+      if (!CanCopyWords(0x20000 + d, 0x10000 + s, n)) continue;
+      State a{{0x123400020000ull + d}, {0x567800010000ull + s}, {0x9abc00000000ull + n},
+              {11}, {22}, {33}, {44}, {55}};
+      auto b = a;
+      actual.fill(0xa5);
+      expected = actual;
+      auto* start = input.data() + s;
+      CopyWords(a, [&](unsigned j) { return actual.data() + 8 + d + j; },
+                [&](unsigned j) { return start + j; });
+      b.r6 = b.r3;
+      unsigned i = 0;
+      auto copyByte = [&] {
+        expected[8 + d + i] = start[i];
+        ++i;
+        ++b.r4.u64;
+        ++b.r6.u64;
+      };
+      while (i < n && (b.r6.u64 & 3)) {
+        copyByte();
+        --b.r5.u64;
+      }
+      while (i + 4 <= n) {
+        if (b.r4.u64 & 3) {
+          b.r8.u64 = start[i+2];
+          b.r9.u64 = start[i+1];
+          b.r10.u64 = start[i];
+        }
+        b.r7.u64 = 0;
+        for (unsigned j = 0; j < 4; ++j) {
+          b.r7.u64 = (b.r7.u64 << 8) | start[i];
+          copyByte();
+        }
+      }
+      while (i < n) copyByte();
+      assert(actual == expected && std::memcmp(&a, &b, sizeof(a)) == 0);
+    }
+  }
+  // Short overlapping shifts are common in combat. With aligned output
+  // the PPC loads an entire word before writing it. The peel uses bytes.
+  for (unsigned n : {2u, 4u, 8u}) for (unsigned d = 8; d < 20; ++d) {
+    for (unsigned s = 8; s < 20; ++s) {
+      if (!CanCopyWords(0x20000 + d, 0x20000 + s, n)) continue;
+      State a{{0x20000 + d}, {0x20000 + s}, {n}, {11}, {22}, {33}, {44}, {55}};
+      expected = actual = input;
+      CopyWords(a, [&](unsigned j) { return actual.data() + d + j; },
+                [&](unsigned j) { return actual.data() + s + j; });
+      unsigned i = 0;
+      while (i < n && ((d + i) & 3)) {
+        expected[d+i] = expected[s+i];
+        ++i;
+      }
+      while (i + 4 <= n) {
+        const uint32_t word = BigWord(expected.data() + s + i);
+        PutBigWord(expected.data() + d + i, word);
+        i += 4;
+      }
+      for (; i < n; ++i) expected[d+i] = expected[s+i];
+      assert(actual == expected);
+    }
+  }
+}
+
 static void CheckStreams() {
   for (unsigned stride : {28u, 32u, 36u, 44u, 48u}) {
     for (unsigned count : {1u, 2u, 31u, 256u}) {
@@ -98,6 +172,105 @@ static void CheckPalette() {
 }
 
 #ifdef __aarch64__
+static void CheckParticleStep() {
+  static_assert(EffectRange(0xed2b6360, 192) && !OrdinaryRange(0xed2b6360, 192));
+  static_assert(!EffectRange(0xdf000000, 192) && !EffectRange(0xffcffff0, 192));
+  static_assert(!EffectRange(0xfffffff0, 32) && EffectRange(0xffcffff0, 16));
+  alignas(16) uint8_t p[192]{}, tick[16]{};
+  auto set = [](uint8_t* bytes, unsigned i, float value) {
+    PutBigWord(bytes + i, std::bit_cast<uint32_t>(value));
+  };
+  set(tick, 4, .25f);
+  PutBigWord(tick + 8, 3);
+  for (unsigned trial = 0; trial < 4096; ++trial) {
+    float f[48]{};
+    for (unsigned i = 4; i < 48; ++i) {
+      f[i] = (int(rng()%1024) - 512) / 64.f;
+      set(p, 4*i, f[i]);
+    }
+    PutBigWord(p+4, 10);
+    PutBigWord(p+160, 1);
+    PutBigWord(p+164, 4);
+    PutBigWord(p+168, 40);
+    PutBigWord(p+172, trial & 1 ? 65536 : 0);
+    ParticleStep step;
+    assert(step.prepare(p, tick));
+    step.apply(p);
+    assert(BigWord(p+160) == 4 && step.opacity == (trial & 1 ? .0625f : .25f));
+    for (unsigned lane = 0; lane < 4; ++lane) {
+      const float v = f[8+lane];
+      const float a = f[12+lane] - (lane == 1 ? f[27] : 0.f) - v*f[31];
+      f[8+lane] = v + a*.25f;
+      f[4+lane] += (v + f[8+lane])*.125f;
+      if (lane < 2) {
+        const auto old = f[20+lane];
+        f[20+lane] += f[45]*.25f;
+        f[16+lane] = std::max(0.f, f[16+lane] + (old + f[20+lane])*.125f);
+        f[24+lane] += f[22+lane]*.25f;
+      }
+      f[28+lane] += f[32+lane]*.25f;
+    }
+    for (unsigned i = 4; i < 36; ++i)
+      assert(BigWord(p+4*i) == std::bit_cast<uint32_t>(f[i]));
+  }
+  ParticleStep step;
+  PutBigWord(p+172, 2);
+  assert(!step.prepare(p, tick));
+  PutBigWord(p+160, uint32_t(-3));
+  assert(step.prepare(p, tick) && step.next == 0 && step.opacity == 0);
+  uint8_t before[192];
+  std::memcpy(before, p, sizeof(before));
+  step.apply(p);
+  assert(!std::memcmp(before+16, p+16, 144));
+  ParticleStep::Rest rest{};
+  std::memset(p, 0, sizeof(p));
+  set(p,16,1.f);
+  set(p,64,5.f);
+  set(p,128,.25f);
+  PutBigWord(p+160,1);
+  PutBigWord(p+164,128);
+  PutBigWord(p+168,100);
+  auto checkFixed = [&](bool hit) {
+    assert(step.prepare(p,tick));
+    std::memcpy(before,p,sizeof(before));
+    step.apply(before);
+    assert(step.update(p,rest) == hit);
+    assert(!std::memcmp(p,before,sizeof(before)));
+  };
+  assert(ParticleStep::stationary(p));
+  for (unsigned i=0; i<64; ++i) {
+    PutBigWord(p+4,64-i);
+    checkFixed(i != 0);
+  }
+  for (unsigned i = 0; i < 96; ++i) {
+    auto copy = rest;
+    std::memcpy(before,p,sizeof(p));
+    before[16+i] ^= 1;
+    assert(!step.update(before, copy));
+  }
+  set(p,16,2.f); checkFixed(false); checkFixed(true);
+  set(tick,4,.5f); checkFixed(false); checkFixed(true);
+  set(p,124,.3f); checkFixed(false); checkFixed(true);
+  set(p,180,1.f); checkFixed(false); assert(!ParticleStep::stationary(p));
+  set(p,180,0.f); set(p,80,0.f); set(p,84,0.f);
+  set(p,48,2.f); checkFixed(false); assert(!ParticleStep::stationary(p));
+  set(p,32,0.f); set(p,48,0.f); set(p,16,-0.f); checkFixed(false);
+  EffectMatrices matrices;
+  EffectMatrices::Key k{1,{}};
+  auto result = matrices.lookup(k);
+  assert(!result.hit);
+  result.entry->key = k;
+  assert(matrices.lookup(k).hit);
+  for (auto& lane : k.values) {
+    lane = 1;
+    assert(!matrices.lookup(k).hit);
+    lane = 0;
+  }
+  k.type = 2;
+  assert(!matrices.lookup(k).hit);
+  puts("4096 particle updates, fade/hold, matrix type and all matrix inputs passed");
+}
+
 static void CheckAudio() {
   assert(!DelayEligible(1, 4) && !DelayEligible(0, 3) && !DelayEligible(256, 512));
   auto gen = [] { return int32_t(rng()) / 2147483648.f; };
@@ -190,6 +363,41 @@ static void CheckLeft(const VisibilityScratch& scratch, const uint8_t* data) {
 }
 
 static void CheckScratch() {
+  uint8_t sphere[16]{}, matrix[64]{}, view[56]{};
+  for (unsigned i = 0; i < 34; ++i) {
+    auto* p = i < 4 ? sphere + i*4 : i < 20 ? matrix + (i-4)*4 : view + (i-20)*4;
+    // Every leading halfword, including both signs and the exponent
+    // boundary bit. Low-only mantissas must never look like signed zero.
+    for (unsigned top = 0; top < 65536; ++top) {
+      p[0] = top >> 8;
+      p[1] = uint8_t(top);
+      const unsigned high = top & 0x7fffu;
+      for (unsigned low : {0u, 1u, 0x100u}) {
+        p[2] = low >> 8;
+        p[3] = uint8_t(low);
+        const bool valid = (!high && !low) || (high >= 0x2780 && high < 0x4700);
+        assert(VisibilityScratch::regularInputs(sphere, matrix, view) == valid);
+        assert(VisibilityScratch::regularInputs(sphere, matrix, nullptr) == (valid || i >= 20));
+      }
+    }
+    for (unsigned b = 0; b < 256; ++b) {
+      p[0] = b;
+      p[1] = p[2] = p[3] = 255;
+      const bool valid = (b & 127) >= 0x27 && (b & 127) < 0x47;
+      assert(VisibilityScratch::regularInputs(sphere, matrix, view) == valid);
+      assert(VisibilityScratch::regularInputs(sphere, matrix, nullptr) == (valid || i >= 20));
+    }
+    for (uint32_t word : {0u, 1u, 0x7fffffu, 0x800000u, 0x277fffffu, 0x27800000u,
+                          0x46ffffffu, 0x47000000u, 0x7f800000u, 0x7fc00000u}) {
+      for (uint32_t sign : {0u, 0x80000000u}) {
+        for (int byte = 0; byte < 4; ++byte) p[byte] = uint8_t((word | sign) >> (24 - 8*byte));
+        const bool valid = !word || (word >= 0x27800000u && word < 0x47000000u);
+        assert(VisibilityScratch::regularInputs(sphere, matrix, view) == valid);
+        assert(VisibilityScratch::regularInputs(sphere, matrix, nullptr) == (valid || i >= 20));
+      }
+    }
+    p[0] = p[1] = p[2] = p[3] = 0;
+  }
   for (unsigned i = 0; i < 1024; ++i) {
     alignas(16) uint8_t input[64], out[64];
     for (auto& byte : input) byte = uint8_t(rng());
@@ -208,6 +416,39 @@ static void CheckScratch() {
 #endif
 
 static void CheckOpeningClock() {
+  constexpr auto fits = [](int64_t drift, unsigned queued = 1, int64_t remaining = 21000000,
+                           int64_t front = 12000000, int64_t backend = 8000000,
+                           int64_t step = 16666667, int64_t period = 33333333) {
+    return OpeningSlotFits(period, step, drift, queued, front, backend, remaining);
+  };
+  static_assert(!fits(250000) && fits(250001) && fits(750000) && !fits(750001));
+  static_assert(!fits(300000, 2) && !fits(300000, 0, 20999999));
+  static_assert(!fits(300000, 0, 32000000, 13500001));
+  static_assert(!fits(300000, 1, 32000000, 12000000, 14000001));
+  static_assert(!fits(300000, 1, 32000000, 12000000, 0));
+  static_assert(!fits(300000, 1, 32000000, 12000000, 8000000, 16700000));
+  static_assert(!fits(300000, 0, 32000000, 1000000, 1000000, 16666667, 16666666));
+  static_assert(fits(300000, 0, 21000000, 12000000, 8000000, 16666666, 33333334));
+  constexpr auto pair = [](int64_t drift, int64_t elapsed = 10'000'000,
+                           int64_t left = 23'000'000, uint32_t queued = 1,
+                           int64_t front = 9'500'000, int64_t back = 10'000'000,
+                           int64_t step = 16'666'667, int64_t period = 33'333'333) {
+    return SecondSlotFits(period, step, drift, queued, front, back, elapsed, left);
+  };
+  static_assert(!pair(250'000) && pair(250'001) && pair(8'333'333) && !pair(8'333'334));
+  static_assert(!pair(5'000'000, 0) && !pair(5'000'000, 12'500'001));
+  static_assert(!pair(5'000'000, 8'000'000, 20'833'332));
+  static_assert(!pair(5'000'000, 9'000'000, 25'000'000, 2));
+  static_assert(!pair(5'000'000, 9'000'000, 25'000'000, 0, 0));
+  static_assert(!pair(5'000'000, 9'000'000, 25'000'000, 0, 10'000'000, 0));
+  static_assert(!pair(5'000'000, 9'000'000, 25'000'000, 0, 10'000'000, 13'000'000));
+  static_assert(!pair(5'000'000, 9'000'000, 25'000'000, 0, 13'000'000, 10'000'000));
+  // Capacity must cover the serial cost as well as a delayed start of pass 1.
+  static_assert(!pair(2'000'000, 10'000'000, 23'666'665, 0, 11'000'000, 11'000'000));
+  static_assert(pair(2'000'000, 10'000'000, 23'666'666, 0, 11'000'000, 11'000'000));
+  static_assert(!pair(2'000'000, 2'000'000, 24'000'000));
+  static_assert(!pair(2'000'000, 9'000'000, 25'000'000, 1, 8'000'000, 8'000'000, 8'333'333));
+  static_assert(!pair(2'000'000, 9'000'000, 25'000'000, 1, 8'000'000, 8'000'000, 16'666'667, 16'666'667));
   using namespace ng2::high_fps::vfr_predict;
   // Fractional 30 Hz script ticks must fit two 60 Hz display slots,
   // including the 1 ns rounding boundary. Never request a third slot.
@@ -224,6 +465,19 @@ static void CheckOpeningClock() {
     in.windowPeriodNs = end - start;
     in.horizonEpsNs = 250000;
     assert(ContinuePassReason(in) == ContinueReason::kContinue);
+    for (int64_t step : {16'666'666, 16'666'667}) {
+      auto delayed = in;
+      delayed.nextSlotNs = end + 5'000'000;
+      assert(ContinuePassReason(delayed) == ContinueReason::kHorizon);
+      const auto drift = delayed.nextSlotNs - end;
+      assert(pair(drift, 10'000'000, 23'000'000, 1, 9'500'000, 10'000'000, step, end-start));
+      delayed.horizonEpsNs = drift;
+      assert(ContinuePassReason(delayed) == ContinueReason::kContinue);
+      delayed.nextSlotNs += step;
+      assert(ContinuePassReason(delayed) == ContinueReason::kHorizon);
+      delayed.queuedTotal = delayed.maxQueued;
+      assert(ContinuePassReason(delayed) == ContinueReason::kQueueFull);
+    }
     in.queuedTotal = in.maxQueued;
     assert(ContinuePassReason(in) == ContinueReason::kQueueFull);
     in.queuedTotal = 0;
@@ -266,9 +520,11 @@ int main() {
     assert(!dir.find(4096, f, key));
     field ^= 1;
   }
+  CheckWordCopies();
   CheckStreams();
   CheckPalette();
 #ifdef __aarch64__
+  CheckParticleStep();
   CheckAudio();
 #endif
   puts("TU3 vertex, palette, cache, range and audio tests passed");

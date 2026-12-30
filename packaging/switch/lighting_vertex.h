@@ -1,5 +1,8 @@
 #pragma once
 
+#include <algorithm>
+#include <bit>
+#include <cfenv>
 #include <cstdint>
 #include <cstring>
 #if defined(__aarch64__) && defined(__ARM_NEON)
@@ -11,7 +14,7 @@ namespace ng2::nx {
 // The paired lighting programs normally test both inputs to every
 // Xenos multiply. When one input is the same for every vertex, validate
 // those lanes once in the CPU register snapshot. No floating point
-// operations here, so a changed FP mode cannot turn a subnormal into a hit.
+// operations on unchecked values, including subnormal coefficients.
 struct DirectionalLight {
   static constexpr bool diffuseOnly(uint64_t vs) {
     return vs == 0x50fbc464c050f4dcULL || vs == 0x776907c0bbff3a2cULL;
@@ -34,13 +37,26 @@ struct DirectionalLight {
     bool bounded;
   };
 
+  // Static strips evaluate a*d*d + (b*d + c), with d >= 1e-6.
+  // Even for b < 0, b^2 <= 2ac keeps the denominator >= c/2 before
+  // rounding. Cancellation is bounded since |bd| <= (a*d*d+c)/sqrt(2).
+  // Compare exact binary32 products in binary64 after excluding tiny,
+  // infinite and NaN inputs. No arithmetic on unvalidated register bits.
+  static bool safeCurve(const uint32_t* row) {
+    auto safe = [](uint32_t v) { return v >= 0x37800000u && v <= 0x47800000u; };
+    if (!(row[1] >> 31) || !safe(row[1] & 0x7fffffffu) || !safe(row[0]) || !safe(row[2])) return false;
+    float a[3];
+    std::memcpy(a, row, sizeof(a));
+    return double(a[1]) * a[1] <= 2.0 * a[0] * a[2];
+  }
+
   // |Position.yz|, Position.w, attenuation.x and attenuation.z must
   // be in [2^-16, 2^16]. Linear attenuation and RGB also accept +0.
   // For these Y and Z values the difference from a binary32 world
   // coordinate can never be a nonzero subnormal. X remains unrestricted.
   // Inside the existing radius test this keeps the denominator finite
   // and positive. Disabled lights and unused lanes impose no constraints.
-  static Points points(const uint32_t* regs, uint32_t mask) {
+  static Points points(const uint32_t* regs, uint32_t mask, bool mesh = false) {
     if (!regs || mask > 15) return {false, false};
     constexpr uint32_t low = 0x37800000u, high = 0x47800000u;
     uint32_t linear = 0;
@@ -55,7 +71,9 @@ struct DirectionalLight {
       const auto position = vandq_u32(vld1q_u32(row + 96 * 4),
                                      uint32x4_t{0, 0x7fffffffu, 0x7fffffffu, ~0u});
       valid = vandq_u32(valid, inRange(vsetq_lane_u32(low, position, 0)));
-      const auto a = vsetq_lane_u32(low, vld1q_u32(row + 104 * 4), 3);
+      auto a = vsetq_lane_u32(low, vld1q_u32(row + 104 * 4), 3);
+      if (mesh && (vgetq_lane_u32(a, 1) >> 31) && safeCurve(row + 104 * 4))
+        a = vandq_u32(a, uint32x4_t{~0u, 0x7fffffffu, ~0u, ~0u});
       linear |= vgetq_lane_u32(a, 1);
       const auto allowZero = vandq_u32(vceqzq_u32(a), uint32x4_t{0, ~0u, 0, 0});
       valid = vandq_u32(valid, vorrq_u32(inRange(a), allowZero));
@@ -71,7 +89,8 @@ struct DirectionalLight {
       const auto* rgb = row + 100 * 4;
       const auto* pos = row + 96 * 4;
       if (!inRange(pos[1] & 0x7fffffffu) || !inRange(pos[2] & 0x7fffffffu) || !inRange(pos[3]) ||
-          !inRange(a[0]) || (a[1] && !inRange(a[1])) || !inRange(a[2]))
+          !inRange(a[0]) || !inRange(a[2]) ||
+          (a[1] && !inRange(a[1]) && !(mesh && safeCurve(a))))
         return {attenuation(regs, mask), false};
       for (unsigned i = 0; i < 3; ++i)
         if (rgb[i] && !inRange(rgb[i])) return {attenuation(regs, mask), false};
@@ -88,7 +107,7 @@ struct DirectionalLight {
            vs != 0x776907c0bbff3a2cULL && vs != 0x9373e6b1b65c15fbULL;
   }
 
-  static bool scalar(const uint32_t* regs, bool specular, bool instance, bool positive) {
+  static bool scalar(const uint32_t* regs, bool specular, bool instance, bool positive, bool three = false) {
     const auto normal = [](uint32_t x) {
       const auto e = (x >> 23) & 255;
       return e != 0 && e != 255;
@@ -102,6 +121,7 @@ struct DirectionalLight {
         if (!normal(regs[67 * 4 + j])) return false;
     }
     for (int i = 71; i <= 78; ++i) {
+      if (three && (i == 74 || i == 78)) continue;
       for (int j = 0; j < 3; ++j)
         if (!normal(regs[i * 4 + j]) || (positive && i >= 75 && (regs[i * 4 + j] >> 31))) return false;
       if (i < 75 && (regs[i * 4 + 3] & 0x7f800000u)) return false;
@@ -109,7 +129,7 @@ struct DirectionalLight {
     return true;
   }
 
-  static bool eligible(const uint32_t* regs, bool specular, bool instance, bool positive) {
+  static bool eligible(const uint32_t* regs, bool specular, bool instance, bool positive, bool three = false) {
 #if defined(__aarch64__) && defined(__ARM_NEON)
     if (!regs || (instance && (regs[32 * 4 + 3] & 0x7f800000u) == 0x7f800000u)) return false;
     // Shift out the sign, then check min-normal <= abs(v) < infinity.
@@ -132,9 +152,10 @@ struct DirectionalLight {
       if (vgetq_lane_u32(material, 3) - 0x04000000u >= 0x7b800000u) return false;
       valid = vandq_u32(valid, normal(material));
     }
-    return vminvq_u32(valid) != 0;
+    // The specular exponent in lane 3 was checked separately above.
+    return vminvq_u32(three ? vsetq_lane_u32(~0u, valid, 3) : valid) != 0;
 #else
-    return scalar(regs, specular, instance, positive);
+    return scalar(regs, specular, instance, positive, three);
 #endif
   }
 };
@@ -322,7 +343,7 @@ struct InstanceFog {
     return empty(last) && (lights != 4 || empty(last - 4));
   }
 
-  static bool ramps(const uint32_t* fog) {
+  static bool ramps(const uint32_t* fog, bool colored = false) {
     if (!fog) return false;
     // A near plane at or below -1 makes the first distance difference
     // at least 1 for every finite vertex. Positive normal c44.x keeps
@@ -330,7 +351,15 @@ struct InstanceFog {
     if (fog[0] < 0xbf800000u || fog[0] >= 0xff800000u ||
         fog[1] < 0x00800000u || fog[1] >= fog[2] || fog[2] >= 0x7f800000u ||
         fog[3] < 0x00800000u || fog[3] > 0x3f800000u) return false;
-    if ((fog[12] | fog[13] | fog[14]) != 0) return false;
+    if ((fog[12] | fog[13] | fog[14]) != 0) {
+      if (!colored) return false;
+      // A nonzero difference of these two colors is normal. Middle
+      // RGB remains strictly positive, including when the weight is 0.
+      for (unsigned i = 0; i < 3; ++i) {
+        auto channel = [](uint32_t v) { return v >= 0x37800000u && v <= 0x47800000u; };
+        if (!channel(fog[8+i]) || (fog[12+i] && !channel(fog[12+i]))) return false;
+      }
+    }
     // In the middle interval a finite nonzero sqrt is in [2^-75, 2^64].
     // A nonzero difference from c43.y is at least 2^-99. Bounding
     // c44.y keeps the product finite and either zero or normal.
@@ -419,16 +448,298 @@ struct DepthProjection {
   }
 };
 
+// The native middle ramp consumes c46.rgb - c45.rgb and 1 - c43.w.
+// Compute them once per distinct set of endpoints. InstanceFog::ramps
+// excludes subnormal endpoints and subnormal differences. Preserve the
+// exact order of the two additions, including an exact +0 cancellation.
+struct FogSteps {
+  static constexpr unsigned row = 104, offset = 16 * row;
+  uint32_t from[3]{}, to[3]{}, alpha = 0;
+  uint64_t version = 0;
+  float values[4]{};
+
+  static bool nearest() {
+#if defined(__aarch64__)
+    uint64_t control;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(control));
+    return !(control & (3u << 22));
+#else
+    return std::fegetround() == FE_TONEAREST;
+#endif
+  }
+
+  uint64_t prepare(const uint32_t* regs, bool rtz) {
+    if (!regs || rtz) return 0;
+    const auto a = regs[43 * 4 + 3];
+    const auto* mid = regs + 45 * 4;
+    const auto* far = regs + 46 * 4;
+    if (version && a == alpha && !std::memcmp(from, mid, sizeof(from)) &&
+        !std::memcmp(to, far, sizeof(to))) return version;
+    if (!nearest() || version == UINT64_MAX) return 0;
+    std::memcpy(from, mid, sizeof(from));
+    std::memcpy(to, far, sizeof(to));
+    alpha = a;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const auto x = vsetq_lane_u32(a, vld1q_u32(mid), 3);
+    const auto y = vsetq_lane_u32(0x3f800000u, vld1q_u32(far), 3);
+    vst1q_f32(values, vsubq_f32(vreinterpretq_f32_u32(y), vreinterpretq_f32_u32(x)));
+#else
+    for (unsigned i = 0; i < 3; ++i)
+      values[i] = std::bit_cast<float>(far[i]) - std::bit_cast<float>(mid[i]);
+    values[3] = 1.0f - std::bit_cast<float>(a);
+#endif
+    return ++version;
+  }
+
+  static bool compatible(uint64_t request, uint64_t previous) {
+    return !request || request == previous;
+  }
+  void write(uint8_t* dst) const { std::memcpy(dst + offset, values, sizeof(values)); }
+};
+
+// Only the two-light 736d middle-ramp programs read these rows. Ordinary
+// low-pair draws keep their predicates. For a larger set, preserve each
+// complete light and its place in the accumulation order. A zero selection
+// leaves the original pipeline, flags and constant layout untouched.
+struct LightPair {
+  static constexpr unsigned offset = 96 * 16;
+  static constexpr unsigned low = 3;
+  uint32_t values[2][3][4];
+
+  static unsigned select(unsigned enabled, unsigned excluded) {
+    if (enabled != 7 && enabled != 15) return 0;
+    const unsigned live = enabled & ~excluded;
+    if ((excluded & ~enabled) || !(live & 12u) || std::popcount(live) > 2) return 0;
+    return live;
+  }
+  static uint32_t flags(uint32_t word, unsigned source) {
+    if (source <= low) return word;
+    return (word & ~(15u << 9)) | ((std::has_single_bit(source) ? 1u : 3u) << 9);
+  }
+
+  // Guests may leave disabled slots uninitialized. Keep the unused native
+  // second slot zero on remapped single-light draws.
+  void read(const uint32_t* regs, unsigned source) {
+    for (auto& slot : values) {
+      if (!source) {
+        std::memset(slot, 0, sizeof(slot));
+        break;
+      }
+      const auto* pos = regs + (96 + std::countr_zero(source)) * 4;
+      std::memcpy(slot[0], pos, 16);
+      std::memcpy(slot[1], pos + 16, 16);
+      std::memcpy(slot[2], pos + 32, 16);
+      source &= source - 1;
+    }
+  }
+  bool same(const LightPair& prior) const {
+    return !std::memcmp(values, prior.values, sizeof(values));
+  }
+  void write(uint8_t* dst) const { std::memcpy(dst + offset, values, sizeof(values)); }
+};
+static_assert(sizeof(LightPair) == 96 && LightPair::offset + sizeof(LightPair) <= FogSteps::offset);
+
+// A completed static bound covers |p.xyz| <= 65536. Only its own
+// indexed draw may use this additional camera and clip-W proof.
+struct BoundedView {
+  static constexpr uint64_t detail = 0x736d6a13f0311afdULL;
+  static constexpr uint64_t normal = 0xcf9def7451f09e23ULL;
+  static constexpr uint64_t dual = 0x4da484d4b2ba79f4ULL;
+
+  // Only the indicated point-light branches still read boolean word 0
+  // in the bounded curve programs. Their paired pixels use word 4 or
+  // no booleans. A proof for slot i cannot disable any other slot.
+  static constexpr unsigned inactivePoints(uint64_t vs, uint64_t ps, unsigned group,
+                                           unsigned enabled, unsigned excluded) {
+    if (!excluded || enabled > 15 || (excluded & ~enabled)) return 0;
+    if (vs == detail) {
+      if (ps != 0xea0d6bca49ac35f4ULL && ps != 0xf7bec68d4b861b81ULL) return 0;
+    } else if (vs == normal) {
+      if (ps != 0x6b73ef334f5b4ae3ULL && ps != 0x6a0b41f22f54ebfdULL) return 0;
+    } else return 0;
+    return excluded & (group == 1 ? 3u : group == 2 ? 8u : 0u);
+  }
+
+  // A complete source bound already rejects non-finite positions and
+  // |xyz| > 2^16. Record the complementary lower bound during that pass.
+  static constexpr uint32_t minMagnitude = 0x27800000u, maxMagnitude = 0x47800000u;
+  static bool regular(float x) {
+    const uint32_t a = std::bit_cast<uint32_t>(x) & 0x7fffffffu;
+    return !a || a >= minMagnitude;
+  }
+  static bool regularPosition(const float* p) {
+    return regular(p[0]) && regular(p[1]) && regular(p[2]);
+  }
+
+  // Products are zero or >= 2^-96 in magnitude. Their binary32 sums
+  // are multiples of 2^-119. Unmasked zero products can change sign,
+  // so reject -0 translations. With nearest rounding the first add
+  // gives +0 on cancellation and no later addition can produce -0.
+  static bool scalarProjection(uint64_t vs, const uint32_t* regs, bool shadow) {
+    if (!regs || (vs != detail && vs != normal && vs != dual)) return false;
+    auto valid = [](uint32_t x, bool offset) {
+      const auto a = x & 0x7fffffffu;
+      return a ? a >= minMagnitude && a <= maxMagnitude : !offset || !x;
+    };
+    for (unsigned i = 0; i < 16; ++i) {
+      if (!valid(regs[21*4 + i], i >= 12)) return false;
+      if (shadow && (vs == dual || (i & 3) != 3) && !valid(regs[8*4 + i], i >= 12)) return false;
+    }
+    if (vs == detail)
+      for (unsigned i = 0; i < 3; ++i)
+        if (!valid(regs[68*4 + i], true)) return false;
+    return true;
+  }
+
+  static bool projection(uint64_t vs, const uint32_t* regs, bool shadow) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (!regs || (vs != detail && vs != normal && vs != dual)) return false;
+    auto valid = [](uint32x4_t x, bool offset) {
+      const auto a = vshlq_n_u32(x, 1);
+      const auto delta = vsubq_u32(a, vdupq_n_u32(minMagnitude << 1));
+      const auto ok = vcleq_u32(delta, vdupq_n_u32((maxMagnitude - minMagnitude) << 1));
+      return vorrq_u32(ok, vceqzq_u32(offset ? x : a));
+    };
+    auto matrix = [&](const uint32_t* r) {
+      auto a = vandq_u32(valid(vld1q_u32(r), false), valid(vld1q_u32(r + 4), false));
+      auto b = vandq_u32(valid(vld1q_u32(r + 8), false), valid(vld1q_u32(r + 12), true));
+      return vandq_u32(a, b);
+    };
+    auto all = matrix(regs + 21*4);
+    if (shadow) {
+      // The dual-UV transform exports all four shadow coordinates.
+      auto light = matrix(regs + 8*4);
+      all = vandq_u32(all, vs == dual ? light : vsetq_lane_u32(~0u, light, 3));
+    }
+    if (vs == detail) all = vandq_u32(all, vsetq_lane_u32(~0u, valid(vld1q_u32(regs + 68*4), true), 3));
+    return vminvq_u32(all) != 0;
+#else
+    return scalarProjection(vs, regs, shadow);
+#endif
+  }
+
+  // On the bounded projection path clip X,Y,W are finite. Each X,Y
+  // result is either normal or +0 (see scalarProjection). Adding either
+  // sign of zero after multiplying by one cannot change those bits.
+  static bool identityNdc(const float (&ndc)[4]) {
+    auto word = [](float x) { return std::bit_cast<uint32_t>(x); };
+    const auto scale = (word(ndc[0]) ^ 0x3f800000u) | (word(ndc[1]) ^ 0x3f800000u);
+    const auto shift = (word(ndc[2]) | word(ndc[3])) & 0x7fffffffu;
+    return !(scale | shift);
+  }
+
+  // This program broadcasts only the initial ambient operation. The
+  // two triplets may differ from each other. Compare signed zeros
+  // exactly and leave non-finite values on the full RGB path.
+  static bool grayAmbient(const uint32_t* regs) {
+    if (!regs) return false;
+    const auto gray = [](const uint32_t* v) {
+      return ((v[0] ^ v[1]) | (v[0] ^ v[2])) == 0 && (v[0] & 0x7fffffffu) < 0x7f800000u;
+    };
+    return gray(regs + 68*4) && gray(regs + 69*4);
+  }
+
+  // Called after DirectionalLight and the static normal and fog proofs.
+  // The finite view reflection and these three bounded light directions
+  // keep both diffuse and specular dots ordered. Direction 3 is disabled.
+  // For a diffuse dot the smallest nonzero product is >= 2^-58
+  // (11-bit SNORM times 2^-48). The two sums can cancel to zero
+  // but cannot produce a subnormal, even without a flush-to-zero mode.
+  // A nonzero P1 starts at >= 2^-48. Each rounded cancellation can lose
+  // at most 24 more bits. Before the last of three diffuse adds, a
+  // negative accumulator still has magnitude >= 2^-120. A complete
+  // cancellation gives +0. Adding either sign of zero is thus equivalent.
+  static bool grayLighting(const uint32_t* regs) {
+    if (!grayAmbient(regs)) return false;
+    const auto base = regs[68*4] & 0x7fffffffu;
+    if (base < minMagnitude || base > maxMagnitude || (regs[69*4] & 0x7fffffffu) > maxMagnitude)
+      return false;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    auto delta = [&](unsigned index) {
+      const auto abs = vshlq_n_u32(vld1q_u32(regs + index*4), 1);
+      return vsubq_u32(abs, vdupq_n_u32(minMagnitude << 1));
+    };
+    const auto range = vmaxq_u32(vmaxq_u32(delta(71), delta(72)), delta(73));
+    return vmaxvq_u32(vsetq_lane_u32(0, range, 3)) <= ((maxMagnitude - minMagnitude) << 1);
+#else
+    for (unsigned r = 71; r < 74; ++r)
+      for (unsigned i = 0; i < 3; ++i)
+        if ((regs[r*4+i] & 0x7fffffffu) - minMagnitude > maxMagnitude - minMagnitude) return false;
+    return true;
+#endif
+  }
+
+  // DirectionalLight already proved c67.xyz normal and finite. Only
+  // the sign remains. Multiplying +0 must still give +0 in the DKSH.
+  static bool positiveSpecular(const uint32_t* regs) {
+    if (!regs) return false;
+    const auto* scale = regs + 67*4;
+    return ((scale[0] | scale[1] | scale[2]) >> 31) == 0;
+  }
+
+  // Distance from c16 to a box is bounded below by the Euclidean
+  // distance to its nearest point. A single axis often suffices. For
+  // diagonal separation use the z,x,y sum of squares, with the same
+  // 1/32 guard against subtraction, product and sqrt rounding. Each
+  // component must still fit within half the far radius. This bounds
+  // the farthest point by sqrt(3)/2 of the radius on all paths.
+  static bool middleFog(const uint32_t* regs, const float* lo, const float* hi) {
+    if (!regs || !lo || !hi) return false;
+    const auto mid = regs[43*4 + 1], far = regs[43*4 + 2];
+    if (mid < 0x3b800000u || mid >= far || far > 0x4a800000u) return false;
+    const float lower = std::bit_cast<float>(mid) * 1.03125f;
+    const float upper = std::bit_cast<float>(far) * 0.5f;
+    float nearest[3];
+    bool separated = false;
+    for (unsigned i = 0; i < 3; ++i) {
+      const auto bits = regs[16*4 + i];
+      if ((bits & 0x7fffffffu) > maxMagnitude ||
+          !(lo[i] >= -65536 && hi[i] <= 65536 && lo[i] <= hi[i])) return false;
+      const float camera = std::bit_cast<float>(bits);
+      const float a = lo[i] - camera, b = camera - hi[i];
+      if (!(a > -upper && b > -upper)) return false;
+      nearest[i] = std::max(0.f, std::max(a, b));
+      separated |= nearest[i] > lower;
+    }
+    if (separated) return true;
+    const auto nearSq = (nearest[2]*nearest[2] + nearest[0]*nearest[0]) + nearest[1]*nearest[1];
+    return nearSq > lower*lower;
+  }
+
+  static bool accepts(uint64_t vs, const uint32_t* regs) {
+    if ((vs != detail && vs != normal) || !regs) return false;
+    const auto* cam = regs + 16 * 4;
+    if (cam[3] != 0x3f800000u) return false;
+    constexpr uint32_t low = 0x39800000u, high = 0x47800000u;  // 2^-12 .. 2^16
+    for (unsigned j = 0; j < 3; ++j)
+      if ((cam[j] & 0x7fffffffu) - low > high - low) return false;
+    if (vs == detail)
+      for (unsigned i = 22; i <= 24; ++i)
+        if ((regs[4*i + 3] & 0x7fffffffu) > high) return false;
+    return true;
+  }
+};
+
 // Only for the exact TU3 triangle strips checked by the shader generator.
 // Static meshes use one position input for depth and two inputs for lighting.
 // The other programs read two unsigned byte indices into a late pose.
 struct GeometryVertex {
-  static constexpr uint32_t count = 18, paletteBytes = 256 * 3 * 16;
+  static constexpr uint32_t count = 19, paletteBytes = 256 * 3 * 16;
   // Guest bytes end at paletteBytes. Only the GPU allocation carries a
   // trailing uint4 with the two joint bounds and uniform alignment.
   static constexpr uint32_t paletteUploadBytes = paletteBytes + 256;
   static constexpr uint32_t minCoeff = 0x27800000u, maxCoeff = 0x44800000u;  // 2^-48..2^10
   static constexpr uint64_t depth = 0x14ea8c032640b5d7ull;
+  static constexpr uint64_t dualUV = BoundedView::dual;
+  // Both sets of half-precision UVs are already in their final lanes
+  // when bit 2 is clear and bit 3 is set. A nonzero UNORM8 color is at
+  // least 1/255. Its first scaled alpha must be normal for mulz at c68.w.
+  static constexpr bool dualColor(uint32_t flags, const uint32_t* rows) {
+    if (!rows || (flags & 12u) != 8u) return false;
+    const auto valid = [](uint32_t v) { return !v || (v >= 0x37800000u && v <= 0x47800000u); };
+    const auto* color = rows + 66 * 4;
+    return valid(color[0]) && valid(color[1]) && valid(color[2]) && valid(color[3]) && valid(rows[68 * 4 + 3]);
+  }
   uint64_t vertex, pixel, alternate;
   uint32_t stride;
   static constexpr uint32_t pairedOffset = LightingVertex::variants;
@@ -451,13 +762,43 @@ struct GeometryVertex {
   }
   static constexpr uint32_t curveOffset = (6 + 2 * pointCount) * pairedOffset;
   static constexpr uint32_t curveFullOffset = curveOffset + pairedOffset;
-  static constexpr uint32_t variants = curveFullOffset + pairedOffset;
+  static constexpr uint32_t rigidOffset = curveFullOffset + pairedOffset;
+  static constexpr uint32_t viewOffset(bool paired, bool curve) {
+    return rigidOffset + (1 + unsigned(!paired) + 2 * unsigned(curve)) * pairedOffset;
+  }
+  static constexpr uint32_t uvOffset(bool paired, bool curve) {
+    return viewOffset(paired, curve) + 4 * pairedOffset;
+  }
+  static constexpr uint32_t projectedOffset(bool paired) {
+    return rigidOffset + (9 + unsigned(!paired)) * pairedOffset;
+  }
+  static constexpr uint32_t middleOffset(uint32_t slot) {
+    return slot + 6 * pairedOffset;  // UV and projected-color layouts
+  }
+  static constexpr uint32_t grayOffset(uint32_t slot) {
+    return slot + 12 * pairedOffset;  // only the four UV modes
+  }
+  static constexpr uint32_t nativeOffset(uint32_t slot) {
+    return slot + 16 * pairedOffset;
+  }
+  static constexpr uint32_t variants = rigidOffset + 25 * pairedOffset;
   LightingVertex::Program programs[variants];
   bool skinned = false;
   uint8_t pairedMask = 0;
   uint32_t colorMask = 0;
 
-  // Only the two packed-color profiles have a mask. Fog bit 1 stays
+  // Additional fragment programs checked by the generator against both
+  // alpha modes. Only the dual-UV layout needs more than two consumers.
+  struct ExtraPixel { uint64_t pixel; bool paired; };
+  const ExtraPixel* extras = nullptr;
+  constexpr const ExtraPixel* extra(uint64_t ps) const {
+    if (extras)
+      for (auto* p = extras; p->pixel; ++p)
+        if (p->pixel == ps) return p;
+    return nullptr;
+  }
+
+  // Only the packed-color profiles have a mask. Fog bit 1 stays
   // set. Scroll, point lights and shadow projection remain dynamic.
   constexpr bool color(uint32_t bits) const {
     return (bits & colorMask) == 2;
@@ -466,13 +807,17 @@ struct GeometryVertex {
   // Two bits per pixel shader, one for its original program and one
   // for its material variant. The generator checks both alpha modes.
   constexpr bool paired(uint64_t ps, bool material) const {
-    if (!ps || (ps != pixel && ps != alternate)) return false;
+    if (!ps) return false;
+    if (ps != pixel && ps != alternate) {
+      const auto* p = extra(ps);
+      return p && p->paired && !material;
+    }
     const unsigned bit = (ps == pixel ? 0 : 2) + unsigned(material);
     return pairedMask & (1u << bit);
   }
 
   constexpr bool accepts(uint64_t vs, uint64_t ps) const {
-    return vs == vertex && ps && (ps == pixel || ps == alternate);
+    return vs == vertex && ps && (ps == pixel || ps == alternate || extra(ps));
   }
 
   static constexpr bool valid(const uint32_t (&words)[2]) {
@@ -502,7 +847,7 @@ struct GeometryVertex {
   // One exceptional joint can sit between two regular runs. Record the
   // first two distinct exceptions while packing. The second ends the
   // search, and every coefficient still gets copied verbatim.
-  static void pack(uint8_t* dst, const uint8_t* src, unsigned joints = 256) {
+  static void pack(uint8_t* dst, const uint8_t* src, unsigned joints = 256, uint32_t* bounds = nullptr) {
     // Joint bounds still use the same 256 sentinel and metadata slot.
     // Prefixes stop at the largest actual ID in the immutable vertex data.
     constexpr uint32_t end = paletteBytes / 48;
@@ -548,7 +893,8 @@ struct GeometryVertex {
     }
 #endif
     const uint32_t meta[] = {first, second, 0, 0};
-    std::memcpy(dst + paletteBytes, meta, sizeof(meta));
+    if (bounds) std::memcpy(bounds, meta, sizeof(meta));
+    else std::memcpy(dst + paletteBytes, meta, sizeof(meta));
   }
 };
 }  // namespace ng2::nx

@@ -1,9 +1,12 @@
 #include "src/gpu/switch_shadow.h"
 #include "resolve_read.h"
+#include "frame_pipeline.h"
 #include <cassert>
 #include <cstdio>
 #include <random>
 #include <sys/mman.h>
+
+static bool AllTrusted(uint32_t) { return true; }
 
 static void TestLateUploads() {
   constexpr uint32_t block = 2u << 20, length = 2 * block, slot = 384 << 10;
@@ -48,6 +51,17 @@ static void TestLateUploads() {
   std::fill_n(alias(raw + block - 91), 91, 0x2A);
   std::fill_n(alias(raw + block), 307201, 0x5E);
   check(block - 91, 91 + 307201);
+  // Compare two discontiguous aliases. Touch only the first and
+  // last byte of an unaligned span crossing a physical backing edge.
+  constexpr uint32_t start = block - 91, bytes = 91 + 307201;
+  assert(!shadow.Update(start, raw + start, bytes, mapped, AllTrusted).count);
+  *alias(raw + start) ^= 1;
+  *alias(raw + start + bytes - 1) ^= 1;
+  const auto edges = shadow.Update(start, raw + start, bytes, mapped, AllTrusted);
+  assert(edges.count == 2 && edges.spans[0].address == start && edges.spans[0].size == 91);
+  assert(edges.spans[1].address == start + bytes - 1 && edges.spans[1].size == 1);
+  *alias(raw + start) ^= 1;
+  *alias(raw + start + bytes - 1) ^= 1;
   // When the second piece becomes readable in the normal view, only that
   // piece may fall back to it. Its old alias holds different bytes.
   assert(mprotect(raw + block, 4096, PROT_READ | PROT_WRITE) == 0);
@@ -63,8 +77,121 @@ static void TestLateUploads() {
   std::puts("OK: late ring, nested ranges, split blocks, inaccessible pages and direct fallback");
 }
 
+static void TestLateChanges() {
+  ng2::video::SwitchShadow shadow;
+  constexpr uint32_t slot = 384u << 10, size = 3 * slot;
+  std::vector<uint8_t> src(size, 0x73), gpu(src), upload(size + 2, 0xCC);
+  auto direct = [](uint8_t*, uint32_t) -> const uint8_t* { return nullptr; };
+  shadow.Write(0, src.data(), size);
+  std::mt19937 rng(134);
+  for (unsigned round = 0; round != 600; ++round) {
+    uint32_t start = round % 3 * slot, n = slot;
+    if (round >= 6) {
+      start = rng() % (size - 1);
+      n = 1 + rng() % (size - start);
+    }
+    if (round == 3) {
+      for (auto block : {0, 3, 4, 95}) src[start + 4096 * block] ^= 1;
+    } else if (round == 4) {
+      for (unsigned i = 0; i < n; i += 8192) src[start + i] ^= 1;
+    } else if (round >= 5) {
+      const unsigned changes = rng() % 60;
+      for (unsigned i = 0; i < changes; ++i) src[start + rng() % n] ^= 1;
+    }
+    auto delta = shadow.Update(start, src.data() + start, n, direct, AllTrusted);
+    if (round < 3) assert(!delta.count);
+    if (round == 3) {
+      assert(delta.count == 3 && delta.spans[0].size == 64 && delta.spans[2].size == 64);
+      assert(delta.spans[1].address == start + 3*4096 && delta.spans[1].size == 4096 + 64);
+    }
+    if (round == 4) assert(delta.count == delta.spans.size());
+    uint32_t end = start;
+    // DMA must never source a subsequent guest write.
+    src[start] ^= 1;
+    for (unsigned j = 0; j < delta.count; ++j) {
+      const auto span = delta.spans[j];
+      assert(span.size && span.address >= end && span.address + span.size <= start + n);
+      end = span.address + span.size;
+      upload[span.size + 1] = 0xCC;
+      shadow.CopyChanged(span, upload.data() + 1);
+      assert(upload.front() == 0xCC && upload[span.size + 1] == 0xCC);
+      std::memcpy(gpu.data() + span.address, upload.data() + 1, span.size);
+    }
+    src[start] ^= 1;
+    assert(src == gpu && shadow.Matches(0, gpu.data(), size));
+  }
+  std::puts("OK: exact sparse late DMA, rotated rings, immutable snapshots and bounded command count");
+}
+
+static void TestNestedDma() {
+  using ng2::nx::LateSpan;
+  constexpr uint32_t end = 0x1c9f0000;
+  auto direct = [](uint8_t*, uint32_t) -> const uint8_t* { return nullptr; };
+  // Actual fetch lengths from Mission 20. Exercise both orders, including
+  // a boundary in the middle of a shadow page and a completely clean tail.
+  for (auto pair : {std::array<uint32_t, 2>{393216, 368640}, {393216, 356352},
+                    {780672, 779952}, {779952, 779232}}) {
+    ng2::video::SwitchShadow shadow;
+    const uint32_t base = end - pair[0];
+    std::vector<uint8_t> original(pair[0], 0x46), guest(original), gpu(original);
+    shadow.Write(base, original.data(), original.size());
+    for (unsigned f = 0; f < 20; ++f) {
+      if (f % 4) {
+        guest.front() ^= 1;
+        guest.back() ^= 1;
+        guest[pair[0] - pair[1]] ^= 1;
+      }
+      LateSpan first{end - pair[f & 1], pair[f & 1]};
+      LateSpan next{end - pair[1 - (f & 1)], pair[1 - (f & 1)]};
+      auto expected = original;
+      for (const auto& full : {first, next})
+        std::memcpy(expected.data() + (full.address - base), guest.data() + (full.address - base), full.size);
+      assert(next.trim(first.address, first.size, 1, [](auto...) { return true; }));
+      assert(next.size == (f & 1 ? pair[0] - pair[1] : 0));
+      const auto delta = shadow.Update(first.address, guest.data() + (first.address - base),
+                                       first.size, direct, AllTrusted);
+      for (unsigned i = 0; i < delta.count; ++i) {
+        auto span = delta.spans[i];
+        shadow.CopyChanged(span, gpu.data() + (span.address - base));
+      }
+      if (next.size) shadow.UploadSnapshot(next.address, guest.data(), gpu.data(), next.size, direct);
+      assert(gpu == expected && shadow.Matches(base, expected.data(), original.size()));
+    }
+  }
+  std::puts("OK: overlapping 384 and 768 KiB ring views match full DMA in both orders");
+}
+
+static void TestLateInvalidation() {
+  // Two overlapping views differ by 720 bytes. A write immediately
+  // before the larger tail shares its first 4 KiB page. Even without
+  // any shadow differences this first fragment MUST be restored.
+  constexpr uint32_t start = 0x1c931680, n = 780672, page = 4096;
+  constexpr uint32_t leading = page - start % page;
+  ng2::video::SwitchShadow shadow;
+  std::vector<uint8_t> bytes(n, 0x46), gpu(bytes);
+  shadow.Write(start, bytes.data(), n);
+  auto direct = [](uint8_t*, uint32_t) -> const uint8_t* { return nullptr; };
+  auto known = [](uint32_t at) { return at / page != (start - 720) / page; };
+  auto delta = shadow.Update(start, bytes.data(), n, direct, known);
+  assert(delta.forced == leading && delta.count == 1);
+  assert(delta.spans[0].address == start && delta.spans[0].size == leading);
+  gpu[leading-1] ^= 1;
+  bytes[n-1] ^= 1;
+  delta = shadow.Update(start, bytes.data(), n, direct, known);
+  assert(delta.forced == leading && delta.count == 2);
+  for (unsigned i = 0; i < delta.count; ++i)
+    shadow.CopyChanged(delta.spans[i], gpu.data() + (delta.spans[i].address - start));
+  assert(gpu == bytes);
+  delta = shadow.Update(start, bytes.data(), n, direct, [](uint32_t) { return false; });
+  assert(delta.count == 1 && delta.forced == n && delta.spans[0].size == n);
+  std::puts("OK: late baseline invalidation, forced partial page and complete fallback");
+}
+
 int main() {
+  TestLateInvalidation();
   TestLateUploads();
+  TestLateChanges();
+  TestNestedDma();
   {
     ng2::video::SwitchShadow sparse;
     constexpr uint32_t page = 256 << 10;

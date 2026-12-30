@@ -90,7 +90,7 @@ struct Camera {
     return true;
   }
 
-  float distance(Vec center) const {
+  float distance(Vec center, float* distances = nullptr) const {
     Vec p = reverse(vsetq_lane_f32(0, vsubq_f32(center, origin), 3));
     Vec u = DotRows(vmulq_f32(left[0], p), vmulq_f32(left[1], vrev64q_f32(p)),
                     vmulq_f32(left[2], vextq_f32(p, p, 2)), vmulq_f32(left[3], reverse(p)));
@@ -100,7 +100,63 @@ struct Camera {
     auto a = DotRows(vmulq_f32(planes[0], v), vmulq_f32(planes[1], v), vmulq_f32(planes[2], v),
                      vmulq_f32(planes[3], v));
     auto b = vpaddq_f32(vmulq_f32(planes[4], v), vmulq_f32(planes[5], v));
-    return std::max(vmaxvq_f32(a), vmaxv_f32(vpadd_f32(vget_low_f32(b), vget_high_f32(b))));
+    auto tail = vpadd_f32(vget_low_f32(b), vget_high_f32(b));
+    if (distances) {
+      vst1q_f32(distances, a);
+      vst1_f32(distances + 4, tail);
+    }
+    return std::max(vmaxvq_f32(a), vmaxv_f32(tail));
+  }
+};
+
+// Point-centered spheres in TU3's 112-byte effect stream. Rotation and
+// scale affect the basis only. With an exactly zero local center the
+// transformed point is the translation and the radius is passed unchanged.
+class PointBatch {
+  Camera camera;
+  float radius{};
+  uint8_t* scratch = nullptr;
+
+ public:
+  enum class Path { Original, Outside, Inside };
+
+  // The visible path still calls the original stream writer. It must not
+  // take its early exit before another point restores the temporary state.
+  static bool canAppend(const uint8_t* stream) {
+    const uint32_t ring = BigWord(stream + 124);
+    const uint32_t capacity = BigWord(stream + 180);
+    return ring < 3 && capacity <= INT32_MAX && BigWord(stream + 112 + ring * 4) < capacity;
+  }
+
+  // The caller copied the view and sphere once before entering the loop.
+  // Obtain the actual plane coefficients after the first complete test.
+  void observe(uint8_t* stack, float scale) {
+    scratch = nullptr;
+    const auto sphere = BigFloats(stack + 288);
+    radius = sphere[3];
+    if (sphere[0] == 0 && sphere[1] == 0 && sphere[2] == 0 &&
+        radius >= 0 && radius < 128 && std::abs(scale) <= 128 &&
+        camera.prepare(stack + 432, stack - 464 + 160))
+      scratch = stack - 464 + 256;
+  }
+
+  Path classify(const uint8_t* record) const {
+    if (!scratch) return Path::Original;
+    // TU3 replaces the fourth word with the homogeneous coordinate 1.
+    const auto p = vsetq_lane_f32(1, BigFloats(record), 3);
+    if (!bounded(p, 512) || !bounded(BigFloats(record + 32), 4096)) return Path::Original;
+    float distances[6];
+    const float d = camera.distance(p, distances);
+    // TU3 returns 1 immediately after all six tests if the entire sphere
+    // is inside. Leave tangencies and every edge/segment test to TU3.
+    if (!(d > radius || d < -radius)) return Path::Original;
+    // Match the scratch stores through the first separating plane. Later
+    // spheres can return sooner and leave the other distances in place.
+    for (unsigned i = 0; i < 6; ++i) {
+      StoreFloats(scratch + i * 16, vdupq_n_f32(distances[i]));
+      if (distances[i] > radius) return Path::Outside;
+    }
+    return Path::Inside;
   }
 };
 

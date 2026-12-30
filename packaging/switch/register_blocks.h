@@ -7,6 +7,45 @@
 #endif
 
 namespace ng2::nx {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+// Four bit-exact float4 comparisons. Reuse the deltas from the producer's
+// 64-byte comparison. Signed zeros and NaN payloads are significant.
+inline unsigned changedRows(uint8x16_t a, uint8x16_t b, uint8x16_t c, uint8x16_t d) {
+  const auto ab = vpmaxq_u32(vreinterpretq_u32_u8(a), vreinterpretq_u32_u8(b));
+  const auto cd = vpmaxq_u32(vreinterpretq_u32_u8(c), vreinterpretq_u32_u8(d));
+  const uint32x4_t weights{1, 2, 4, 8};
+  return vaddvq_u32(vandq_u32(weights, vcgtq_u32(vpmaxq_u32(ab, cd), vdupq_n_u32(0))));
+}
+#endif
+// Draw and inline replay only read part of the device shadow. A change
+// still sends the entire 64-byte block, including the other words, and
+// the next non-draw record checks the full window against that snapshot.
+template<class Emit>
+inline void changedDrawRegisters(const uint8_t* dev, const uint8_t* shadow, Emit emit) {
+  auto check = [&](unsigned offset, unsigned size) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    auto diff = [&](unsigned i) { return veorq_u8(vld1q_u8(dev + i), vld1q_u8(shadow + i)); };
+    auto delta = diff(offset);
+    if (size >= 32) delta = vorrq_u8(delta, diff(offset + 16));
+    if (size == 48) delta = vorrq_u8(delta, diff(offset + 32));
+    if (size == 64) delta = vorrq_u8(delta, vorrq_u8(diff(offset + 32), diff(offset + 48)));
+    if (!vmaxvq_u32(vreinterpretq_u32_u8(delta))) return;
+#else
+    if (!std::memcmp(dev + offset, shadow + offset, size)) return;
+#endif
+    emit(offset & ~63u);
+  };
+  check(0x2780, 32);  // shader booleans
+  check(0x28c0, 64);  // 2100..210c
+  check(0x2900, 64);  // 210d..2114, 2180..2184, 2200..2202
+  check(0x2940, 48);  // 2203..220b
+  check(0x29b0, 16);  // trace reads 2293, 2300, 2301
+  check(0x29c0, 16);  // 2302 vertex control
+  check(0x2a50, 16);  // 2380..2383 polygon offsets
+  check(0x2e20, 16);  // declaration pointer
+  check(0x2e40, 16);  // scissor enable
+}
+
 // One independent difference bit for each 64-byte guest register block.
 // Pairwise maxima reduce all four blocks before crossing into scalar code.
 inline uint32_t changedRegisters(const uint8_t* a, const uint8_t* b) {

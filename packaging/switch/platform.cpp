@@ -13,6 +13,7 @@
 #include "mission_reads.h"
 #include "settings.h"
 #include "frame_stats.h"
+#include "texture_schedule.h"
 #include "render_rings.h"
 #include "resolve_read.h"
 #include "controls.h"
@@ -43,7 +44,7 @@ std::array<Plane, 12> planes;
 std::atomic<uint32_t> nextPlane{};
 std::atomic<int64_t> fullscreen{};
 std::atomic<uint64_t> logicTicks{};
-std::atomic<int64_t> jobPostNs{}, frameReadyNs{};
+std::atomic<int64_t> jobPostNs{}, frameReadyNs{}, firstReadyNs{};
 std::atomic<uint32_t> jobPosts{};
 // One maximum per size class per swap. The workers overlap, so adding
 // their elapsed times would overstate the effect on presentation.
@@ -63,7 +64,9 @@ std::atomic<uint64_t> lateDirectBytes{};
 std::atomic<uint32_t> sceneEvent{};
 std::atomic<uint32_t> scenario{}, buttons{};
 std::atomic<int64_t> logicCpu{-1};
-std::atomic<bool> chapterOne{}, opening{}, preparingChapter{}, preparingMission{};
+std::atomic<bool> chapterOne{}, chapterCard{}, opening{}, preparingChapter{}, streamingTextures{};
+std::atomic<uint32_t> textureLoad{};
+std::atomic<uint32_t> loadingMission{};
 
 enum class ReadKind { Resolve, Sample, Late };
 #ifdef __SWITCH__
@@ -240,19 +243,66 @@ void ng2::nx::FinishPlacementBatch(int64_t start, uint32_t count) {
 }
 
 void ng2::nx::ObserveFrameReady() {
-  frameReadyNs.store(ClockNs(), std::memory_order_relaxed);
+  const auto now = ClockNs();
+  int64_t empty = 0;
+  firstReadyNs.compare_exchange_strong(empty, now, std::memory_order_relaxed);
+  frameReadyNs.store(now, std::memory_order_relaxed);
 }
 
 void ng2::nx::ObserveLogicFrame() {
+  scriptTrace.logicBegin = ClockNs();
   logicCpu.store(SampleCpu(CpuRole::Logic), std::memory_order_relaxed);
   logicTicks.fetch_add(1, std::memory_order_relaxed);
+}
+
+void ng2::nx::LogLogicKick() {
+  auto& tr = scriptTrace;
+  if (tr.logicBegin) {
+    const auto kick = ClockNs();
+    static thread_local std::string rows;
+    static thread_local unsigned count;
+    if (rows.empty()) rows.reserve(640);
+    if (count) rows += ',';
+    fmt::format_to(std::back_inserter(rows), "{}/{}/{}/{}/{}",
+                   logicTicks.load(std::memory_order_relaxed), tr.logicBegin, kick,
+                   tr.handoff, tr.vblank);
+    if (++count == 8) {
+      REXLOG_INFO("NG2 NX kick tick_ns={}", rows);
+      rows.clear();
+      count = 0;
+    }
+  }
+  tr.logicBegin = tr.handoff = tr.vblank = 0;
+}
+
+static thread_local uint64_t lastSwapAttempt;
+
+void ng2::nx::LogPassDecision(PassDecision decision, int64_t shift, int64_t drift,
+                              int64_t left, int64_t elapsed, int64_t front, int64_t backend,
+                              int64_t step, uint32_t queued, int64_t margin,
+                              int64_t tolerance, uint32_t inFlight) {
+  // Signed nanoseconds relative to the two windows. Do not compare the
+  // device timestamp domain with the host clock.
+  if (!lastSwapAttempt) return;
+  static thread_local std::string rows;
+  static thread_local unsigned count;
+  if (rows.empty()) rows.reserve(1152);
+  if (count) rows += ',';
+  fmt::format_to(std::back_inserter(rows), "{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}",
+                 lastSwapAttempt, unsigned(decision), shift, drift, left, elapsed,
+                 front, backend, step, queued, margin, tolerance, inFlight);
+  if (++count == 8) {
+    REXLOG_INFO("NG2 NX cadence attempt_ns={}", rows);
+    count = 0;
+    rows.clear();
+  }
 }
 
 ng2::nx::SwapSample ng2::nx::CaptureSwap(int64_t queuedNs, bool threaded) {
   static uint64_t attempt = 0;
   // Link events by their times, not by assuming a fixed number of worker
   // batches per logic tick. A zero means no event in this swap window.
-  struct Entry { uint32_t posts; int64_t job, ready, small, large; };
+  struct Entry { uint32_t posts; int64_t job, ready, small, large, first; };
   static std::array<Entry, 32> events;
   static int64_t previous;
   const auto now = ClockNs();
@@ -260,13 +310,23 @@ ng2::nx::SwapSample ng2::nx::CaptureSwap(int64_t queuedNs, bool threaded) {
   events[attempt % events.size()] = {jobPosts.exchange(0, std::memory_order_relaxed),
       age(jobPostNs.load(std::memory_order_relaxed)), age(frameReadyNs.load(std::memory_order_relaxed)),
       shortPlacementNs.exchange(0, std::memory_order_relaxed),
-      longPlacementNs.exchange(0, std::memory_order_relaxed)};
+      longPlacementNs.exchange(0, std::memory_order_relaxed),
+      firstReadyNs.exchange(0, std::memory_order_relaxed)};
   previous = now;
   if ((attempt + 1) % events.size() == 0) {
     std::string data;
     data.reserve(1024);
     for (const auto& e : events) fmt::format_to(std::back_inserter(data), "{},{},{}/", e.posts, e.job, e.ready);
     REXLOG_INFO("NG2 NX jobs first={} last={} count_jobAgeNs_readyAgeNs={}",
+                attempt + 2 - events.size(), attempt + 1, data);
+    // Another writer can store the same ready bit after rendering began.
+    // Keep the original last-store metric and the first timestamp separately.
+    data.clear();
+    for (const auto& e : events) {
+      if (!data.empty()) data.push_back(',');
+      fmt::format_to(std::back_inserter(data), "{}", e.first);
+    }
+    REXLOG_INFO("NG2 NX ready first={} last={} first_ns={}",
                 attempt + 2 - events.size(), attempt + 1, data);
     if (std::any_of(events.begin(), events.end(), [](const Entry& e) { return e.small || e.large; })) {
       data.clear();
@@ -279,12 +339,32 @@ ng2::nx::SwapSample ng2::nx::CaptureSwap(int64_t queuedNs, bool threaded) {
   // frame behind. The SDK keep-alive swap is counted independently.
   const auto decision = pendingScene;
   pendingScene = Tu3Scene::Unknown;
+  lastSwapAttempt = attempt + 1;
   const auto effective = decision != Tu3Scene::Unknown && Load32(0x83C07880) != 0
                              ? Tu3Scene::Reused : decision;
-  return {queuedNs, SampleCpu(CpuRole::Producer), logicCpu.load(std::memory_order_relaxed),
+  const SwapSample sample{queuedNs, SampleCpu(CpuRole::Producer), logicCpu.load(std::memory_order_relaxed),
           ++attempt, logicTicks.load(std::memory_order_relaxed),
           sceneEvent.load(std::memory_order_relaxed), scenario.load(std::memory_order_relaxed),
           buttons.load(std::memory_order_relaxed), unsigned(threaded), effective};
+  auto& tr = scriptTrace;
+  if (tr.renderBegin) {
+    // Capture both passes independently. Never infer an unobserved second
+    // picture from the script rate or treat a missing observation as zero.
+    static thread_local std::string rows;
+    static thread_local unsigned count;
+    if (rows.empty()) rows.reserve(1408);
+    if (count) rows += ',';
+    fmt::format_to(std::back_inserter(rows), "{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}",
+                   sample.attempt, sample.tick, tr.pass, tr.alphaPpm, tr.renderBegin,
+                   tr.passBegin, tr.prepared, queuedNs, tr.predicted, tr.frameWait, tr.fence);
+    if (++count == 8) {
+      REXLOG_INFO("NG2 NX picture attempt_ns={}", rows);
+      rows.clear();
+      count = 0;
+    }
+  }
+  tr.renderBegin = tr.frameWait = tr.fence = 0;
+  return sample;
 }
 
 bool ng2::nx::ReuseRenderRing(uint32_t lr, uint32_t address, uint32_t size, uint32_t prot) {
@@ -315,6 +395,18 @@ void ng2::nx::NoteDisplayedFrame() {
 void ng2::nx::ObservePresent(int64_t nowNs, bool success, bool keepAlive,
                              int64_t acquireNs, int64_t presentNs, const FrameDetails& details) {
   static FrameStats stats;
+  if (success && !keepAlive && details.source.attempt) {
+    static std::string deliveries;
+    static unsigned count;
+    if (count) deliveries += ',';
+    fmt::format_to(std::back_inserter(deliveries), "{}/{}/{}/{}", details.source.attempt,
+                   nowNs - presentNs, nowNs, details.paceNs);
+    if (++count == 16) {
+      REXLOG_INFO("NG2 NX delivery attempt_ns={}", deliveries);
+      deliveries.clear();
+      count = 0;
+    }
+  }
   if (success && !keepAlive)
     CollectSample(details, nowNs, acquireNs, presentNs, DisplayedFrames());
   const auto state = sceneEvent.load(std::memory_order_relaxed);
@@ -390,13 +482,18 @@ void ng2::nx::ObservePresent(int64_t nowNs, bool success, bool keepAlive,
 REX_EXTERN(__imp__sub_82445080);
 REX_HOOK_RAW(sub_82445080) {
   const auto stage = ng2::guest::Load16(0x842B033E);
+  ng2::nx::missionReads().archives.clear();
   const bool first = stage == 9;
-  // TU3 missions 01 and 09. End at the first live HUD, independently
-  // of perf.flag and without entering the chapter's cutscene scheduler.
-  preparingMission.store(stage == 62 || stage == 61, std::memory_order_relaxed);
+  // Keep the load profile independent of the optional telemetry scenario.
+  loadingMission.store(ng2::nx::MissionLoad(stage) ? stage : 0, std::memory_order_relaxed);
   if (ng2::nx::perfEnabled)
     scenario.store(ng2::guest::Load16(0x842B033E), std::memory_order_relaxed);
   chapterOne.store(first, std::memory_order_relaxed);
+  const auto entry = ng2::guest::Load16(0x842B033C);
+  chapterCard.store(first && entry == 0xFFFF, std::memory_order_relaxed);
+  streamingTextures.store(false, std::memory_order_relaxed);
+  textureLoad.store((textureLoad.load(std::memory_order_relaxed) + 2u) | 1u,
+                    std::memory_order_relaxed);
   preparingChapter.store(first, std::memory_order_relaxed);
   opening.store(false, std::memory_order_relaxed);
   if (first) {
@@ -406,8 +503,7 @@ REX_HOOK_RAW(sub_82445080) {
 #endif
     });
   }
-  REXLOG_INFO("NG2 NX: scenario {} entry {:04X}", ng2::guest::Load16(0x842B033E),
-              ng2::guest::Load16(0x842B033C));
+  REXLOG_INFO("NG2 NX: scenario {} entry {:04X}", stage, entry);
   rex::FlushLogging();
   __imp__sub_82445080(ctx, base);
 }
@@ -416,12 +512,20 @@ bool ng2::nx::OpeningActive() {
   return opening.load(std::memory_order_relaxed);
 }
 
-bool ng2::nx::PreparingMission() {
-  return preparingMission.load(std::memory_order_relaxed);
+uint32_t ng2::nx::LoadingMission() {
+  return loadingMission.load(std::memory_order_relaxed);
 }
 
 bool ng2::nx::PreparingChapter() {
   return preparingChapter.load(std::memory_order_relaxed);
+}
+
+bool ng2::nx::StreamingTextures() {
+  return streamingTextures.load(std::memory_order_relaxed);
+}
+
+uint32_t ng2::nx::TextureLoad() {
+  return textureLoad.load(std::memory_order_relaxed);
 }
 
 void ng2::nx::ObserveFrame(bool hud, bool menu, bool cutscene, uint16_t event, uint32_t pressed) {
@@ -429,6 +533,23 @@ void ng2::nx::ObserveFrame(bool hud, bool menu, bool cutscene, uint16_t event, u
   static unsigned previous = 0;
   static uint16_t previousEvent = 0xFFFF;
   const unsigned phase = unsigned(hud) | unsigned(menu) << 1 | unsigned(cutscene) << 2;
+  const bool playing = hud && !menu && !cutscene;
+  if (streamingTextures.load(std::memory_order_relaxed) != playing) {
+    // A checkpoint can go directly to gameplay without opening event 3.
+    // End its loading window even when the previous HUD phase was identical.
+    if (playing) {
+      textureLoad.fetch_and(~1u, std::memory_order_relaxed);
+      loadingMission.store(0, std::memory_order_relaxed);
+    }
+    streamingTextures.store(playing, std::memory_order_relaxed);
+  }
+  if (preparingChapter.load(std::memory_order_relaxed)) {
+    static ChapterHud chapterHud;
+    const bool fromCard = chapterCard.load(std::memory_order_relaxed);
+    if (chapterHud.release(TextureLoad() >> 1, playing, fromCard, event) &&
+        preparingChapter.exchange(false, std::memory_order_relaxed))
+      missionReads().cancelChapter();
+  }
   const bool changed = previous != phase || (cutscene && event != previousEvent);
   if (perfEnabled) buttons.store(pressed, std::memory_order_relaxed);
 #ifdef NG2_NX_SMOKE
@@ -441,12 +562,10 @@ void ng2::nx::ObserveFrame(bool hud, bool menu, bool cutscene, uint16_t event, u
       ++openingTicks == 360 && cutscene && event == 3)
     missionReads().allowChapterReads();
   if (changed) {
-    if (hud && !menu && !cutscene) preparingMission.store(false, std::memory_order_relaxed);
     const bool active = chapterOne.load(std::memory_order_relaxed) && cutscene && event == 3;
     const bool wasOpening = opening.exchange(active, std::memory_order_relaxed);
     if (active && !wasOpening) openingTicks = 0;
-    if (wasOpening && !active) {
-      preparingChapter.store(false, std::memory_order_relaxed);
+    if (wasOpening && !active && preparingChapter.exchange(false, std::memory_order_relaxed)) {
       missionReads().cancelChapter();
     }
     previous = phase;
@@ -461,6 +580,38 @@ void ng2::nx::ObserveFrame(bool hud, bool menu, bool cutscene, uint16_t event, u
   // Read the same TU3 actor fields as room_jump.cpp. No test placements,
   // health changes or automatic inputs are made by the observer.
   constexpr uint32_t actor = 0x8565B4F0, pos = actor + 0x270;
+  static CombatEvents events;
+  const uint16_t stage = Load16(0x85028920), maxHp = Load16(actor + 0x591C);
+  if (changed || !maxHp || maxHp == 0xffff) events = {};
+  if (!stage || stage == 0xffff || !maxHp || maxHp == 0xffff) return;
+  // Record transitions before the throttled player sample, using the
+  // same logic tick as CaptureSwap. No guest state is written.
+  const auto tick = logicTicks.load(std::memory_order_relaxed);
+  const auto energy = Load16(actor + 0x5942);
+  const float y = LoadFloat(pos + 4);
+  // Keep route samples on the observing thread. The presenting thread
+  // may already be several pictures behind this tick.
+  static thread_local std::string positions;
+  static thread_local unsigned positionCount;
+  static thread_local uint64_t positionTick = 0;
+  if (tick && tick != positionTick) {
+    positionTick = tick;
+    if (positionCount) positions += ',';
+    fmt::format_to(std::back_inserter(positions), "{}/{}/{:.3f}/{:.3f}/{:.3f}",
+                   tick, stage, LoadFloat(pos), y, LoadFloat(pos + 8));
+    if (++positionCount == 16) {
+      REXLOG_INFO("NG2 NX route tick_stage_xyz={}", positions);
+      positions.clear();
+      positionCount = 0;
+    }
+  }
+  const auto hit = events.observe(tick, stage, Load16(actor + 0x5940), energy, pressed, y);
+  if (hit.spend)
+    REXLOG_INFO("NG2 NX action ninpo_spend tick={} stage={} used={} left={}", tick, stage, hit.spend, energy);
+  if (hit.candidate || hit.fall)
+    REXLOG_INFO("NG2 NX action {} tick={} stage={} finish={} peak={:.3f} previous_y={:.3f} y={:.3f} state={:08X}",
+                hit.candidate ? "izuna_candidate" : "fall", tick, stage, hit.finish, hit.peak,
+                hit.previousY, y, Load32(0x84F11FF0 + 2524));
   static int64_t nextSample = 0;
   const int64_t now = NowMs();
 #ifdef NG2_NX_SMOKE
@@ -470,8 +621,6 @@ void ng2::nx::ObserveFrame(bool hud, bool menu, bool cutscene, uint16_t event, u
   if (!changed && now < nextSample) return;
   nextSample = now + 3000;
 #endif
-  const uint16_t stage = Load16(0x85028920), maxHp = Load16(actor + 0x591C);
-  if (!stage || stage == 0xFFFF || !maxHp || maxHp == 0xFFFF) return;
   REXLOG_INFO("NG2 NX: player stage={} hp={}/{} pos={:.3f},{:.3f},{:.3f} pad={:08X}",
               stage, Load16(actor + 0x591E), maxHp, LoadFloat(pos), LoadFloat(pos + 4),
               LoadFloat(pos + 8), pressed);

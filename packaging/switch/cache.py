@@ -219,7 +219,7 @@ def embed_geometry(name, program, three, mode):
     path, raw = shader(name)
     base = (OUT/'nx'/f'{program[0]:016x}_vs.hlsl').read_text()
     assert path.with_suffix('.hlsl').read_text() == geometry_vertex(base, program, three, mode)
-    check_geometry(raw[16:16+struct.unpack_from('<I', raw, 8)[0]].decode(), program, mode)
+    check_geometry(raw[16:16+struct.unpack_from('<I', raw, 8)[0]].decode(), program, mode, three)
     embed(name, path)
     cpp.append(f'extern const uint8_t {name}[];')
     return name, len(raw)

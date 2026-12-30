@@ -22,6 +22,14 @@ class FrameEvent {
   bool parked_ = false;
 
  public:
+  // A missed hint only loses a speculative check. Never stall the issuer.
+  void TrySignal() {
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock || !parked_) return;
+    lock.unlock();
+    cv_.notify_one();
+  }
+
   void Signal() {
     {
       std::lock_guard lock(mutex_);

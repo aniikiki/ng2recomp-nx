@@ -28,6 +28,22 @@ void CollectSample(const FrameDetails& frame, int64_t nowNs, int64_t acquireNs, 
                    uint64_t displayed);
 void LogSamples(uint64_t sequence, uint64_t endFrame, uint32_t count);
 SwapSample CaptureSwap(int64_t queuedNs, bool threaded);
+// Each thread accumulates only its own waits. The logic clock is indexed by
+// tick, the render clock by attempt (one or two pictures per script tick).
+struct ScriptTrace {
+  int64_t logicBegin{}, handoff{}, vblank{};
+  int64_t frameWait{}, fence{}, renderBegin{}, prepared{}, passBegin{}, predicted{};
+  uint32_t pass{}, alphaPpm{};
+};
+inline thread_local ScriptTrace scriptTrace{};
+void LogLogicKick();
+// All fields on this path belong to the same submitting thread. The
+// replay thread can already be ahead when the next decision is logged.
+enum class PassDecision : uint8_t { Continue, Prepare, Queue, Horizon, Deadline, Quit };
+void LogPassDecision(PassDecision decision, int64_t shift = 0, int64_t drift = 0,
+                     int64_t left = 0, int64_t elapsed = 0, int64_t front = 0,
+                     int64_t backend = 0, int64_t step = 0, uint32_t queued = 0,
+                     int64_t margin = 0, int64_t tolerance = 0, uint32_t inFlight = 0);
 // Accessed by the worker only, or by the inline renderer when it is disabled.
 inline SwapSample workerSwap{};
 struct SwapProgress {
@@ -44,7 +60,11 @@ void NoteDisplayedFrame();
 uint64_t DisplayedFrames();
 bool OpeningActive();
 bool PreparingChapter();
-bool PreparingMission();
+bool StreamingTextures();
+// Scenario serial in the upper bits, low bit set until the first playable HUD.
+uint32_t TextureLoad();
+uint32_t LoadingMission();
+inline bool PreparingMission() { return LoadingMission() != 0; }
 bool CopyTexturePages(uint8_t* dst, uint32_t offset, uint32_t bytes);
 #ifdef __SWITCH__
 void ConfigureAppCores();

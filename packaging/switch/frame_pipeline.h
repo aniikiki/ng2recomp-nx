@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #ifdef NG2_NX_SMOKE
 #include <cstdlib>
 #endif
@@ -48,11 +49,30 @@ inline void packGammaPairs(const uint16_t (&table)[3][256], uint16_t* out) {
   }
 }
 
+// All three slots report absolute timestamps from the same device.
+// The interval between lists can include transfers and queue waits.
+// A missing attempt or clock discontinuity breaks the comparison.
+struct GpuTimeline {
+  uint64_t previous = 0, end = 0;
+  std::optional<uint64_t> observe(uint64_t attempt, uint64_t start, uint64_t finish) {
+    if (!attempt || !start || finish < start) {
+      previous = end = 0;
+      return {};
+    }
+    std::optional<uint64_t> gap;
+    if (previous && previous + 1 == attempt && start >= end) gap = start - end;
+    previous = attempt;
+    end = finish;
+    return gap;
+  }
+};
+
 // Query 0 and 1 always bracket the list. Allocate the other indices
 // consecutively, as a Vulkan query of an unwritten slot can block forever.
 // The enum gives wire order, not the order in which the game draws passes.
 enum class GpuPhase : uint8_t {
-  Shadow, Horizontal, Vertical, Scene, Tone, Composite, Ui, Present, Readback, Blit, Count
+  Shadow, Horizontal, Vertical, Scene, Tone, Composite, Ui, Present, Readback, Blit, CompositeDone,
+  Focus, FocusDone, Count
 };
 // Keep draw pairs independent of the pass timeline. A pair brackets
 // one actual draw and never represents all draws of that type.
@@ -61,17 +81,86 @@ struct GpuStages {
   struct Draw {
     uint32_t count = 0, pick = 0, begin = 0;
     uint64_t pixel = 0;
+    // Correlate an existing timestamp pair with the actual Swap result.
+    // A rigid stream or repeated quad is a geometry class, not an actor ID.
+    uint64_t palette = 0;
+    const char* path = nullptr;
+    bool indirect = false;
   };
   static constexpr uint32_t classes = uint32_t(SceneKind::Count);
-  static constexpr uint32_t capacity = 2 + uint32_t(GpuPhase::Count) + 2 * classes;
+  // A probe is a contiguous run of actual commands with the same
+  // shaders and texture, never an estimate of all draws in the class.
+  struct Effect {
+    uint64_t pixel = 0, vertex = 0;
+    uint32_t texture = 0, count = 0, pick = 0, begin = 0, commands = 0, draws = 0;
+    uint64_t scissorPixels = 0;
+  };
+  static constexpr uint32_t effects = 5;
+  static constexpr uint32_t capacity = 2 + uint32_t(GpuPhase::Count) + 2 * (classes + effects);
+  std::array<Effect, effects> fx{};
+  // At most one additional samples-passed query on a sampled frame.
+  // The other counters remain dedicated to non-overlapping effect runs.
+  static constexpr uint32_t counters = effects + 1;
+  uint32_t coverageKind = classes;
+  std::array<uint8_t, capacity> coverage{};
+  static constexpr unsigned kind(uint64_t ps) {
+    switch (ps) {
+      case 0x3fbfe20cd1cca7f5ULL: return 0;
+      case 0x6f7368cce12b52a9ULL: return 1;
+      case 0x8c68b792aaddd9f8ULL: return 2;
+      case 0xc7f64b7edffa560eULL: return 3;
+      default: return 4;  // Other transparent scene geometry.
+    }
+  }
+  void rotateEffects(uint32_t frame, const uint32_t (&previous)[effects]) {
+    if (!sample) return;
+    for (unsigned i = 0; i < effects; ++i) {
+      const uint32_t h = ((frame >> 2) * 2246822519u) ^ (i * 2654435769u);
+      fx[i].pick = uint32_t((uint64_t(h) * previous[i]) >> 32);
+    }
+  }
+  // The end timestamp is always paired. Move it only off an unpublished
+  // preceding command. A Send, barrier or descriptor write ends the run.
+  bool effect(uint64_t ps, uint64_t vs, uint32_t texture, uint32_t area, bool merged,
+              uint32_t* lastEnd, uint32_t& begin, uint32_t& end) {
+    if (!sample || !ps) return false;
+    auto& e = fx[kind(ps)];
+    const bool same = e.begin && lastEnd && *lastEnd == e.begin + 1 &&
+                      ps == e.pixel && vs == e.vertex && texture == e.texture;
+    if (merged) {
+      if (same) { ++e.draws; e.scissorPixels += area; }
+      return false;
+    }
+    const auto ordinal = e.count++;
+    if (begin != UINT32_MAX || end != UINT32_MAX) return false;
+    if (same) {
+      end = *lastEnd;
+      *lastEnd = UINT32_MAX;
+    } else {
+      if (e.begin || ordinal != e.pick) return false;
+      e.pixel = ps;
+      e.vertex = vs;
+      e.texture = texture;
+      e.begin = begin = used++;
+      end = used++;
+      coverage[begin] = coverage[end] = uint8_t(kind(ps) + 1);
+    }
+    ++e.draws;
+    ++e.commands;
+    e.scissorPixels += area;
+    return true;
+  }
   std::array<Draw, classes> draws{};
   std::array<uint8_t, uint32_t(GpuPhase::Count)> index{};
   uint32_t used = 2;
+  // Only the per-draw and coverage probes rotate. Pass boundaries are
+  // needed on every recorded frame, including a single loading hitch.
   bool sample = false;
 
   void rotate(uint32_t frame, const uint32_t (&previous)[classes]) {
     sample = (frame & 3) == 0;
     if (!sample) return;
+    coverageKind = (frame >> 2) % classes;
     for (uint32_t i = 0; i < classes; ++i) {
       // Rotate across the previous sampled frame's range. If the next
       // frame is shorter the probe stays absent. Never issue an unpaired
@@ -86,12 +175,14 @@ struct GpuStages {
     if (d.count++ != d.pick || d.begin) return 0;
     d.pixel = ps;
     d.begin = used;
+    if (uint32_t(kind) == coverageKind)
+      coverage[used] = coverage[used+1] = counters;
     used += 2;
     return d.begin;
   }
   uint32_t mark(GpuPhase phase) {
     auto& i = index[uint32_t(phase)];
-    if (i || (!sample && phase != GpuPhase::Readback)) return 0;
+    if (i) return 0;
     return i = uint8_t(used++);
   }
   uint32_t readback() const { return index[uint32_t(GpuPhase::Readback)]; }
@@ -114,15 +205,16 @@ inline bool fullPicture(const uint8_t* data, uint32_t bytes, bool quad, unsigned
   return true;
 }
 
-// Exact TU3 pairs which can replace the previous contents of a small
+// Exact TU3 pairs which can replace the previous contents of a post-process
 // surface. Retain all original samples, blend equations and draw order.
 struct SmallPass {
-  enum Kind : uint8_t { None, Red128, Color128, Extract, Gaussian, Combine };
+  enum Kind : uint8_t { None, Red128, Color128, Extract, Gaussian, Combine, Focus };
   Kind kind = None;
   static constexpr SmallPass identify(uint64_t vs, uint64_t ps) {
     if (vs == 0x815df1b3ccbfaa4eULL) {
       if (ps == 0x0c1a522c8a587c92ULL || ps == 0x940e2516ad982497ULL) return {Red128};
       if (ps == 0xc3da37c2489a55e0ULL) return {Color128};
+      if (ps == 0x9fca50359d3f1717ULL) return {Focus};
     } else if (vs == 0x5d014164b39c2c53ULL) {
       if (ps == 0xf2e4130ec264aa3dULL) return {Extract};
       if (ps == 0xa810695033f9e534ULL) return {Combine};
@@ -133,7 +225,7 @@ struct SmallPass {
   }
   constexpr bool quad() const { return kind == Extract || kind == Gaussian || kind == Combine; }
   constexpr unsigned stride() const {
-    return kind == Red128 || kind == Color128 || kind == Gaussian ? 20 : 16;
+    return kind == Red128 || kind == Color128 || kind == Focus || kind == Gaussian ? 20 : 16;
   }
   constexpr bool position(const uint32_t (&element)[4]) const {
     // vfetchElement(0) uses stream 95, offset 0, five words per vertex,
@@ -146,19 +238,24 @@ struct SmallPass {
     // has no dependence on the old UNORM destination.
     return kind == Gaussian ? 0x60006u : 0x10001u;
   }
+  static constexpr bool blurExtent(uint32_t w, uint32_t h) {
+    return (w == 160 && (h == 90 || h == 135)) || (w == 240 && (h == 135 || h == 540));
+  }
   constexpr bool target(uint32_t w, uint32_t h, bool red, bool rgba) const {
     switch (kind) {
       case Red128: return red && w == 128 && h == 128;
       case Color128: return rgba && w == 128 && h == 128;
       case Extract: return rgba && w == 242 && h == 137;
-      case Gaussian: return rgba && w == 160 && (h == 90 || h == 135);
+      case Gaussian: return rgba && blurExtent(w, h);
+      // The sharp input remains a separate sampled image after the swap.
+      case Focus: return rgba && w == 1280 && h == 720;
       case Combine: return rgba && w == 160 && h == 90;
       default: return false;
     }
   }
   static constexpr bool candidate(uint32_t w, uint32_t h, bool red, bool rgba) {
     return ((red || rgba) && w == 128 && h == 128) ||
-           (rgba && ((w == 242 && h == 137) || (w == 160 && (h == 90 || h == 135))));
+           (rgba && ((w == 242 && h == 137) || blurExtent(w, h)));
   }
 };
 
@@ -186,6 +283,56 @@ struct BrightnessTarget {
 
 // A full colour resolve followed by a full clear can exchange owners.
 // The caller also checks formats, MSAA, view mappings and outstanding reads.
+// A single Full wait orders both sides of each preceding image copy on
+// this command list. Changing a resource's layout consumes its ticket.
+// Graphics transitions still carry their fragment and image invalidations.
+struct CopyOrder {
+  uint64_t frame = UINT64_MAX, issued = 0, covered = 0, previous = 0;
+  uint64_t record(uint64_t current) {
+    if (current != frame) {
+      frame = current;
+      previous = covered = issued;
+    }
+    return ++issued;
+  }
+  // A Full on this list also orders past copies of unrelated images.
+  // It cannot cover a subsequently recorded copy or a different list.
+  void full(uint64_t current) {
+    if (current == frame) covered = issued;
+  }
+  bool graphicsOnly(uint64_t current, uint64_t ticket) {
+    if (ticket <= previous || frame != current || ticket > issued) return false;
+    if (ticket <= covered) return true;
+    covered = issued;
+    return false;
+  }
+};
+
+constexpr bool compositeTarget(uint32_t width, uint32_t height) {
+  return (width == 1280 && height == 720) || (width == 960 && height == 540);
+}
+
+// The two native variance-map sizes have distinct tap spacing and
+// may be live together, even when the guest reuses a physical address.
+constexpr bool shadowSize(uint32_t w, uint32_t h) {
+  return w == h && (w == 512 || w == 1024);
+}
+
+// Both TU3 moment kernels sum to exactly one. With a uniformly
+// cleared Z=0 source the two outputs are (1,1), also exact in SNORM.
+// Require a normal screen quad even for repeat sampling. Its input
+// position has already been checked separately by fullPicture.
+inline bool shadowUV(const uint8_t* bytes, uint32_t size) {
+  if (!bytes || size != 4 * 16) return false;
+  for (unsigned i = 0; i < 4; ++i) {
+    uint32_t uv[2];
+    std::memcpy(uv, bytes + i * 16 + 8, sizeof(uv));
+    for (auto word : uv)
+      if ((__builtin_bswap32(word) & 0x7fffffffu) > 0x40000000u) return false;
+  }
+  return true;
+}
+
 struct ResolveRegion {
   uint32_t width, height, outWidth, outHeight;
   int32_t left, top, right, bottom;
@@ -195,16 +342,30 @@ struct ResolveRegion {
            outHeight == height && !left && !top && !x && !y && right == 960 && bottom == 540;
   }
   constexpr bool shadowDepth(uint32_t flags) const {
-    return flags == 4 && width == 512 && height == 512 && outWidth == width &&
-           outHeight == height && !left && !top && !x && !y && right == 512 && bottom == 512;
+    return flags == 4 && shadowSize(width, height) && outWidth == width &&
+           outHeight == height && !left && !top && !x && !y && right == int32_t(width) && bottom == int32_t(height);
   }
-  constexpr bool exchange(uint32_t flags, bool r32 = false, bool rgba = false) const {
-    const bool lazy = (width == 1280 && height == 720) || (width == 512 && height == 512) ||
+  constexpr bool exchange(uint32_t flags, bool r32 = false, bool rgba = false, bool moments = false) const {
+    const bool lazy = (compositeTarget(width, height) && (width == 1280 || rgba)) || (width == 512 && height == 512) ||
+                      (moments && width == 1024 && height == 1024) ||
                       (r32 && BrightnessTarget::valid(width, height)) ||
                       SmallPass::candidate(width, height, r32, rgba);
     return ((flags & 0x100) || lazy) && !left && !top && !x && !y && width && height &&
            width == outWidth && height == outHeight &&
            right == int32_t(width) && bottom == int32_t(height);
+  }
+};
+
+// Predict only whether the extra color export is worthwhile. Every
+// resolve must independently prove a full copy on the current objects.
+struct FocusHistory {
+  uint64_t next = UINT64_MAX;
+  bool failed = false;
+  bool wanted(uint64_t frame) const { return !failed && frame == next; }
+  void restored(uint64_t frame) { next = frame + 1; }
+
+  static constexpr bool eligible(const ResolveRegion& area, uint32_t flags, bool rgba) {
+    return !flags && rgba && area.width == 1280 && area.height == 720 && area.exchange(flags);
   }
 };
 
@@ -224,6 +385,13 @@ struct DepthSnapshot {
     return true;
   }
 
+  // A read of this exact destination can borrow the pending image.
+  // Do not consume the snapshot. Other readers still need the original
+  // resolve, including after rotation or a partial overwrite.
+  Surface* sample(const Surface* dest, const Surface* attachment) const {
+    return dest && dest == output && source != attachment ? source : nullptr;
+  }
+
   bool rotate(Surface* depth, Surface* spare, bool fullDepthClear, bool fullStencilClear = false) const {
     return fullDepthClear && depth && depth == source && spare && depth != spare &&
            (fullStencilClear || (!depth->stencilUsed && !spare->stencilUsed));
@@ -231,8 +399,8 @@ struct DepthSnapshot {
 };
 
 // A third set of upload/command storage lets the worker build N while the
-// queue is executing N-2. Retire N-2 before submitting N, not before recording
-// its first draw. Readbacks due at the end of N still belong to N-1.
+// queue is executing N-2. Before handing N+1 to the guest, N-1's required
+// readback must be visible. All three command/upload slots are independent.
 struct FramePipeline {
   static constexpr uint32_t slots = 3;
   uint32_t current;
@@ -240,6 +408,31 @@ struct FramePipeline {
   constexpr uint32_t previous() const { return (current + 2) % slots; }
   static constexpr bool releaseProducer(bool worker, bool realFrame, bool pendingReadback) {
     return worker && realFrame && !pendingReadback;
+  }
+  // The source frame has no read debt. Queue its 15-image chain before
+  // blocking on the older slot, so the following Swap can see its fence
+  // earlier. Slot reuse and the previous-frame delivery point stay fixed.
+  static constexpr bool startPyramid(bool normalSwap, bool sync, bool complete,
+                                     bool previousDue, bool oldestDue) {
+    return normalSwap && sync && complete && !previousDue && !oldestDue;
+  }
+  // On a brightness restart, the first N-1 fence is on the critical
+  // path. Start encoding an immutable prefix on the render thread while
+  // the worker finishes the frame. Never issue a second queue submission.
+  static constexpr bool earlyCopies(bool complete, bool previousPyramid, unsigned copies) {
+    return complete && !previousPyramid && copies >= 24;
+  }
+  static constexpr bool sceneCopies(bool gameplay, bool hasReads, unsigned copies) {
+    return gameplay && !hasReads && copies >= 64;
+  }
+  static constexpr bool overlapScene(bool normal, bool sync, bool debt, bool encoded) {
+    return normal && sync && !debt && encoded;
+  }
+  static constexpr bool resumePyramid(bool overlap, unsigned previousCut, bool olderPyramid) {
+    return overlap && previousCut == 15 && !olderPyramid;
+  }
+  static constexpr bool overlapSubmit(bool normalSwap, bool sync, bool previousDue, bool oldestDue) {
+    return normalSwap && sync && previousDue && !oldestDue;
   }
 };
 
@@ -311,4 +504,21 @@ class FrameBlocks {
 using FrameReads = FrameBlocks<8>;
 // 16 KiB in total. Filter negative searches before the exact byte check.
 using LatePages = FrameBlocks<12>;
+
+// The worker waits for this Swap. Two views of a ring see one final
+// snapshot. Keep the original command position for any uncovered edge.
+// A hole in the middle or an intervening write retains the full copy.
+struct LateSpan {
+  uint32_t address, size;
+  template<class Unchanged>
+  bool trim(uint32_t base, uint32_t bytes, uint64_t recorded, Unchanged unchanged) {
+    const auto end = address + size, limit = base + bytes;
+    const auto lo = std::max(address, base), hi = std::min(end, limit);
+    if (lo >= hi || (lo != address && hi != end) || !unchanged(lo, hi - lo, recorded))
+      return false;
+    if (lo == address) address = hi;
+    size -= hi - lo;
+    return true;
+  }
+};
 }  // namespace ng2::nx

@@ -2,6 +2,7 @@
 #include "register_blocks.h"
 #include "draw_batch.h"
 #include "frame_bindings.h"
+#include "pipeline_hints.h"
 #include "instance_vertex.h"
 #include "lighting_vertex.h"
 #include "material_pixel.h"
@@ -13,9 +14,11 @@
 #include <algorithm>
 #include <bit>
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <limits>
 #include <random>
+#include <unordered_map>
 #include <vector>
 
 using namespace ng2::nx;
@@ -50,7 +53,7 @@ static void CheckDrawBatches() {
       }
     };
     for (unsigned round = 0; round < 128; ++round) {
-      for (unsigned i = 0; i <= round % 13; ++i) {
+      for (unsigned i = 0; i <= round % 37; ++i) {
         local.append(&sent, sizeof(sent));
         ++sent;
         mailbox.push(local);
@@ -62,6 +65,54 @@ static void CheckDrawBatches() {
     }
     consume();
     assert(worker.empty());
+  }
+  {
+    // No relocation of a pass worth of ordinary batches, including
+    // across wrap. Test overflow separately with outstanding swaps.
+    ng2::nx::DrawMailbox mailbox;
+    std::array<const uint8_t*, 64> addresses{};
+    for (unsigned round = 0; round != 4; ++round) {
+      unsigned batches = round == 0 ? 42 : 64;
+      for (unsigned i = 0; i < batches; ++i) {
+        auto* data = local.allocate(24000);
+        addresses[i] = data;
+        std::memset(data, i, 24000);
+        mailbox.push(local);
+        assert(local.empty());
+      }
+      for (unsigned i = 0; i < batches; ++i) {
+        mailbox.take(worker);
+        assert(worker.data() == addresses[i] && worker.size() == 24000);
+        assert(worker.data()[0] == i && worker.data()[23999] == i);
+      }
+      assert(mailbox.empty());
+    }
+    for (unsigned round = 0; round != 3; ++round) {
+      for (unsigned i = 0; i < 79; ++i) {
+        std::memset(local.allocate(68000), i, 68000);
+        mailbox.push(local);
+      }
+      unsigned seen = 0;
+      while (!mailbox.empty()) {
+        mailbox.take(worker);
+        assert(worker.size() % 68000 == 0);
+        for (size_t i = 0; i < worker.size(); i += 68000) {
+          assert(worker.data()[i] == seen && worker.data()[i + 67999] == seen);
+          ++seen;
+        }
+      }
+      assert(seen == 79);
+    }
+    unsigned large = 0;
+    for (unsigned i = 0; i != 64; ++i) {
+      local.append(&i, sizeof(i));
+      mailbox.push(local);
+      large += local.reserved() > 65536;
+    }
+    assert(large <= 12);
+    while (!mailbox.empty()) mailbox.take(worker);
+    local.clear();
+    worker.clear();
   }
   std::vector<uint8_t> reference, pending, replay, deferred;
   auto check = [](DrawBatch& b, const std::vector<uint8_t>& ref) {
@@ -82,8 +133,19 @@ static void CheckDrawBatches() {
   local.append(nullptr, 0);
   for (unsigned i = 0; i < 4096; ++i) {
     size_t start = local.size();
-    emit(12);
-    for (unsigned j = random() % 24; j; --j) emit(68);
+    if (i & 1) {
+      emit(12);
+      for (unsigned j = random() % 24; j; --j) emit(68);
+    } else {
+      constexpr size_t limit = 12 + 182 * 68;
+      const size_t bytes = 12 + (i % 8 == 0 ? 182 : i % 8 == 2 ? 0 : random() % 182) * 68;
+      auto* record = local.prepare(limit);
+      assert(local.size() == start);
+      std::memcpy(record, payload.data(), bytes);
+      local.commit(bytes);
+      reference.insert(reference.end(), payload.data(), payload.data() + bytes);
+      assert(local.size() == start + bytes);
+    }
     if (!(i % 5)) {
       inl.clear();
       deferred.clear();
@@ -157,6 +219,57 @@ static void CheckPointRange() {
         slot = saved;
       }
     }
+  }
+}
+
+static void CheckMeshLights() {
+  using L = DirectionalLight;
+  uint32_t r[108*4]{};
+  for (int i : {67,71,72,73,75,76,77})
+    std::fill_n(r + 4*i, 3, 0x3f800000);
+  r[67*4 + 3] = 0x40000000;
+  for (auto v : {0u, 0x7fc00000u, 0xff800000u, 1u}) {
+    r[74*4] = r[78*4] = v;
+    assert(!L::eligible(r, true, false, true));
+    assert(L::eligible(r, true, false, true, true));
+    for (int row : {67,71,72,73,75,76,77}) {
+      r[4*row] = v;
+      assert(!L::scalar(r, true, false, true, true));
+      assert(!L::eligible(r, true, false, true, true));
+      r[4*row] = 0x3f800000;
+    }
+    r[67*4+3] = v;
+    assert(!L::eligible(r, true, false, true, true));
+    r[67*4+3] = 0x40000000;
+  }
+  auto word = [](float v){return std::bit_cast<uint32_t>(v);};
+  for (unsigned i = 0; i < 4; ++i) {
+    auto* a = r + (104+i)*4;
+    std::fill_n(r + (96+i)*4, 4, word(1.f));
+    a[0] = word(.5f);
+    a[2] = word(1.f);
+    for (unsigned b : {word(-1.f), word(-1.f)+1, word(-1.f)-1, 0x80000000u,
+                       0x80000001u, 0xff800000u, 0xffc00001u, word(-0x1p-16f)}) {
+      a[1] = b;
+      assert(!L::points(r, 1u << i).bounded);
+      auto state = L::points(r, 1u << i, true);
+      assert(state.bounded == (b >= word(-0x1p-16f) && b <= word(-1.f)));
+    }
+  }
+  assert(L::points(r, 15, true).bounded && !L::points(r, 15, true).quadratic);
+  r[106*4+1] = word(-2.f);
+  assert(!L::points(r, 15, true).bounded && L::points(r, 11, true).bounded);
+  float values[16]{-210,50,6000,.35f,1.f/260,1.f/5950,0,0,.28f,.3f,.26f,1,.24f,.22f,.2f,1};
+  auto* fog = r + 43*4;
+  std::memcpy(fog, values, sizeof(values));
+  assert(!InstanceFog::ramps(fog) && InstanceFog::ramps(fog, true));
+  for (unsigned i : {8,9,10,12,13,14}) {
+    const auto keep = fog[i];
+    for (auto bad : {0x7f800000u, 0xff800000u, 0x7fc01234u, 1u, word(-.25f)}) {
+      fog[i] = bad;
+      assert(!InstanceFog::ramps(fog, true));
+    }
+    fog[i] = keep;
   }
 }
 
@@ -345,6 +458,243 @@ static void CheckDepthProjection() {
 }
 
 static void CheckGeometry() {
+  {
+    using V = BoundedView;
+    for (auto vs : {V::detail, V::normal, V::dual, uint64_t(0)}) {
+      for (auto ps : {0xea0d6bca49ac35f4ULL, 0xf7bec68d4b861b81ULL, 0x6b73ef334f5b4ae3ULL,
+                      0x6a0b41f22f54ebfdULL, 0ULL}) {
+        const bool allowed = vs == V::detail ? (ps >> 48 == 0xea0d || ps >> 48 == 0xf7be) :
+                             vs == V::normal && (ps >> 48 == 0x6b73 || ps >> 48 == 0x6a0b);
+        for (unsigned group = 0; group < 4; ++group)
+          for (unsigned lights = 0; lights < 32; ++lights)
+            for (unsigned excluded = 0; excluded < 32; ++excluded) {
+              const unsigned mask = V::inactivePoints(vs, ps, group, lights, excluded);
+              unsigned bits = 0;
+              if (allowed && lights < 16 && !(excluded & ~lights)) {
+                if (group == 1) bits = excluded & 3;
+                if (group == 2) bits = excluded & 8;
+              }
+              assert(mask == bits);
+              assert(!V::inactivePoints(vs ^ 1, ps, group, lights, excluded));
+              assert(!V::inactivePoints(vs, ps ^ 1, group, lights, excluded));
+            }
+      }
+    }
+  }
+  {
+    using V = BoundedView;
+    uint32_t regs[44 * 4]{};
+    auto* fog = regs + 43*4;
+    auto* eye = regs + 16*4;
+    float lo[3]{}, hi[3]{};
+    auto middle = [&] { return V::middleFog(regs, lo, hi); };
+    for (unsigned signs = 0; signs < 4; ++signs) {
+      float ndc[4] = {1, 1, signs & 1 ? -0.f : 0.f, signs & 2 ? -0.f : 0.f};
+      assert(V::identityNdc(ndc));
+      for (unsigned j = 0; j < 4; ++j) {
+        const auto original = std::bit_cast<uint32_t>(ndc[j]);
+        for (unsigned bit = 0; bit < 32; ++bit) {
+          ndc[j] = std::bit_cast<float>(original ^ (1u << bit));
+          assert(V::identityNdc(ndc) == (j >= 2 && bit == 31));
+        }
+        for (float x : {-1.f, 1.f / 960.f, -1.f / 540.f, 0.5f, 2.f}) {
+          ndc[j] = x;
+          assert(!V::identityNdc(ndc));
+        }
+        ndc[j] = std::bit_cast<float>(original);
+      }
+    }
+    uint32_t scale[68*4]{};
+    assert(!V::positiveSpecular(nullptr));
+    uint32_t light[74*4]{};
+    assert(!V::grayLighting(nullptr) && !V::grayLighting(light));
+    for (unsigned i = 0; i < 3; ++i) light[68*4+i] = V::minMagnitude;
+    for (unsigned i = 71*4; i < 74*4; ++i) light[i] = V::minMagnitude;
+    assert(V::grayLighting(light));
+    for (unsigned i = 71*4; i < 74*4; ++i) {
+      for (uint32_t magnitude : {0u, V::minMagnitude-1, V::minMagnitude, V::maxMagnitude, V::maxMagnitude+1, 0x7f800000u, 0x7fffffffu})
+        for (unsigned sign : {0u, 0x80000000u}) {
+          light[i] = magnitude | sign;
+          assert(V::grayLighting(light) == ((i & 3) == 3 || (magnitude >= V::minMagnitude && magnitude <= V::maxMagnitude)));
+        }
+      light[i] = V::minMagnitude;
+    }
+    for (uint32_t magnitude : {0u, V::minMagnitude-1, V::minMagnitude, V::maxMagnitude, V::maxMagnitude+1}) {
+      for (unsigned i = 0; i < 3; ++i) light[68*4+i] = magnitude | 0x80000000u;
+      assert(V::grayLighting(light) == (magnitude >= V::minMagnitude && magnitude <= V::maxMagnitude));
+    }
+    for (unsigned i = 0; i < 3; ++i) light[68*4+i] = 0;
+    assert(!V::grayAmbient(nullptr));
+    for (const auto a : {0u, 0x80000000u, 1u, 0x3f800000u, 0xbf800000u, 0x7f7fffffu,
+                         0x7f800000u, 0xff800000u, 0x7fffffffu}) {
+      for (const auto r : {68u, 69u}) {
+        auto rgb = light + r*4;
+        rgb[0] = rgb[1] = rgb[2] = a;
+        rgb[3] = ~a;
+        assert(V::grayAmbient(light) == ((a & 0x7fffffffu) < 0x7f800000u));
+        for (unsigned j = 0; j < 3; ++j)
+          for (unsigned k = 0; k < 32; ++k) {
+            rgb[j] = a ^ (1u << k);
+            assert(!V::grayAmbient(light));
+            rgb[j] = a;
+          }
+        rgb[0] = rgb[1] = rgb[2] = 0;
+      }
+    }
+    for (unsigned signs = 0; signs != 16; ++signs) {
+      for (unsigned j = 0; j != 4; ++j)
+        scale[67*4 + j] = 0x3f800000u | ((signs >> j) << 31);
+      assert(V::positiveSpecular(scale) == !(signs & 7));
+    }
+    assert(!middle() && !V::middleFog(nullptr, lo, hi));
+    fog[1] = std::bit_cast<uint32_t>(32.f);
+    fog[2] = std::bit_cast<uint32_t>(512.f);
+    for (unsigned i = 0; i < 3; ++i) {
+      eye[i] = std::bit_cast<uint32_t>(8.f);
+      lo[i] = 41; hi[i] = 250;
+      assert(!middle());
+      lo[i] = 42;
+      assert(middle());
+      hi[i] = 264;
+      assert(!middle());
+      lo[i] = -247; hi[i] = -26;
+      assert(middle());
+      hi[i] = -25;
+      assert(!middle());
+      hi[i] = -248;
+      assert(!middle());
+      hi[i] = -26;
+      for (uint32_t word : {0x47800001u, 0x7f800000u, 0xff800000u, 0x7fc00000u}) {
+        eye[i] = word;
+        assert(!middle());
+        eye[i] = 0;
+        lo[i] = std::bit_cast<float>(word);
+        assert(!middle());
+      }
+      lo[i] = hi[i] = 0;
+    }
+    // No axis clears 33 by itself. A nearest point at (24, 24, 0)
+    // clears the near guard, but two opposite faces must never be
+    // treated as positive separation when the camera is inside.
+    lo[0] = 24; hi[0] = 48;
+    lo[1] = -60; hi[1] = -24;
+    assert(middle());
+    hi[1] = -22;
+    assert(!middle());
+    lo[0] = -100; hi[0] = 100;
+    lo[1] = -80; hi[1] = 80;
+    assert(!middle());
+    lo[2] = 33; hi[2] = 42;
+    assert(!middle());
+    lo[2] = 34;
+    assert(middle());
+    hi[2] = 256;
+    assert(!middle());
+    std::mt19937 gen(183);
+    unsigned added = 0;
+    for (unsigned test = 0; test < 65536; ++test) {
+      const int exponent = int(gen() % 25) - 8;
+      const auto mid = std::ldexp(1.f, exponent);
+      const auto far = mid * 16.f;
+      fog[1] = std::bit_cast<uint32_t>(mid);
+      fog[2] = std::bit_cast<uint32_t>(far);
+      bool original = true, axis = false;
+      double nearSq = 0, farSq = 0;
+      for (unsigned j = 0; j < 3; ++j) {
+        const float eyePos = std::ldexp(float(int(gen() % 65535) - 32767), -int(gen()%15));
+        eye[j] = std::bit_cast<uint32_t>(eyePos);
+        const float delta = mid * float(int(gen()%257) - 128) / 128.f;
+        const float length = mid * float(gen()%1024) / 128.f;
+        lo[j] = eyePos + delta;
+        hi[j] = lo[j] + length;
+        if (gen() & 1u) { const float tmp = lo[j]; lo[j] = 2*eyePos - hi[j]; hi[j] = 2*eyePos - tmp; }
+        const double a = double(lo[j]) - eyePos, b = double(eyePos) - hi[j];
+        original &= lo[j] >= -65536 && hi[j] <= 65536 && lo[j] <= hi[j] &&
+                    lo[j] - eyePos > -far*0.5f && eyePos - hi[j] > -far*0.5f;
+        axis |= lo[j] - eyePos > mid*1.03125f || eyePos - hi[j] > mid*1.03125f;
+        const double near = std::max(0.,std::max(a,b)), distant = std::max(-a,-b);
+        nearSq += near*near;
+        farSq += distant*distant;
+      }
+      const bool ok = middle();
+      assert(!(original && axis) || ok);
+      if (ok) {
+        assert(nearSq > double(mid)*mid && farSq < double(far)*far);
+        added += !axis;
+      }
+    }
+    assert(added > 1000);
+    for (unsigned j = 0; j < 3; ++j) { eye[j] = 0; lo[j] = hi[j] = 0; }
+    fog[1] = std::bit_cast<uint32_t>(32.f);
+    fog[2] = std::bit_cast<uint32_t>(512.f);
+    lo[0] = hi[0] = 64;
+    assert(middle());
+    for (unsigned j : {1u, 2u}) {
+      const auto keep = fog[j];
+      for (auto x : {0u, 0x3b7fffffu, 0x4a800001u, 0x7f800000u, 0xff800000u, 0x7fc00000u}) {
+        fog[j] = x;
+        assert(!middle());
+      }
+      fog[j] = keep;
+    }
+    assert(!V::middleFog(regs, nullptr, hi) && !V::middleFog(regs, lo, nullptr));
+  }
+  {
+    using V = BoundedView;
+    uint32_t rows[69 * 4]{};
+    for (auto vs : {V::detail, V::normal, V::dual}) {
+      for (bool shadow : {false, true}) {
+        assert(!V::projection(vs, nullptr, shadow) && !V::projection(0, rows, shadow));
+        for (unsigned i = 0; i < 69*4; ++i) {
+          const auto r = i / 4, lane = i % 4;
+          const bool used = (r >= 21 && r <= 24) || (r >= 8 && r <= 11 && shadow && (vs == V::dual || lane < 3)) ||
+                            (r == 68 && vs == V::detail && lane < 3);
+          for (auto x : {0u, 1u, 0x277fffffu, 0x27800000u, 0x47800000u, 0x47800001u,
+                         0x7f800000u, 0x7fc00000u}) {
+            for (auto sign : {0u, 0x80000000u}) {
+              rows[i] = x | sign;
+              const bool ok = !used || (x ? x >= 0x27800000u && x <= 0x47800000u :
+                  !sign || (r != 24 && r != 11 && r != 68));
+              assert(V::scalarProjection(vs, rows, shadow) == ok && V::projection(vs, rows, shadow) == ok);
+            }
+          }
+          rows[i] = 0;
+        }
+      }
+    }
+    auto* cam = rows + 16 * 4;
+    cam[0] = 0x39800000u;
+    cam[1] = 0xc7800000u;
+    cam[2] = 0xb9800000u;
+    cam[3] = 0x3f800000u;
+    assert(!V::accepts(V::detail, nullptr) && !V::accepts(0, rows) && !V::accepts(V::dual, rows));
+    for (auto vs : {V::detail, V::normal}) {
+      assert(V::accepts(vs, rows));
+      for (unsigned j = 0; j < 4; ++j) {
+        const auto original = cam[j];
+        for (auto x : {0u, 1u, 0x397fffffu, 0x47800001u, 0x7f800000u, 0x7fc12345u}) {
+          cam[j] = x;
+          assert(!V::accepts(vs, rows));
+          cam[j] |= 0x80000000u;
+          assert(!V::accepts(vs, rows));
+        }
+        cam[j] = original;
+      }
+      cam[3] += 1;
+      assert(!V::accepts(vs, rows));
+      cam[3] -= 1;
+      for (unsigned row = 22; row <= 24; ++row) {
+        auto& w = rows[4 * row + 3];
+        w = 0xc7800000u;
+        assert(V::accepts(vs, rows));
+        ++w;
+        assert(V::accepts(vs, rows) == (vs == V::normal));
+        w = 0x7fc00001u;
+        assert(V::accepts(vs, rows) == (vs == V::normal));
+        w = 0;
+      }
+    }
+  }
   const LightingVertex lighting{17, 23, 0, false, {}, 25};
   const GeometryVertex geometry{17, 23, 25, 24, {}};
   for (unsigned v : {0u, 17u, 23u})
@@ -463,6 +813,9 @@ static void CheckGeometry() {
   assert(!G::fits(16, 500, 0, 8) && !G::fits(24, 16u << 20, 0, IndexCache::unavailable));
   uint8_t converted[132]{};
   assert(IndexCache::convertStrip(nullptr, nullptr, 0) == IndexCache::unavailable);
+  uint16_t minimum = 99;
+  std::memset(src.data(), 0xff, 130);
+  assert(IndexCache::convertStrip(converted + 1, src.data(), 65, &minimum) == 0 && minimum == 0);
   for (uint32_t stride : {20u, 24u, 28u, 32u, 36u, 44u, 48u}) {
     for (uint32_t n = 1; n <= 65; ++n) {
       for (uint32_t k = 0; k < n; ++k) {
@@ -470,8 +823,8 @@ static void CheckGeometry() {
         std::memset(indices, 0xff, n * 2);
         indices[2*k] = 1;
         indices[2*k+1] = 2;
-        const auto maxIndex = IndexCache::convertStrip(converted + 1, indices, n);
-        assert(maxIndex == 258 && !converted[0] && !converted[131]);
+        const auto maxIndex = IndexCache::convertStrip(converted + 1, indices, n, &minimum);
+        assert(maxIndex == 258 && minimum == 258 && !converted[0] && !converted[131]);
         for (unsigned j = 0; j < n*2; ++j) assert(converted[1+j] == indices[j^1u]);
         assert(G::fits(stride, 263*stride, 4, maxIndex));
         assert(!G::fits(stride, 263*stride-1, 4, maxIndex));
@@ -483,6 +836,34 @@ static void CheckGeometry() {
 
 static void CheckRegisters() {
   std::mt19937 rand(46);
+  // Flip every byte, including unaligned devices and the unused gaps
+  // between register ranges. Replaying a block must cover every live bit.
+  for (unsigned shift = 0; shift < 16; ++shift) {
+    std::array<uint8_t, 0x2e90> current{}, previous{};
+    auto* dev = current.data() + shift;
+    auto* shadow = previous.data() + shift;
+    unsigned changes = 0;
+    auto copy = [&](unsigned off) {
+      assert(!(off & 63u) && off >= 0x2780 && off < 0x2e80);
+      std::memcpy(shadow + off, dev + off, 64);
+      ++changes;
+    };
+    for (unsigned i = 0x2780; i < 0x2e80; ++i) {
+      auto inside = [i](unsigned off, unsigned size) { return i - off < size; };
+      const bool live = inside(0x2780, 32) || inside(0x28cc, 84) || inside(0x2934, 48) ||
+                        inside(0x29b0, 4) || inside(0x29b8, 12) || inside(0x2a50, 16) ||
+                        inside(0x2e24, 4) || inside(11848, 4);
+      dev[i] = uint8_t(1u << (i & 7));
+      changes = 0;
+      changedDrawRegisters(dev, shadow, copy);
+      assert(changes <= 1 && (!live || shadow[i] == dev[i]));
+      if (i < 0x28c0 && i >= 0x2880) assert(!changes);
+      changes = 0;
+      changedDrawRegisters(dev, shadow, copy);
+      assert(!changes);
+      dev[i] = shadow[i] = 0;
+    }
+  }
   std::array<uint8_t, 272> a{}, b{};
   for (auto& byte : a) byte = uint8_t(rand());
   for (uint32_t off = 0; off < 16; ++off) {
@@ -528,9 +909,21 @@ static void CheckGamma() {
 }
 
 static void CheckStages() {
+  GpuTimeline timeline;
+  assert(!timeline.observe(1, 10, 20));
+  assert(timeline.observe(2, 25, 37) == 5);
+  assert(timeline.observe(3, 37, 41) == 0);
+  assert(!timeline.observe(5, 56, 60));
+  assert(!timeline.observe(6, 58, 65));
+  assert(timeline.observe(7, 70, 71) == 5);
+  assert(!timeline.observe(8, 71, 70));
+  assert(!timeline.observe(9, 90, 100));
+  assert(!timeline.observe(10, 0, 103));
+  assert(!timeline.observe(11, 110, 115));
   GpuStages stages{};
-  assert(!stages.mark(GpuPhase::Tone) && !stages.readback());
-  assert(stages.mark(GpuPhase::Readback) == 2 && stages.used == 3);
+  assert(stages.mark(GpuPhase::Tone) == 2 && !stages.readback());
+  assert(!stages.mark(GpuPhase::Tone) && !stages.probe(SceneKind::Mesh, 1));
+  assert(stages.mark(GpuPhase::Readback) == 3 && stages.used == 4);
   stages = {};
   stages.sample = true;
   for (unsigned i = 0; i < unsigned(GpuPhase::Count); ++i) {
@@ -544,7 +937,22 @@ static void CheckStages() {
     const auto& d = stages.draws[i];
     assert(d.begin == first && d.pixel == 7 && d.count == 2 && stages.used == first + 2);
   }
-  assert(stages.used == GpuStages::capacity && stages.readback() == 3);
+  for (uint64_t ps : std::array<uint64_t, 5>{0x3fbfe20cd1cca7f5ULL,0x6f7368cce12b52a9ULL,
+                                              0x8c68b792aaddd9f8ULL,0xc7f64b7edffa560eULL,5}) {
+    uint32_t b = UINT32_MAX, e = UINT32_MAX, next = UINT32_MAX, other = UINT32_MAX;
+    assert(stages.effect(ps, 1, 2, 100, false, nullptr, b, e) && e == b + 1);
+    assert(!stages.effect(ps, 1, 2, 100, true, &e, next, other));
+    assert(stages.effect(ps, 1, 2, 100, false, &e, next, other));
+    assert(next == UINT32_MAX && other == b + 1 && e == UINT32_MAX);
+    assert(stages.coverage[b] == GpuStages::kind(ps) + 1 && stages.coverage[other] == stages.coverage[b]);
+    assert(!stages.effect(ps, 1, 3, 100, false, &other, next, e));
+    assert(!stages.effect(ps, 1, 2, 100, false, nullptr, next, e));
+    auto& fx = stages.fx[GpuStages::kind(ps)];
+    assert(fx.draws == 3 && fx.commands == 2 && fx.count == 4 && fx.scissorPixels == 300);
+  }
+  // Passes were inserted in reverse wire order, after list start and end.
+  constexpr auto readIndex = 1 + unsigned(GpuPhase::Count) - unsigned(GpuPhase::Readback);
+  assert(stages.used == GpuStages::capacity && stages.readback() == readIndex);
   uint32_t prior[3]{100, 11, 0};
   for (uint32_t frame = 0; frame < 4096; ++frame) {
     stages = {};
@@ -618,6 +1026,9 @@ static void CheckStages() {
       {rect, 0xc3da37c2489a55e0ULL, 128, 128, 20, 0x10001, false, false},
       {post, 0xf2e4130ec264aa3dULL, 242, 137, 16, 0x10001, false, true},
       {post, 0xa810695033f9e534ULL, 160, 90, 16, 0x10001, false, true},
+      {rect, 0x9fca50359d3f1717ULL, 1280, 720, 20, 0x10001, false, false},
+      {blur, 0x9fcccc0c66a30bc3ULL, 240, 135, 20, 0x60006, false, true},
+      {blur, 0x9fcccc0c66a30bc3ULL, 240, 540, 20, 0x60006, false, true},
       {blur, 0x9fcccc0c66a30bc3ULL, 160, 90, 20, 0x60006, false, true},
       {blur, 0x9fcccc0c66a30bc3ULL, 160, 135, 20, 0x60006, false, true},
   };
@@ -631,7 +1042,8 @@ static void CheckStages() {
     assert(!pass.target(p.w - 1, p.h, p.red, !p.red));
     assert(!pass.target(p.w, p.h + 1, p.red, !p.red));
     ResolveRegion area{p.w, p.h, p.w, p.h, 0, 0, int(p.w), int(p.h), 0, 0};
-    assert(area.exchange(0, p.red, !p.red) && !area.exchange(0));
+    assert(area.exchange(0, p.red, !p.red));
+    assert(area.exchange(0) == (p.w == 1280 && p.h == 720));
     ++area.top;
     assert(!area.exchange(0, p.red, !p.red));
     --area.top;
@@ -663,6 +1075,25 @@ static void CheckStages() {
       v[i] ^= 1;
     }
   }
+  CopyOrder order;
+  auto firstCopy = order.record(0);
+  auto secondCopy = order.record(0);
+  assert(!order.graphicsOnly(0, firstCopy) && order.graphicsOnly(0, secondCopy));
+  assert(!order.graphicsOnly(0, 0) && !order.graphicsOnly(0, order.record(0)));
+  assert(!order.graphicsOnly(1, firstCopy));
+  auto next = order.record(1);
+  assert(!order.graphicsOnly(1, next) && order.graphicsOnly(1, next));
+  auto later = order.record(1);
+  order.full(0);
+  assert(!order.graphicsOnly(1, later));
+  later = order.record(1);
+  order.full(1);
+  assert(order.graphicsOnly(1, later) && !order.graphicsOnly(1, order.record(1)));
+  assert(!order.graphicsOnly(2, later));
+  full = {960,540,960,540,0,0,960,540,0,0};
+  assert(full.exchange(0, false, true) && !full.exchange(0, true, false));
+  full.left = 1;
+  assert(!full.exchange(0, false, true));
   full = {64,64,64,64,0,0,64,64,0,0};
   assert(!full.exchange(0x200) && full.exchange(0x100));
   full.x = 1;
@@ -697,12 +1128,145 @@ static void CheckLighting() {
   }
 }
 
+static void CheckFocusRamp() {
+  auto bits = [](float v) { return std::bit_cast<uint32_t>(v); };
+  uint32_t reg[31 * 4]{};
+  const ShadowRegisters params{reg, FocusPixel::mask};
+  const unsigned guarded[] = {108, 109, 110, 111, 116, 117, 119, 121, 122};
+  for (auto i : guarded) reg[i] = bits(1.f);
+  assert(FocusPixel::eligible(params) && !FocusPixel::eligible({}));
+  {
+    FocusHistory history;
+    assert(!history.wanted(0));
+    history.restored(12);
+    assert(!history.wanted(12) && history.wanted(13) && !history.wanted(14));
+    history.failed = true;
+    assert(!history.wanted(13));
+    for (unsigned mask = 0; mask < 4096; ++mask) {
+      ResolveRegion area{1280u - (mask & 1), 720u + ((mask >> 1) & 1),
+                         1280u + ((mask >> 2) & 1), 720u - ((mask >> 3) & 1),
+                         int((mask >> 4) & 1), int((mask >> 5) & 1),
+                         1280 - int((mask >> 6) & 1), 720 - int((mask >> 7) & 1),
+                         (mask >> 8) & 1, (mask >> 9) & 1};
+      for (unsigned flags : {0u, 1u, 4u, 0x12u, 0x100u, 0x200u})
+        assert(FocusHistory::eligible(area, flags | ((mask >> 10) & 1), !(mask & 2048)) ==
+               (!mask && !flags));
+    }
+  }
+  for (auto i : guarded) {
+    assert(!FocusPixel::eligible({reg, FocusPixel::mask ^ (1u << (i/4))}));
+    for (auto bad : {0u, 0x80000000u, 0x377fffffu, 0x49800001u, 0x7f800000u, 0x7fc00000u, 0xbf800000u}) {
+      reg[i] = bad;
+      assert(!FocusPixel::eligible(params));
+    }
+    reg[i] = bits(1.f);
+  }
+  for (auto i : {116, 117, 121}) {
+    ++reg[i];
+    assert(!FocusPixel::eligible(params));
+    --reg[i];
+  }
+  const auto mulz = [](float a, float b) {
+    return std::abs(a) < 0x1p-126f || std::abs(b) < 0x1p-126f ? 0.f : a*b;
+  };
+  // Independent guest formula, including the opposite swizzles of the
+  // two ramps. Exercise both sides of each cutoff and exceptional inputs.
+  std::mt19937 random(157);
+  auto sample = [&](uint32_t high) {
+    return std::bit_cast<float>(std::uniform_int_distribution<uint32_t>(0x37800000u, high)(random));
+  };
+  for (int i = 0; i < 12000; ++i) {
+    float a = sample(0x49800000u), b = sample(0x49800000u);
+    if (a > b) std::swap(a, b);
+    if (!(i % 8)) b = a;
+    const float x = sample(0x3f800000u), y = sample(0x3f800000u);
+    const float z = sample(0x49800000u), w = sample(0x49800000u);
+    const float inf = std::numeric_limits<float>::infinity();
+    for (float d : {std::nextafter(a, 0.f), a, std::nextafter(a, inf), std::nextafter(b, 0.f), b,
+                    std::nextafter(b, inf), std::bit_cast<float>(uint32_t(random())),
+                    0.f, -inf, inf, std::numeric_limits<float>::quiet_NaN()}) {
+      const float far = std::fmin(std::fmax(mulz(mulz(-b - -d, y), w), 0.f), y);
+      const float near = std::fmin(std::fmax(mulz(mulz(a - d, x), z), 0.f), x);
+      const float old = a > d ? near : b > d ? 0.f : far;
+      const float span = a > d ? a - d : -b - -d, cap = a > d ? x : y;
+      const float weight = span > 0.f ? std::fmin((span * cap) * (a > d ? z : w), cap) : 0.f;
+      assert(bits(old) == bits(weight));
+      const float amount = (span * cap) * (a > d ? z : w);
+      const float limit = amount < cap ? amount : cap;
+      assert(bits(weight) == bits(span > 0.f ? limit : 0.f));
+      assert(!(span > 0.f) || (limit >= 0x1p-72f && limit <= 1.f));
+
+      // The mirror variant has two unblended RGBA8 targets. Any change
+      // before conversion must remain strictly inside the zero bin.
+      auto checkChannel = [&](float sharp, float blur) {
+        const float delta = blur - sharp;
+        const float ref = mulz(delta, old) + sharp;
+        const float fast = (span > 0.f ? delta * limit : 0.f) + sharp;
+        if (bits(ref) != bits(fast) && !(std::isnan(ref) && std::isnan(fast))) {
+          assert(std::abs(ref) < 0x1p-99f && std::abs(fast) < 0x1p-99f);
+        }
+      };
+      checkChannel(std::bit_cast<float>(uint32_t(random())), std::bit_cast<float>(uint32_t(random())));
+      checkChannel(0.f, std::bit_cast<float>(0x007fffffu));
+      checkChannel(-0x1p-126f, -std::bit_cast<float>(0x007fffffu));
+      checkChannel(0.5f, std::nextafter(0.5f, 1.f));
+      checkChannel(1.f, 0.f);
+      checkChannel(0.f, inf);
+    }
+  }
+  // A flushed subnormal reciprocal and an ordinary product select the
+  // same camera side and round to the same difference, even at the limits.
+  for (const float center : {0x1p-16f, 1.f, 0x1p20f})
+    for (const float scale : {0x1p-16f, 1.f, 0x1p20f})
+      for (const uint32_t sub : {0u, 1u, 0x00400000u, 0x007fffffu})
+        for (const uint32_t sign : {0u, 0x80000000u}) {
+          const float r = std::bit_cast<float>(sub | sign);
+          assert(center > scale * r && bits(center - scale * r) == bits(center - mulz(scale, r)));
+        }
+}
+
 static void CheckMaterialPixel() {
+  CheckFocusRamp();
+  uint32_t registers[69 * 4]{};
+  assert(!GeometryVertex::dualColor(8, nullptr));
+  for (unsigned f = 0; f < 16; ++f)
+    assert(GeometryVertex::dualColor(f, registers) == ((f & 12) == 8));
+  for (unsigned i : {264u, 265u, 266u, 267u, 275u}) {
+    for (auto word : {0u, 0x37800000u, 0x3f800000u, 0x40000000u, 0x47800000u}) {
+      registers[i] = word;
+      assert(GeometryVertex::dualColor(8, registers));
+    }
+    for (auto word : {1u, 0x377fffffu, 0x47800001u, 0x80000000u, 0xbf800000u, 0x7f800000u, 0x7fc00000u}) {
+      registers[i] = word;
+      assert(!GeometryVertex::dualColor(8, registers));
+    }
+    registers[i] = 0x3f800000u;
+  }
+  for (unsigned flags = 0; flags < 256; ++flags) {
+    for (const auto ps : {0xf7bec68d4b861b81ULL, 0x855d739ccff31104ULL}) {
+      assert(MaterialPixel::equalMoments(ps, flags) == ((flags & 3) == 1));
+      assert(!MaterialPixel::equalMoments(ps ^ 1, flags));
+    }
+    assert(!MaterialPixel::equalMoments(0x6a0b41f22f54ebfdULL, flags));
+  }
   static_assert(MaterialPixel::unormSlot(0x45fbd24ec456f394ULL) == 0);
+  static_assert(MaterialPixel::unormSlot(0xea0d6bca49ac35f4ULL) == 1);
+  static_assert(MaterialPixel::unormProgram(0xea0d6bca49ac35f4ULL) == MaterialPixel::cityDetail);
   static_assert(MaterialPixel::unormSlot(0xf4ed35005ad35885ULL) == 1);
+  static_assert(MaterialPixel::unormSlot(0xeebd67da77be6625ULL) == 1);
+  static_assert(MaterialPixel::dualDetail(MaterialPixel::unormProgram(0xf4ed35005ad35885ULL)));
+  static_assert(MaterialPixel::dualDetail(MaterialPixel::unormProgram(0xeebd67da77be6625ULL)));
+  for (unsigned i = 0; i <= MaterialPixel::unormCount; ++i)
+    assert(MaterialPixel::dualDetail(i) == (i == 1 || i == MaterialPixel::cutoutDetail));
+  for (unsigned i = 0; i < 64; ++i) {
+    const auto mask = uint64_t(1) << i;
+    assert(!MaterialPixel::dualDetail(MaterialPixel::unormProgram(0xeebd67da77be6625ULL ^ mask)));
+  }
   static_assert(MaterialPixel::unormSlot(0x855d739ccff31104ULL) == 1);
   static_assert(MaterialPixel::unormSlot(0xf7bec68d4b861b81ULL) == 1);
   static_assert(MaterialPixel::unormSlot(InstanceVertex::pixel) == 0);
+  static_assert(MaterialPixel::unormSlot(0x6b73ef334f5b4ae3ULL) == 0);
+  static_assert(MaterialPixel::unormProgram(0x6b73ef334f5b4ae3ULL) == 7);
   static_assert(MaterialPixel::unormSlot(0x981c9e8b0411260cULL) == 0);
   static_assert(MaterialPixel::unormSlot(0x6a0b41f22f54ebfdULL) == 1);
   static_assert(MaterialPixel::unormSlot(0x5e3a666b748e4ab2ULL) == 1);
@@ -715,8 +1279,8 @@ static void CheckMaterialPixel() {
   static_assert(!MaterialPixel::jointPair(detailVertex, colorPixel) && !MaterialPixel::jointPair(colorVertex, detailPixel));
   constexpr uint64_t skinVS = 0x7d7b9634653fdb27ULL, skinPS = 0xc977b75fe38d1382ULL;
   constexpr uint64_t specVS = 0xc0a01b9997dac5c8ULL, specPS = 0x7f43728b7abae8fcULL;
-  static_assert(MaterialPixel::intactNormal(skinVS, skinPS) == 12);
-  static_assert(MaterialPixel::intactNormal(specVS, specPS) == 13);
+  static_assert(MaterialPixel::intactNormal(skinVS, skinPS) == 13);
+  static_assert(MaterialPixel::intactNormal(specVS, specPS) == 14);
   static_assert(MaterialPixel::intactNormal(skinVS, specPS) == MaterialPixel::unormCount);
   static_assert(MaterialPixel::intactNormal(specVS, skinPS) == MaterialPixel::unormCount);
   static_assert(MaterialPixel::intactNormal(detailVertex, detailPixel) == MaterialPixel::unormCount);
@@ -732,7 +1296,7 @@ static void CheckMaterialPixel() {
     assert(!MaterialPixel::jointPair(colorVertex, colorPixel ^ mask));
   }
   for (unsigned i = 0; i <= MaterialPixel::unormCount; ++i)
-    assert(MaterialPixel::normalProgram(i) == (i == 7 || i == 8 || i == 9));
+    assert(MaterialPixel::normalProgram(i) == (i == 8 || i == 9 || i == 10));
   static_assert(MaterialPixel::unormSlot(0) == 2);
   static_assert(MaterialPixel::unormEligible(0, 1, 0));
   static_assert(!MaterialPixel::unormEligible(1, 1, 0));
@@ -747,8 +1311,61 @@ static void CheckMaterialPixel() {
       assert(!(word & 0x7f800000u));
     }
   }
+  // Preserve both mulz masks when a bounded detail sample is between
+  // an unrestricted base and lighting. Include signed zeros, the normal
+  // boundary, overflow and invalid products such as zero times infinity.
+  {
+    constexpr uint32_t cases[] = {0, 1, 0x007fffff, 0x00800000, 0x3f800000, 0x7f7fffff,
+                                 0x7f800000, 0x7fc00000, 0x80000000, 0x807fffff, 0x80800000,
+                                 0xbf800000, 0xff7fffff, 0xff800000};
+    auto tiny = [](float f) { return !(std::bit_cast<uint32_t>(f) & 0x7f800000); };
+    auto mulz = [&](float a, float b) { return tiny(a) || tiny(b) ? 0.f : a*b; };
+    for (auto a : cases) for (auto b : cases) for (unsigned i = 0; i <= 256; ++i) {
+      float detail = i == 256 ? std::bit_cast<float>(0x007fffffu) : float(i) / 255.f;
+      const auto base = std::bit_cast<float>(a), light = std::bit_cast<float>(b);
+      float reference = mulz(mulz(base, detail), light);
+      float product = base * detail;
+      float result = tiny(detail) || tiny(product) || tiny(light) ? 0.f : product * light;
+      assert((reference != reference && result != result) ||
+             std::bit_cast<uint32_t>(reference) == std::bit_cast<uint32_t>(result));
+    }
+  }
+  // A flushed detail sample multiplied by a finite doubled base
+  // always trips the product check. Keep the secondary light mask.
+  // Model both sides with the same FMUL.FTZ rounding mode.
+  {
+    auto tiny = [](float v) { return !(std::bit_cast<uint32_t>(v) & 0x7f800000u); };
+    auto flush = [&](float v) { return tiny(v) ? std::copysign(0.0f, v) : v; };
+    auto multiply = [&](float a, float b) { return flush(flush(a) * flush(b)); };
+    constexpr unsigned lights[] = {0, 1, 0x007fffff, 0x00800000, 0x3f800000, 0x7f7fffff,
+                                   0x7f800000, 0x7fc00000, 0x80000000, 0x807fffff, 0x80800000,
+                                   0xbf800000, 0xff7fffff, 0xff800000};
+    auto unit = [](unsigned i) {
+      constexpr unsigned edge[] = {1, 0x007fffff, 0x00800000, 0x00800001, 0x3f7fffff, 0x80000000};
+      return i < 256 ? float(i) / 255.f : std::bit_cast<float>(edge[i - 256]);
+    };
+    for (unsigned i = 0; i < 262; ++i) for (unsigned j = 0; j < 262; ++j) {
+      const float base = unit(i) + unit(i), detail = unit(j);
+      const float product = multiply(base, detail);
+      assert(std::isfinite(product));
+      for (auto bits : lights) {
+        const float light = std::bit_cast<float>(bits);
+        const float lit = multiply(product, light);
+        const float old = tiny(detail) || tiny(light) || tiny(product) ? 0.f : lit;
+        const float fast = tiny(light) || tiny(product) ? 0.f : lit;
+        assert(std::bit_cast<uint32_t>(old) == std::bit_cast<uint32_t>(fast));
+      }
+    }
+    // Both preconditions matter. Dropping either permits a nonzero
+    // or unordered raw product for a masked detail channel.
+    assert(!tiny(2.f * std::bit_cast<float>(0x007fffffu)));
+    assert(std::isnan(multiply(std::bit_cast<float>(0x7f800000u), 0.f)));
+  }
   constexpr uint64_t particle = 0x3fbfe20cd1cca7f5ULL;
   constexpr uint64_t stripVs = 0x192d3813b5783765ULL, stripPs = 0x8c68b792aaddd9f8ULL;
+  static_assert(AlphaGreater::modulatePair(0xd22b46a919a1c50dULL, AlphaGreater::modulation));
+  static_assert(!AlphaGreater::modulatePair(0xd22b46a919a1c50dULL, stripPs));
+  static_assert(!AlphaGreater::modulatePair(stripVs, AlphaGreater::modulation));
   static_assert(AlphaGreater::stripPair(stripVs, stripPs));
   static_assert(!AlphaGreater::stripPair(stripVs ^ 1, stripPs));
   static_assert(!AlphaGreater::stripPair(stripVs, particle));
@@ -778,6 +1395,9 @@ static void CheckMaterialPixel() {
     }
   }
   static_assert(AlphaGreater::eligible(particle, 1, 1, 0));
+  static_assert(AlphaGreater::eligible(0x91c2a24292abb82dULL, 1, 1, 0));
+  static_assert(!AlphaGreater::eligible(0x91c2a24292abb82dULL, 2, 1, 0));
+  static_assert(!AlphaGreater::eligible(0x91c2a24292abb82dULL, 1, 1, 1));
   static_assert(!AlphaGreater::eligible(particle ^ 1, 1, 1, 0));
   static_assert(!AlphaGreater::eligible(particle, 0, 1, 0));
   static_assert(!AlphaGreater::eligible(particle, 2, 1, 0));
@@ -896,6 +1516,108 @@ static void CheckMaterialPixel() {
   }
 }
 
+static void CheckLightPair() {
+  constexpr auto row = LightPair::offset;
+  static_assert(row + 96 <= FogSteps::offset && FogSteps::offset + 16 <= SharedUpload::bytes);
+  std::mt19937 rand(19128);
+  uint32_t regs[256*4];
+  for (auto& word : regs) word = rand();
+  // Every sparse mask, including invalid exclusions. High-slot selection
+  // requires a proof for every discarded source. No holes in output slots.
+  for (unsigned mask = 0; mask < 32; ++mask)
+    for (unsigned drop = 0; drop < 32; ++drop) {
+      const auto candidate = LightPair::select(mask,drop);
+      unsigned kept[4]{}, n = 0;
+      for (unsigned i = 0; i < 4; ++i)
+        if ((mask & (1u<<i)) && !(drop & (1u<<i))) kept[n++] = i;
+      const bool eligible = (mask==7 || mask==15) && (mask | drop)==mask &&
+                            n && n<=2 && kept[n-1]>=2;
+      assert(candidate == (eligible ? mask & ~drop : 0u));
+      const auto base = (uint32_t(rand()) & ~(15u<<9)) | ((mask&15u)<<9);
+      assert(LightPair::flags(base,candidate) ==
+             (eligible ? (base & ~(15u<<9)) | (((1u<<n)-1)<<9) : base));
+      if (!eligible) continue;
+      LightPair slots, previous;
+      slots.read(regs,candidate);
+      previous.read(regs,candidate);
+      assert(slots.same(previous));
+      std::array<uint8_t, SharedUpload::bytes> out;
+      out.fill(0x97);
+      slots.write(out.data());
+      const auto saved = out;
+      for (unsigned i = 0; i < 96; ++i) {
+        const auto k = i/48, field = (i/16)%3, src = (96+4*field+kept[k])*16+(i%16);
+        assert(out[row+i] == (k<n ? reinterpret_cast<uint8_t*>(regs)[src] : 0));
+      }
+      assert(out[row-1]==0x97 && out[row+96]==0x97);
+      for (unsigned i=96*4; i<108*4; ++i) {
+        regs[i] ^= 0x80000000u;
+        slots.read(regs,candidate);
+        assert(slots.same(previous) == !(candidate & (1u<<((i/4)%4))));
+        regs[i] ^= 0x80000000u;
+      }
+      assert(saved == out);
+    }
+  LightPair original;
+  original.read(regs,LightPair::low);
+  for (unsigned k=0; k<2; ++k)
+    for (unsigned i=0; i<3; ++i)
+      assert(!std::memcmp(original.values[k][i], regs+(96+i*4+k)*4,16));
+  for (unsigned flags : {0u,~0u,0x71eebu,0x70200u})
+    assert(LightPair::flags(flags,LightPair::low)==flags);
+}
+
+static void CheckFogSteps() {
+  static_assert(FogSteps::offset + 16 <= SharedUpload::bytes && FogSteps::row == 104);
+  FogSteps cache;
+  assert(!cache.prepare(nullptr, false));
+  assert(FogSteps::nearest());
+  uint32_t regs[256*4]{};
+  auto* p = regs + 43*4;
+  p[0] = 0xbf800000;
+  p[1] = p[3] = 0x3f800000;
+  p[2] = 0x40000000;
+  p[4] = p[5] = 0x3f800000;
+  std::array<uint8_t, SharedUpload::bytes> first{}, other{};
+  std::mt19937 rng(7509);
+  for (unsigned i = 0; i < 65536; ++i) {
+    auto color = [&] { return 0x37800000u + unsigned(rng() % 0x10000001u); };
+    for (unsigned c = 0; c < 3; ++c) {
+      p[8+c] = color();
+      p[12+c] = !(i % 4) ? 0 : i%4==1 ? p[8+c] : i%4==2 ? color() : std::min(p[8+c]+1,0x47800000u);
+    }
+    if (i == 0) p[8] = 0x00800000u, p[9] = 0x7f7fffffu;
+    p[3] = i%3==0 ? 0x3f800000u : i%3==1 ? 0x00800000u : 0x00800000u + rng()%0x3f000001u;
+    assert(InstanceFog::ramps(p, true));
+    const auto old = cache.version;
+    const auto v = cache.prepare(regs, false);
+    assert(v && v == old + 1 && cache.prepare(regs, false) == v);
+    assert(!cache.prepare(regs, true) && !FogSteps::compatible(v, old));
+    assert(FogSteps::compatible(v, v) && FogSteps::compatible(0, v));
+    p[11] ^= 0xffffffffu;
+    p[15] ^= 0xffffffffu;
+    assert(cache.prepare(regs, false) == v);
+    first.fill(0x9c);
+    cache.write(first.data());
+    const auto snapshot = first;
+    for (unsigned c = 0; c < 4; ++c) {
+      uint32_t actual;
+      std::memcpy(&actual, first.data()+FogSteps::offset+c*4,4);
+      const float y = c == 3 ? 1.0f : std::bit_cast<float>(p[12+c]);
+      const float x = std::bit_cast<float>(p[c == 3 ? 3 : 8+c]);
+      assert(actual == std::bit_cast<uint32_t>(y + -x));
+    }
+    const unsigned j = i%7;
+    p[j<3 ? j+8 : j<6 ? j+9 : 3] ^= 1;
+    assert(cache.prepare(regs, false) == v+1);
+    cache.write(other.data());
+    assert(snapshot == first && first[FogSteps::offset-1] == 0x9c && first[FogSteps::offset+16] == 0x9c);
+  }
+  cache.version = UINT64_MAX;
+  p[8] ^= 1;
+  assert(!cache.prepare(regs, false));
+}
+
 static void CheckSharedUpload() {
   for (unsigned i = 0; i < 96; ++i) {
     uint32_t mask[3]{0, 0, 0x80000000u};
@@ -969,6 +1691,45 @@ static void CheckDrawBindings() {
     last.invalidate();
     assert(!last.matches(v, s, count));
   }
+}
+
+static void CheckInstanceMeshes() {
+  InstanceMeshes meshes;
+  std::vector<uint8_t> data(meshes.stride*meshes.slots), source(meshes.stride);
+  float view[16]{}, ndc[] = {1,1,0,0};
+  view[0] = view[5] = view[10] = view[15] = 1;
+  InstanceBounds b;
+  uint64_t stamp = 123;
+  bool ok,hit;
+  auto add = [&](unsigned slot, unsigned address) {
+    return meshes.bind(slot,stamp,address,512,source.data(),data.data(),stamp,
+        [&](unsigned a, unsigned s, uint64_t old) {
+          assert(a == address && s == meshes.stride);
+          return stamp == old;
+        },view,ndc,b,ok,hit);
+  };
+  source[0] = 0x3f;
+  source[1] = 0x80;
+  const auto slot0 = add(0,32);
+  assert(ok && !hit && b.hi[0] == 1 && slot0 < meshes.slots);
+  view[12] = 3;
+  assert(add(1,32) == slot0 && hit && ok && b.hi[0] == 1 && b.planes[3][0] == 4);
+  view[12] = 99999;
+  assert(add(1,32) == slot0 && hit && !ok && !b.regularMesh);
+  view[12] = 0;
+  ++stamp;
+  source[0] = 0x40;
+  const auto slot1 = add(1,32);
+  assert(slot1 != slot0 && slot1 < meshes.slots && !hit && ok && b.hi[0] == 4);
+  assert(data[slot0*meshes.stride+3] == 0x3f && data[slot1*meshes.stride+3] == 0x40);
+  for (unsigned i = 2; i < meshes.slots; ++i) assert(add(2, i*meshes.stride) < meshes.slots && !hit);
+  assert(add(2,888) == meshes.miss);
+  meshes.retire(0);
+  assert(add(2,888) == meshes.miss);
+  meshes.retire(1);
+  assert(add(2,888) < meshes.slots && !hit);
+  assert(add(3,888) == meshes.miss);
+  assert(add(2,(512u << 20) - 1) == meshes.miss);
 }
 
 static void CheckInstanceBounds() {
@@ -1421,6 +2182,44 @@ static void CheckInstanceVertex() {
 }
 
 static void CheckReadbackBatch() {
+  for (unsigned side : {16u, 64u}) {
+    for (unsigned stride : {side, 64u, 128u}) {
+      for (unsigned pitch : {32u, 64u, 96u, 128u, 320u}) {
+        if (pitch < side) continue;
+        const auto extent = ((side - 1) / 32 * (pitch / 32) + (side + 31) / 32) * 4096;
+        assert(ReadbackTiles::fits(side, side, stride, 0, 0, pitch, extent));
+        assert(!ReadbackTiles::fits(side, side, stride, 0, 0, pitch, extent - 1));
+        assert(!ReadbackTiles::fits(side, side, side-1, 0, 0, pitch, extent));
+        assert(!ReadbackTiles::fits(side, side, stride, 0, 1, pitch, extent));
+        assert(!ReadbackTiles::fits(side, side, stride, 4, 0, pitch, extent));
+        std::vector<uint8_t> src(stride * side * 4 + 2), dst(extent+2, 0x93), expected = dst;
+        std::mt19937 rng(0xb493u);
+        for (auto& b : src) b = uint8_t(rng());
+        for (unsigned y = 0; y < side; ++y) {
+          for (unsigned x = 0; x < side; ++x) {
+            // Scalar Xenos address calculation for one 32-bit texel.
+            const uint32_t macro = ((x >> 5) + (y >> 5) * (pitch >> 5)) << 9;
+            const uint32_t micro = ((x & 7) + ((y & 14) << 2)) << 2;
+            const uint32_t o = macro + ((micro & ~15u) << 1) + (micro & 15) + ((y & 1) << 4);
+            const uint32_t addr = ((o & ~511u) << 3) + ((y & 16) << 7) + ((o & 448) << 2) +
+                                  (((((y & 8) >> 2) + (x >> 3)) & 3) << 6) + (o & 63);
+            assert(addr + 4 <= extent);
+            assert(addr == ReadbackTiles::offset(x & ~7u, y & ~1u, pitch) +
+                           (x & 4) * 8 + (y & 1) * 16 + (x & 3) * 4);
+            for (unsigned c = 0; c < 4; ++c)
+              expected[1+addr+c] = src[1+(y*stride+x)*4+3-c];
+          }
+        }
+#if defined(__ARM_NEON)
+        ReadbackTiles::store(dst.data()+1, src.data()+1, side, stride, pitch);
+        assert(expected == dst);
+#endif
+      }
+    }
+  }
+  assert(!ReadbackTiles::fits(4,4,64,0,0,32,4096));
+  assert(!ReadbackTiles::fits(64,16,64,0,0,64,16384));
+  assert(!ReadbackTiles::fits(64,64,64,0,0,32,16384));
   ReadbackCut cut;
   assert(!cut.arm(0) && !cut.complete(0));
   assert(cut.arm(15) && cut.complete(15));
@@ -1592,6 +2391,109 @@ static void CheckSamplerBindings() {
 }
 
 static void CheckBindings() {
+  for (unsigned i = 0; i < 16; ++i) {
+    assert(FramePipeline::overlapScene(i&1,i&2,i&4,i&8) == (i==11));
+    for (unsigned copies : {0u, 63u, 64u, 200u})
+      assert(FramePipeline::sceneCopies(i&1,i&2,copies) == ((i&3)==1 && copies>=64));
+  }
+  for (unsigned f=0; f<100; ++f) {
+    GpuStages st{};
+    uint32_t last[GpuStages::classes]{};
+    st.rotate(f,last);
+    unsigned pairs = 0;
+    for (unsigned i=0; i<GpuStages::classes; ++i) {
+      const auto id = st.probe(SceneKind(i),1234);
+      if (!id) continue;
+      assert(st.coverage[id] == st.coverage[id+1]);
+      if (st.coverage[id]) {
+        ++pairs;
+        assert(st.coverage[id] == GpuStages::counters && i == (f/4)%3);
+      }
+    }
+    assert(pairs == (f%4 == 0));
+  }
+  {
+    SurfaceBindings<std::unique_ptr<unsigned>> hints;
+    auto slot = std::make_unique<unsigned>(11);
+    auto spare = std::make_unique<unsigned>(12);
+    const auto color = hints.key(0x30009, 0x123408, 2, false);
+    assert(!hints.find(color));
+    hints.remember(color, slot);
+    assert(hints.find(hints.key(0x30009, 0x12340f, 2, false)) == &slot);
+    assert(!hints.find(hints.key(0x30009, 0x123408, 2, true)));
+    assert(!hints.find(hints.key(0x30009, 0x123408, 1, false)));
+    assert(!hints.find(hints.key(0x30009, 0x123400, 2, false)));
+    assert(!hints.find(hints.key(0x40009, 0x123408, 2, false)));
+    slot.swap(spare);
+    assert(**hints.find(color) == 12);
+    hints.invalidate();
+    assert(!hints.find(color));
+  }
+  {
+    FrameBindings catalogue;
+    std::array<uint32_t, 6> words{};
+    auto& zero = catalogue.find(0, words.data(), 0, 0, 0);
+    zero.valid = true;
+    // Same six words must not produce a hit at a different base, even
+    // if the folded page bits put it in the same bucket.
+    auto& other = catalogue.find(0, words.data(), 0x1001000, 0, 0);
+    assert(!other.valid);
+    other.valid = true;
+    catalogue.forget(0);
+    assert(catalogue.find(0, words.data(), 0x1001000, 0, 0).valid);
+    assert(!catalogue.find(0, words.data(), 0, 0, 0).valid);
+    for (unsigned n = 1; n <= 4096; ++n) {
+      words[5] = n;
+      catalogue.find(0, words.data(), 0, 0, 0).valid = true;
+    }
+    assert(!catalogue.find(0, words.data(), 0, 1, 0).valid);
+  }
+  {
+    struct Texture {
+      TextureFootprint footprint;
+      uint32_t generation = 0;
+    };
+    std::unordered_map<uint64_t, Texture> textures;
+    FrameBindings<Texture> memo;
+    static_assert(sizeof(FrameBindings<Texture>::Entry) == 64);
+    constexpr uint32_t page = 0x18000;
+    std::array<uint32_t, 6> view{1, 2, 3, 4, 5, 6};
+    auto& owner = textures[5];
+    owner.footprint.remember(view, {4096, 0, 0, 1});
+    auto& e = memo.find(0, view.data(), page, 1, 0);
+    assert(!e.valid && !e.node);
+    e.node = &owner;
+    e.valid = true;
+    e.descriptor = 77;
+    for (unsigned n = 6; n < 8192; ++n) textures[n].generation = n;
+    assert(e.node == &textures.at(5) && e.node->footprint.matches(view));
+    for (unsigned n = 0; n < 6; ++n) {
+      auto variant = view;
+      variant[n] ^= 1;
+      auto& alt = memo.find(n, variant.data(), page, 1, 0);
+      assert(!alt.node && !alt.valid);
+    }
+    memo.forget(page);
+    auto& after = memo.find(2, view.data(), page, 1, 0);
+    assert(!after.valid && after.node == &owner);
+    after.valid = true;
+    owner.generation++;
+    auto& unlock = memo.find(3, view.data(), page, 1, 1);
+    assert(!unlock.valid && unlock.node == &owner && unlock.node->generation == 1);
+    unlock.valid = true;
+    auto& next = memo.find(3, view.data(), page, 2, 1);
+    assert(!next.valid && next.node == &owner);
+    auto changed = view;
+    changed[3] ^= 1024;
+    owner.footprint.remember(changed, {8192, 0, 0, 1});
+    assert(!next.node->footprint.matches(view));
+    for (unsigned i = 0; i < 4096; ++i)
+      memo.find(1, view.data(), (i + 0x100) << 12, 2, 1).node = &owner;
+    assert(!memo.find(3, view.data(), page, 3, 1).node);
+    memo = {};
+    textures.clear();
+    assert(!memo.find(3, view.data(), page, 3, 1).node);
+  }
   FrameBindings table;
   std::array<uint32_t, 6> key{};
   const uint32_t base = 0x1cab4000;
@@ -1622,6 +2524,12 @@ static void CheckBindings() {
   assert(!table.find(0, key.data(), base, 1, 1).valid);
   table.find(0, key.data(), base, 1, 1).valid = true;
   assert(!table.find(0, key.data(), base, 2, 1).valid);
+  auto& alive = table.find(0, key.data(), base, 2, 1);
+  assert(!alive.sampled(false,0,0));
+  alive.sampler = 17;
+  alive.resident = alive.valid = true;
+  auto& next = table.find(1, key.data(), base, 3, 2);
+  assert(!next.valid && next.sampler == 17 && next.sampled(false,0,0) && !next.sampled(false,1,0));
 
   BindingWords data[3];
   std::array<uint8_t, BindingWords::bytes> shared{};
@@ -1645,6 +2553,48 @@ static void CheckBindings() {
   }
 }
 
+static void CheckCompactWords() {
+  static_assert(DrawWords::compact(0) && DrawWords::compact(0x8003));
+  static_assert(!DrawWords::compact(1) && !DrawWords::compact(0x10001) &&
+                !DrawWords::compact(0x80000001));
+  struct Prefix {
+    uint32_t textureIndices[4][32], samplerIndices[32];
+  };
+  static_assert(sizeof(Prefix) == BindingWords::bytes);
+  MaterialWords<true> table;
+  std::mt19937 rng(479);
+  std::vector<Prefix> originals(512);
+  std::vector<const uint8_t*> refs;
+  for (auto& s : originals) {
+    for (unsigned i = 0; i < 32; ++i) {
+      s.textureIndices[1][i] = 1;
+      s.textureIndices[2][i] = 2;
+      if (i < 16) {
+        s.textureIndices[0][i] = s.textureIndices[3][i] = rng();
+        s.samplerIndices[i] = rng();
+      }
+    }
+    const auto* p = table.captureMaterial(s);
+    refs.push_back(p);
+    for (unsigned i = 0; i < 128; ++i) {
+      const auto texture = s.textureIndices[i / 32][i % 32] & 0xfffffu;
+      assert(DrawWords::handle(p, i * 4, 65535) == texture);
+      for (unsigned j = 0; j < 32; ++j)
+        assert(DrawWords::handle(p, i * 4, 512 + j * 4) == (texture | (s.samplerIndices[j] << 20)));
+    }
+  }
+  for (unsigned i = 0; i < refs.size(); ++i)
+    assert(DrawWords::matches(refs[i], &originals[i], true));
+  table.reset();
+  auto s = originals.front();
+  const auto* first = table.captureMaterial(s);
+  assert(first == refs.front() && table.captureMaterial(s) == first);
+  ++s.samplerIndices[15];
+  assert(table.captureMaterial(s) != first);
+  assert(!DrawWords::matches(first, &s, true));
+  assert(DrawWords::matches(first, &originals.front(), true));
+}
+
 static void CheckSingleTexture() {
   struct Prefix {
     uint32_t textureIndices[4][32], samplerIndices[32];
@@ -1662,6 +2612,25 @@ static void CheckSingleTexture() {
   draw.textureIndices[0][1] = draw.textureIndices[3][1] = 12;
   const auto* palette = words.captureDraw(draw, 3);
   assert(palette != sampler && !std::memcmp(palette, &draw, sizeof(draw)));
+  auto alternate = draw;
+  alternate.textureIndices[0][0] = alternate.textureIndices[3][0] = 7;
+  assert(words.captureDraw(alternate, 3) != palette);
+  assert(words.captureDraw(draw, 3) == palette);
+  BindingWords stream;
+  auto unique = draw;
+  for (unsigned i = 0; i != 160; ++i) {
+    unique.textureIndices[0][0] = i;
+    assert(!std::memcmp(stream.captureDraw(unique, 3), &unique, sizeof(unique)));
+  }
+  const auto* last = stream.captureDraw(unique, 3);
+  assert(stream.captureDraw(unique, 3) == last);
+  stream.reset();
+  const auto* old = stream.captureDraw(draw, 3);
+  stream.captureDraw(alternate, 3);
+  assert(stream.captureDraw(draw, 3) == old);
+  alternate = draw;
+  ++alternate.samplerIndices[1];
+  assert(words.captureDraw(alternate, 3) != palette);
   assert(words.captureDraw(original, 1) == first);
   draw = original;
   draw.textureIndices[3][0] = 2;
@@ -1687,6 +2656,16 @@ static void CheckSingleTexture() {
       }
       const auto* p = words.captureDraw(draw, slots);
       assert(p == words.captureDraw(draw, slots));
+      if (!pending.empty()) {
+        const auto* q = pending.back().first;
+        const auto& prev = pending.back().second;
+        Prefix pair = draw;
+        pair.textureIndices[0][1] = prev.textureIndices[0][0];
+        pair.samplerIndices[1] = prev.samplerIndices[0];
+        const auto* saved = words.capturePair(p, q);
+        assert(saved == words.capturePair(p, q));
+        pending.emplace_back(saved, pair);
+      }
       pending.emplace_back(p, draw);
     }
     for (const auto& [p, snapshot] : pending) assert(!std::memcmp(p, &snapshot, sizeof(snapshot)));
@@ -1696,6 +2675,17 @@ static void CheckSingleTexture() {
 static void CheckIndexCache() {
   IndexCache c;
   using Cache = IndexCache;
+  for (unsigned bytes : {1, 63, 64, 127, 128, 129, 255, 256, 257, 1023, 4096}) {
+    std::vector<uint8_t> a(bytes + 1, 0xd7), b(bytes + 13, 0xd7);
+    auto* x = a.data() + 1;
+    auto* y = b.data() + 13;
+    assert(Cache::sameBytes(x, y, bytes));
+    for (unsigned i = 0; i < bytes; ++i) {
+      y[i] ^= 1u << (i % 8);
+      assert(!Cache::sameBytes(x, y, bytes));
+      y[i] = x[i];
+    }
+  }
   constexpr auto bytes = Cache::maxBytes;
   std::vector<uint8_t> shadow(Cache::capacity), gpu(Cache::capacity), source(bytes + 1);
   unsigned writes = 0;
@@ -1752,14 +2742,33 @@ static void CheckIndexCache() {
 static void CheckDepthSnapshot() {
   const ResolveRegion scene{960,540,960,540,0,0,960,540,0,0};
   const ResolveRegion shadow{512,512,512,512,0,0,512,512,0,0};
+  {
+    uint32_t quad[16]{};
+    auto* bytes = reinterpret_cast<const uint8_t*>(quad);
+    assert(!shadowUV(nullptr, 64) && !shadowUV(bytes, 63) && !shadowUV(bytes, 65));
+    for (unsigned i = 0; i < 4; ++i) for (unsigned lane : {2, 3}) {
+      for (uint32_t w : {0u, 0xbf800000u, 0x40000000u, 0x40000001u, 0x7fc00000u, 0xff800000u}) {
+        quad[i*4 + lane] = __builtin_bswap32(w);
+        assert(shadowUV(bytes, 64) == ((w & 0x7fffffffu) <= 0x40000000u));
+      }
+      quad[i*4 + lane] = 0;
+    }
+    constexpr float outer = 1.0f / 16, mid = 1.0f / 4, inner = 3.0f / 8;
+    static_assert(outer + mid + inner + mid + outer == 1.0f);
+    static_assert(0.125f + inner + inner + 0.125f == 1.0f);
+  }
+  const ResolveRegion large{1024,1024,1024,1024,0,0,1024,1024,0,0};
+  assert(!large.exchange(0) && large.exchange(0, false, false, true));
+  assert(!shadowSize(1024,512) && !shadowSize(512,1024) && !shadowSize(2048,2048));
   for (uint32_t flags = 0; flags < 1024; ++flags) {
     assert(scene.sceneDepth(flags) == (flags == 0x14));
     assert(shadow.shadowDepth(flags) == (flags == 4));
+    assert(large.shadowDepth(flags) == (flags == 4));
     assert(!shadow.sceneDepth(flags) && !scene.shadowDepth(flags));
   }
   for (int delta : {-1, 1}) {
     for (int i = 0; i < 10; ++i) {
-      for (auto r : {scene, shadow}) {
+      for (auto r : {scene, shadow, large}) {
         switch (i) {
           case 0: r.width += delta; break;
           case 1: r.height += delta; break;
@@ -1773,6 +2782,7 @@ static void CheckDepthSnapshot() {
           case 9: r.y += delta; break;
         }
         assert(!r.sceneDepth(0x14) && !r.shadowDepth(4));
+        assert(!r.exchange(0, false, false, true));
       }
     }
   }
@@ -1786,6 +2796,9 @@ static void CheckDepthSnapshot() {
   assert(!snapshot.replace(&a, &a) && !snapshot.rotate(nullptr, &b, true));
   assert(snapshot.replace(&a, &output) && !snapshot.replace(&b, &other));
   assert(snapshot.source == &a && snapshot.output == &output);
+  assert(snapshot.sample(&output, nullptr) == &a && snapshot.sample(&output, &b) == &a);
+  assert(!snapshot.sample(nullptr, nullptr) && !snapshot.sample(&other, nullptr));
+  assert(!snapshot.sample(&output, &a) && !snapshot.sample(&a, &b));
   assert(!snapshot.rotate(&a, &a, true) && !snapshot.rotate(&a, &b, false));
   assert(!snapshot.rotate(&b, &a, true) && !snapshot.rotate(&a, nullptr, true));
   a.stencilUsed = true;
@@ -1816,10 +2829,16 @@ static void CheckDepthSnapshot() {
     snapshot = {};
   };
   std::mt19937 random(0xD3258);
-  unsigned replaced = 0, rotated = 0, reads = 0;
+  unsigned replaced = 0, rotated = 0, reads = 0, borrowed = 0;
   for (unsigned i = 0; i < 100000; ++i) {
     unsigned pixel = random() % 4;
     const uint32_t value = random();
+    if (const auto* image = snapshot.sample(&output, live)) {
+      ++borrowed;
+      assert(image != live && !std::memcmp(image->z, reference.z, sizeof(reference.z)));
+      assert(snapshot.source == image && snapshot.output == &output);
+      assert(!snapshot.sample(&other, live) && !snapshot.sample(&output, image));
+    }
     switch (random() % 7) {
       case 0:
       case 1:
@@ -1849,10 +2868,67 @@ static void CheckDepthSnapshot() {
         ++reads;
     }
   }
-  assert(replaced > 1000 && rotated > 1000 && reads > 10000);
+  assert(replaced > 1000 && rotated > 1000 && reads > 10000 && borrowed > 1000);
+}
+
+static void CheckPipelineHints() {
+  struct Key {
+    uint64_t vertexShader{}, pixelShader{};
+    uint32_t primitive{}, formats[6]{}, blendControls[4]{}, mask{}, depthControl{}, stencil{}, cull{}, alpha[2]{};
+    float biases[2]{};
+    uint32_t clip{};
+  };
+  PipelineHints<Key, unsigned> hints;
+  Key k{};
+  unsigned a = 0, b = 1;
+  auto unavailable = []() -> unsigned* { return nullptr; };
+  auto cold = [&] { return &a; };
+  auto changed = [&] { return &b; };
+  for (unsigned i = 0; i < sizeof(Key); ++i) {
+    hints.clear();
+    assert(!hints.get(k, unavailable));
+    assert(hints.get(k, cold) == &a);
+    assert(hints.get(k, unavailable) == &a);
+    auto other = k;
+    reinterpret_cast<unsigned char*>(&other)[i] ^= 0x80;
+    assert(!hints.get(other, unavailable));
+    assert(hints.get(other, changed) == &b);
+    assert(hints.get(other, unavailable) == &b);
+    assert(hints.get(k, cold) == &a);
+  }
+  // Keys with the same low seven bits can occupy different slots.
+  // A collision on the full byte must still consult the owner map.
+  hints.clear();
+  Key first{}, second{}, third{};
+  second.pixelShader = 128;
+  third.pixelShader = 256;
+  assert(hints.get(first, cold) == &a);
+  assert(hints.get(second, changed) == &b);
+  for (int i = 0; i < 512; ++i) {
+    assert(hints.get(first, unavailable) == &a);
+    assert(hints.get(second, unavailable) == &b);
+  }
+  assert(hints.get(third, changed) == &b);
+  assert(!hints.get(first, unavailable));
+  assert(hints.get(second, unavailable) == &b);
+
+  // Repeated same-index conflicts, then a stable key after cooldown.
+  hints.clear();
+  unsigned entries[2]{};
+  for (unsigned i = 0; i != 4096; ++i) {
+    k.clip = i;
+    assert(hints.get(k, [&] { return &entries[i & 1]; }) == &entries[i & 1]);
+  }
+  unsigned misses = 0;
+  for (unsigned i = 0; i < 8192; ++i)
+    assert(hints.get(k, [&] { ++misses; return entries + 1; }) == entries + 1);
+  assert(misses <= 4097);
+  hints.clear();
+  assert(!hints.get(k, unavailable));
 }
 
 int main() {
+  CheckPipelineHints();
   CheckDepthSnapshot();
   static_assert(PresentSource{960, 540}.singleTap(1280, 720));
   static_assert(PresentSource{1280, 720}.singleTap(1280, 720));
@@ -1877,6 +2953,7 @@ int main() {
   CheckShadowFade();
   CheckDrawBatches();
   CheckDirectionalLight();
+  CheckMeshLights();
   CheckPointRange();
   CheckProjectionLight();
   CheckDepthProjection();
@@ -1888,9 +2965,16 @@ int main() {
   CheckLighting();
   CheckMaterialPixel();
   CheckSharedUpload();
+  CheckFogSteps();
+  CheckLightPair();
   CheckDrawBindings();
+  for (unsigned flags = 0; flags < 4; ++flags)
+    for (unsigned n = 0; n < 128; ++n)
+      assert(FramePipeline::earlyCopies(flags & 1, flags & 2, n) == (flags == 1 && n >= 24));
+  CheckInstanceMeshes();
   CheckInstanceBounds();
   CheckSingleTexture();
+  CheckCompactWords();
   CheckIndexCache();
   CheckStrips();
   CheckQuadTransform();
@@ -1908,8 +2992,43 @@ int main() {
   }
   for (unsigned i = 0; i < 8; ++i)
     assert(FramePipeline::releaseProducer(i & 1, i & 2, i & 4) == (i == 3));
+  for (unsigned i = 0; i < 16; ++i)
+    assert(FramePipeline::overlapSubmit(i & 1, i & 2, i & 4, i & 8) == (i == 7));
+  for (unsigned i = 0; i < 32; ++i) {
+    const bool start = FramePipeline::startPyramid(i & 1, i & 2, i & 4, i & 8, i & 16);
+    assert(start == (i == 7));
+    if (start) {
+      assert(FramePipeline::releaseProducer(true, true, (i & 24) != 0));
+      assert(!FramePipeline::overlapSubmit(i & 1, i & 2, i & 8, i & 16));
+    }
+  }
+  for (unsigned i = 0; i < 4; ++i)
+    for (unsigned count = 0; count <= 16; ++count)
+      assert(FramePipeline::resumePyramid(i & 1, count, i & 2) == (i == 1 && count == 15));
 
   constexpr uint32_t limit = 512u << 20;
+  // Compare every byte with two full Swap copies, including partially
+  // overlapping ranges, nested views, touching edges and a write between.
+  for (unsigned base = 0; base < 12; ++base) {
+    for (unsigned size = 1; size <= 12; ++size) {
+      for (unsigned changed = 0; changed <= 24; ++changed) {
+        LateSpan r{4, 12};
+        const auto valid = [&](unsigned at, unsigned count, uint64_t stamp) {
+          assert(stamp == 55 && at >= 4 && at + count <= 16);
+          return changed < at || changed >= at + count;
+        };
+        bool cut = r.trim(base, size, 55, valid);
+        assert(r.address >= 4 && r.address + r.size <= 16 && cut == (r.size < 12));
+        for (unsigned i = 4; i < 16; ++i) {
+          const bool original = base <= i && i < base + size && i != changed;
+          assert(original || (i >= r.address && i < r.address + r.size));
+        }
+      }
+    }
+  }
+  LateSpan tail{limit - (372u << 10), 372u << 10};
+  assert(tail.trim(limit - (276u << 10), 276u << 10, 1, [](auto...) { return true; }));
+  assert(tail.address == limit - (372u << 10) && tail.size == (96u << 10));
   LatePages late;
   assert(!late.overlaps(0, 2));
   assert(!late.mark(4095, 2));

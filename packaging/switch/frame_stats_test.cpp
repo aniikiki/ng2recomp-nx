@@ -1,4 +1,5 @@
 #include "frame_stats.h"
+#include "replay_trace.h"
 #include "core_layout.h"
 #include <cassert>
 #include <cmath>
@@ -30,7 +31,54 @@ static void CheckAffinity() {
   assert(!CoreDeltas({}, {1'000'000, 1'000'000, 1'000'000, 1'000'000}, 1'000'000, delta));
 }
 
+static void CheckCombatEvents() {
+  CombatEvents e;
+  assert(!e.observe(1,80,600,600,0xa0,0).spend);
+  assert(e.observe(2,80,600,400,0,0).spend == 200);
+  assert(!e.observe(3,80,400,200,0,0).spend);
+  assert(!e.observe(4,81,400,0,0,0).spend);
+  assert(!e.observe(10,81,400,400,0,0).spend);
+  assert(!e.observe(15,81,400,200,0,0).spend);
+  // Replayed Mission 01 button edges and height transition, translated
+  // to a second ground height. Reject a partial combo and a stage change.
+  for (unsigned test = 0; test < 5; ++test) {
+    e = {};
+    const float floor = test == 1 ? -25.314f : .01f;
+    unsigned hits = 0, falls = 0;
+    for (unsigned now = 4503; now <= 4680; ++now) {
+      uint32_t key = 0;
+      for (auto tick : {4504,4529,4539,4549,4560,4569})
+        if (now == unsigned(tick)) key = 0x40;
+      if (now == 4517 || now == 4596) key = 0x80;
+      if (test == 2 && now == 4549) key = 0;
+      float y = now < 4558 || now >= 4676 ? floor : floor + (test == 3 ? 1.f : 3.02f);
+      auto r = e.observe(now, test == 4 && now >= 4676 ? 83 : 80, 600,600,key,y);
+      if (r.candidate) { ++hits; assert(now == 4676 && r.finish == 4596); }
+      falls += r.fall;
+    }
+    assert(hits == (test < 2) && falls == (test != 3 && test != 4));
+  }
+}
+
+static void CheckReplaySpans() {
+  ReplayTrace trace;
+  trace.take(20, 110, 50); // initial sleep does not belong to this replay
+  trace.take(21, 130, 0);
+  trace.take(29, 170, 150);
+  trace.take(53, 220, 190);
+  auto s = trace.finish(54, 240);
+  assert(s.records == 34 && s.gaps == 2 && s.lastPrefix == 33);
+  assert(s.elapsedNs == 130 && s.emptyNs == 50 && s.tailNs == 20);
+  trace.take(55, 275, 0);
+  s = trace.finish(57, 290);
+  assert(s.records == 2 && !s.gaps && !s.lastPrefix && !s.emptyNs);
+  assert(s.elapsedNs == 15 && s.tailNs == 15);
+  assert(!trace.finish(58, 320).elapsedNs);
+}
+
 int main() {
+  CheckReplaySpans();
+  CheckCombatEvents();
   CheckAffinity();
   constexpr int64_t second = 1'000'000'000;
   constexpr auto play = Scene::Gameplay;

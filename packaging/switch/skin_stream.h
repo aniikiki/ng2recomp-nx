@@ -63,6 +63,21 @@ struct SkinStream {
     }
   }
 
+  // D7 has two packed normals and three UV pairs instead of joint
+  // indices. Its converted vertices must never alias a 32-byte skin.
+  static void packRigid(uint8_t* out, const uint8_t* src, unsigned bytes) {
+    for (; bytes >= 32; src += 32, out += 32, bytes -= 32) {
+#if defined(__aarch64__)
+      static constexpr uint8_t order[] = {1,0,3,2,5,4,7,6,9,8,11,10,15,14,13,12};
+      vst1q_u8(out, vrev32q_u8(vld1q_u8(src)));
+      vst1q_u8(out + 16, vqtbl1q_u8(vld1q_u8(src + 16),vld1q_u8(order)));
+#else
+      for (unsigned i = 0; i < 32; ++i)
+        out[i] = src[i ^ (i >= 16 && i < 28 ? 1 : 3)];
+#endif
+    }
+  }
+
   // All writes to the renderer's shadow are stamped, including overlapping
   // updates through another descriptor. No change to guest write detection.
   // A page can be appended to while pinned but never overwritten.
@@ -76,6 +91,7 @@ struct SkinStream {
   struct Page { uint32_t used, slots, generation; };
   std::array<Page, pages> pool{};
   std::array<std::array<Entry, 4>, 256> directory{};
+  std::array<uint8_t, 256> recent{};
   unsigned cursor = 0;
   void retire(unsigned slot) {
     for (auto& page : pool) page.slots &= ~(1u << slot);
@@ -83,19 +99,27 @@ struct SkinStream {
 
   template<typename Valid, typename Read>
   unsigned lookup(unsigned slot, uint32_t address, unsigned size, unsigned stride, uint64_t stamp,
-                  Valid valid, Read read, uint8_t* dst, bool& reused, unsigned& joints) {
+                  Valid valid, Read read, uint8_t* dst, bool& reused, unsigned& joints, bool rigid = false) {
     joints = 256;
     reused = false;
     if (!dst || slot >= 3 || !accepts(stride) || size < stride || size > pageSize) return miss;
+    if (rigid && stride != 32) return miss;
+    const unsigned layout = rigid ? 0x100u | stride : stride;
     const auto bytes = size - size % stride;
-    auto& bucket = directory[(address * 0x9e3779b1u) >> 24];
+    const unsigned hash = (address * 0x9e3779b1u) >> 24;
+    auto& bucket = directory[hash];
+    auto& first = recent[hash];
     Entry* next = nullptr;
-    for (auto& item : bucket) {
+    // Adjacent materials tend to share the last stream. Still check page
+    // generation, overlapping writes and pin the page in the current slot.
+    for (unsigned i = 0; i < bucket.size(); ++i) {
+      auto& item = bucket[(first+i) & 3];
       auto& page = pool[item.offset / pageSize];
       if (!item.bytes || page.generation != item.generation) {
-        next = &item;
-      } else if (item.address == address && item.bytes == bytes && item.stride == stride) {
+        if (!next) next = &item;
+      } else if (item.address == address && item.bytes == bytes && item.stride == layout) {
         if (valid(address, bytes, item.stamp)) {
+          first = uint8_t(&item - bucket.data());
           page.slots |= 1u << slot;
           item.stamp = stamp;
           joints = item.joints;
@@ -106,7 +130,7 @@ struct SkinStream {
         break;
       }
     }
-    if (!next) next = &bucket[0];
+    if (!next) next = &bucket[(first+1) & 3];
     const auto need = (bytes + 63u) & ~63u;
     for (unsigned n = 0; n < pages; ++n) {
       auto idx = (cursor + n) % pages;
@@ -117,10 +141,16 @@ struct SkinStream {
         ++page.generation;
       }
       const auto offset = idx * pageSize + page.used;
-      joints = pack(dst + offset, read(address, bytes), bytes, stride);
+      if (rigid) {
+        joints = 0;
+        packRigid(dst + offset, read(address, bytes), bytes);
+      } else {
+        joints = pack(dst + offset, read(address, bytes), bytes, stride);
+      }
       page.used += need;
       page.slots |= 1u << slot;
-      *next = {address, bytes, stride, offset, page.generation, joints, stamp};
+      *next = {address, bytes, layout, offset, page.generation, joints, stamp};
+      first = uint8_t(next - bucket.data());
       cursor = idx;
       return offset;
     }

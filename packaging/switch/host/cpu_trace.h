@@ -16,8 +16,8 @@ class CpuTrace {
   unsigned frame_ = 0;
 
  public:
-  explicit CpuTrace(const char* name) {
-    const char* dir = std::getenv("NG2_NX_TRACE_DIR");
+  explicit CpuTrace(const char* name, const char* variable = "NG2_NX_TRACE_DIR") {
+    const char* dir = std::getenv(variable);
     if (dir && *dir) file_ = std::fopen((std::string(dir) + "/" + name).c_str(), "w");
   }
   ~CpuTrace() { if (file_) std::fclose(file_); }

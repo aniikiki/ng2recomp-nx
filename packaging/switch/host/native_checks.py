@@ -15,7 +15,7 @@ def check_native(log, full_scan=False, mission09=False):
         required.add("fetch")
     if mission09:
         if not full_scan:
-            required.update(("register-blocks", "inline-blocks"))
+            required.update(("register-blocks", "inline-blocks", "draw-state", "inline-state"))
         required.update(("skin-input", "geometry-material", "geometry-original", "strip-material",
                          "paired-instance", "paired-geometry", "full-geometry",
                          "directional-instance", "directional-geometry", "light-paired", "light-full",

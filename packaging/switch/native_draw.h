@@ -1,21 +1,75 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 
 namespace ng2::nx {
+// TU3 837672D8, ordinary non-wrapping state writer. The caller only
+// consumes the ring and cursor. Leave the multi-target loop to TU3.
+struct DrawStatePacket {
+  static constexpr uint32_t maxBytes = 23 * sizeof(uint32_t);
+  template<class Read>
+  static uint32_t write(uint8_t* out, uint64_t dirty, uint64_t enabled, Read load) {
+    const uint64_t active = dirty & enabled;
+    uint32_t words = 0;
+    auto put = [&](uint32_t x) {
+      const auto be = __builtin_bswap32(x);
+      std::memcpy(out + (words++) * 4, &be, 4);
+    };
+    uint32_t depth = ~0u, mask = ~0u, flags = ~0u;
+    if (dirty & 0x100) {
+      const uint32_t value = load(10560);
+      const uint32_t adjusted = (load(11844) & 0xe0000) ? value : value & ~1u;
+      put(0x2203);
+      put(adjusted);
+      if (value != adjusted && (load(10940) & 0x40000000)) depth = value;
+    }
+    if (active & (1ull << 57)) {
+      const uint32_t value = load(10368);
+      put(0x2000);
+      put(value);
+      mask = (load(13168) & 0x3fff) | (value & ~0x3fffu);
+    }
+    if (active & (1ull << 37)) {
+      put(0x2104);
+      put(load(10460));
+      flags = 0;
+    }
+    if ((depth & mask & flags) != ~0u) {
+      put(0xc0006100); put(0);
+      put(0xc0006000); put(0x15555555);
+      auto restore = [&](uint32_t reg, uint32_t value) {
+        if (value != ~0u) {
+          put(0xc0012d01); put(reg); put(value);
+        }
+      };
+      restore(0x40203, depth);
+      restore(0x40000, mask);
+      restore(0x40104, flags);
+      put(0xc0006000); put(load(12700));
+      put(0xc0006100); put(load(12704));
+    }
+    return words * 4;
+  }
+};
+
 // Fetch slots use MSB-first bits. The 24-byte descriptors straddle 64-byte
 // blocks. Translating eight consecutive slots at a time needs only three bits.
+inline constexpr auto kFetchGroup = [] {
+  std::array<uint8_t, 256> table{};
+  for (unsigned i = 0; i != table.size(); ++i)
+    table[i] = bool(i & 0xe0) | (unsigned(bool(i & 0x3c)) << 1) | (unsigned(bool(i & 7)) << 2);
+  return table;
+}();
+
 constexpr uint32_t FetchBlocks(uint32_t mask) {
-  uint32_t blocks = 0;
-  for (int shift = 24; shift >= 0; shift -= 8) {
-    uint32_t slots = mask >> shift;
-    unsigned i = 3 * ((24 - shift) / 8);
-    blocks |= (uint32_t(bool(slots & 0xe0)) | (uint32_t(bool(slots & 0x3c)) << 1) |
-               (uint32_t(bool(slots & 0x07)) << 2)) << i;
-  }
-  return blocks;
+  if (!mask) return 0;
+  const uint32_t first = kFetchGroup[mask >> 24];
+  if (!(mask & 0xffffff)) return first;
+  return first | (kFetchGroup[uint8_t(mask >> 16)] << 3) |
+         (kFetchGroup[uint8_t(mask >> 8)] << 6) | (kFetchGroup[uint8_t(mask)] << 9);
 }
 
 struct DrawPacket {
@@ -38,21 +92,23 @@ inline TextureBinding BindTexture(const uint8_t* descriptor, const uint8_t* text
   uint32_t old[6], src[6];
   std::memcpy(old, descriptor, sizeof(old));
   std::memcpy(src, texture, sizeof(src));
-  for (unsigned i = 0; i < 6; ++i) {
-    old[i] = __builtin_bswap32(old[i]);
-    src[i] = __builtin_bswap32(src[i]);
-  }
-  minMip = std::max(minMip, (src[4] >> 2) & 15);
-  maxMip = std::min(maxMip, (src[4] >> 6) & 15);
+  // Preserve the descriptor in PPC order. Only addresses and the mip
+  // limits need arithmetic. The sampler masks are compile-time constants.
+  const auto swap = [](uint32_t x) { return __builtin_bswap32(x); };
+  const auto keep = [&](int i, uint32_t mask, uint32_t image) {
+    return (old[i] & swap(mask)) | (image & ~swap(mask));
+  };
+  const uint32_t range = swap(src[4]);
+  minMip = std::max(minMip, (range >> 2) & 15);
+  maxMip = std::min(maxMip, (range >> 6) & 15);
   TextureBinding result{{
-    (old[0] & 0x3ffc00) | (src[0] & ~0x3ffc00u),
-    (old[1] & 0x800) | (RelocateFetch(src[1]) & ~0x800u),
+    keep(0, 0x3ffc00, src[0]),
+    keep(1, 0x800, swap(RelocateFetch(swap(src[1])))),
     src[2],
-    (old[3] & 0x7ff80000) | (src[3] & ~0x7ff80000u),
-    (old[4] & ~0x3fcu) | ((minMip & 15) << 2) | (maxMip << 6),
-    (old[5] & 0x1ff) | (RelocateFetch(src[5]) & ~0x1ffu)
+    keep(3, 0x7ff80000, src[3]),
+    keep(4, ~0x3fcu, swap(((minMip & 15) << 2) | (maxMip << 6))),
+    keep(5, 0x1ff, swap(RelocateFetch(swap(src[5]))))
   }, minMip};
-  for (auto& word : result.data) word = __builtin_bswap32(word);
   return result;
 }
 

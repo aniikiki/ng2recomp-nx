@@ -266,6 +266,65 @@ struct InstanceBounds {
   }
 };
 
+// The local mesh repeats across different matrix batches. Only cache the
+// native-endian vertices and object-space bounds. Every draw still uses
+// its own projection, final matrix snapshot, fog and light constants.
+struct InstanceMeshes {
+  static constexpr unsigned slots = 32, miss = slots;
+  static constexpr unsigned stride = InstanceVertex::meshBytes(InstanceVertex::maxVertices);
+  static_assert(stride % 256 == 0);
+  struct Entry {
+    uint32_t address = 0, vertices = 0, pins = 0;
+    uint64_t stamp = 0, used = 0;
+    bool valid = false, regular = false;
+    float lo[3]{}, hi[3]{};
+  };
+  std::array<Entry, slots> entries{};
+  void retire(unsigned slot) {
+    for (auto& entry : entries) entry.pins &= ~(1u << slot);
+  }
+  template<class Clean>
+  unsigned bind(unsigned slot, uint64_t now, uint32_t address, unsigned vertices,
+                const uint8_t* src, uint8_t* mapped, uint64_t stamp, Clean clean,
+                const float* projection, const float* ndc, InstanceBounds& bounds,
+                bool& test, bool& hit) {
+    hit = false;
+    const unsigned size = vertices * InstanceVertex::vertexStride;
+    if (!mapped || !projection || !vertices || vertices > InstanceVertex::maxVertices ||
+        slot >= 3 || uint64_t(address) + size > (512u << 20)) return miss;
+    unsigned free = miss;
+    for (unsigned i = 0; i < slots; ++i) {
+      auto& e = entries[i];
+      if (e.address == address && e.vertices == vertices && clean(address, size, e.stamp)) {
+        e.pins |= 1u << slot;
+        e.used = now;
+        e.stamp = stamp;
+        bounds.regularMesh = false;
+        test = e.valid && bounds.preparePlanes(vertices,projection,ndc);
+        if (test) {
+          std::memcpy(bounds.lo, e.lo, 12);
+          std::memcpy(bounds.hi, e.hi, 12);
+          bounds.regularMesh = e.regular;
+        }
+        hit = true;
+        return i;
+      }
+      if (!e.pins && (free == miss || e.used < entries[free].used)) free = i;
+    }
+    // Do not cache a failed view test as a property of the geometry.
+    if (free == miss || !bounds.preparePlanes(vertices,projection,ndc)) return miss;
+    auto& e = entries[free];
+    e = {address,vertices,1u << slot,stamp,now};
+    e.valid = test = bounds.capture(mapped + free*stride,src,vertices,projection,ndc);
+    e.regular = bounds.regularMesh;
+    if (test) {
+      std::memcpy(e.lo, bounds.lo, 12);
+      std::memcpy(e.hi, bounds.hi, 12);
+    }
+    return free;
+  }
+};
+
 // The same five fields are consumed by deko3d and Vulkan. Only the TU3
 // program whose instance ID is solely a selector for the three matrix
 // rows can use this. The command fits in the padding after SharedConstants.

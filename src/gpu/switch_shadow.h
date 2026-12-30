@@ -53,6 +53,25 @@ class SwitchShadow {
     return pages_[address / kPage].Access(address % kPage, bytes, true);
   }
 
+  // Only equality matters. Test whole aligned-size spans without finding
+  // which byte sorts first. Keep all loads inside this backing allocation.
+  static bool same(const uint8_t* a, const uint8_t* b, uint32_t n) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    while (n >= 256) {
+      uint8x16_t lo = vdupq_n_u8(0), hi = lo;
+      for (unsigned i = 0; i < 256; i += 32) {
+        lo = vorrq_u8(lo, veorq_u8(vld1q_u8(a+i), vld1q_u8(b+i)));
+        hi = vorrq_u8(hi, veorq_u8(vld1q_u8(a+i+16), vld1q_u8(b+i+16)));
+      }
+      if (vmaxvq_u32(vreinterpretq_u32_u8(vorrq_u8(lo, hi)))) return false;
+      a += 256;
+      b += 256;
+      n -= 256;
+    }
+#endif
+    return !n || !std::memcmp(a, b, n);
+  }
+
  public:
   // Walk the backing pages in place. A large vertex stream may span
   // several pages and does not need a contiguous scratch copy to compare.
@@ -64,7 +83,7 @@ class SwitchShadow {
       const uint8_t* data = zeros;
       if (page.data) data = page.Access(address % kPage, n, false);
       else n = std::min(n, kBlock);
-      if (std::memcmp(source, data, n)) return false;
+      if (!same(source, data, n)) return false;
       address += n;
       source += n;
       size -= n;
@@ -96,6 +115,80 @@ class SwitchShadow {
       src += n;
       address += n;
       size -= n;
+    }
+  }
+
+  // A late stream can describe the entire remainder of a ring. Save the
+  // changed blocks in the cached shadow first. Never use the uncached
+  // upload mapping as scratch or read the guest again to fill the DMA.
+  struct Changes {
+    struct Span { uint32_t address, size; };
+    std::array<Span, 8> spans{};
+    unsigned count = 0;
+    uint32_t forced = 0;
+
+    void add(uint32_t address, uint32_t size) {
+      if (count) {
+        auto& last = spans[count - 1];
+        // Bound command growth for scattered writes. The gap already
+        // matches the GPU and is available in the same cached shadow.
+        // Trimming the two edges must not split two adjacent dirty
+        // pages into separate DMA commands. Gaps use the cached bytes.
+        const auto lastPage = (last.address + last.size - 1) / kBlock;
+        if (address / kBlock == lastPage + 1 || count == spans.size()) {
+          last.size = address + size - last.address;
+          return;
+        }
+      }
+      spans[count++] = {address, size};
+    }
+  };
+
+  // Requires an initial full upload. A later write to a neighbouring
+  // view of the same ring can invalidate just the first or last page.
+  // Restore all bytes on untrusted pages even if the shadow matches.
+  template <typename ReadAlias, typename Trusted>
+  Changes Update(uint32_t address, uint8_t* src, uint32_t size, ReadAlias readAlias, Trusted trusted) {
+    Changes changes;
+    while (size) {
+      const auto n = std::min(size, kPage - address % kPage);
+      auto* dst = pages_[address / kPage].Access(address % kPage, n, false);
+      const auto* alias = readAlias(src, n);
+      const auto* input = alias ? alias : src;
+      for (uint32_t i = 0; i < n;) {
+        const auto bytes = std::min(n - i, kBlock - (address + i) % kBlock);
+        const bool known = trusted(address + i);
+        if (!known) changes.forced += bytes;
+        if (!known || !same(input + i, dst + i, bytes)) {
+          // Narrow sparse changes without losing the full restore for
+          // untrusted pages. Never create a hole in an adjacent copy.
+          uint32_t first = 0, end = bytes;
+          if (known && bytes >= 256) {
+            if (!changes.count || changes.spans[changes.count - 1].address +
+                changes.spans[changes.count - 1].size != address + i) {
+              while (first + 64 < end && !std::memcmp(input+i+first, dst+i+first, 64)) first += 64;
+            }
+            while (end > first + 64 && !std::memcmp(input+i+end-64, dst+i+end-64, 64)) end -= 64;
+          }
+          std::memcpy(dst + i + first, input + i + first, end - first);
+          changes.add(address + i + first, end - first);
+        }
+        i += bytes;
+      }
+      src += n;
+      address += n;
+      size -= n;
+    }
+    return changes;
+  }
+
+  void CopyChanged(Changes::Span span, uint8_t* upload) const {
+    while (span.size) {
+      const uint32_t n = std::min(span.size, kPage - span.address % kPage);
+      std::memcpy(upload, pages_[span.address / kPage].data.get() + span.address % kPage, n);
+      span.address += n;
+      span.size -= n;
+      upload += n;
     }
   }
 
