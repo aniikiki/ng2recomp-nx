@@ -91,7 +91,7 @@ xvfb-run -a -s "-screen 0 1280x720x24 -nolisten tcp -noreset" bash -eu -c '
     grep -F "NG2 NX: first present" "$out"/ng2*.log
     if [[ -e "$out/perf.flag" ]]; then
         grep -qF "NG2 NX peak seq=" "$out"/ng2*.log
-    elif grep -Eh "NG2 NX (perf[.]flag|calibration |columns |samples |FPS |intervals |peak |waits |deko totals |textures |pipelines? |gpu |tail |shadow storage )|d3d: [0-9]+ swaps|video: hitch " "$out"/ng2*.log; then
+    elif grep -Eh "NG2 NX (perf[.]flag|calibration |columns |samples |FPS |intervals |peak |waits |deko totals |textures |pipelines? |gpu |tail |shadow storage |kick |picture |delivery |route |dispatch |milestones |stages |replay |ready |producer )|d3d: [0-9]+ swaps|video: hitch " "$out"/ng2*.log; then
         echo "Unexpected profiling output without perf.flag" >&2
         exit 1
     fi

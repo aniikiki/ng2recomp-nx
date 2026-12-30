@@ -6,6 +6,7 @@ import re
 import struct
 import subprocess
 import sys
+from native_vmx import LOCAL_MOTION, REGISTER_CALLS, REGISTER_GROUPS, REGISTER_LEAVES
 from shaders import instance_name, instance_bits, INSTANCE_TABLES, InstanceFog, geometry_modes, instance_vertex, VertexMode
 from shaders import alpha_source, source_key, INSTANCE_BITS, INSTANCE_VS, INSTANCE_HASH
 from shaders import GAME_OUTPUTS, INSTANCE_OUTPUTS, check_inputs
@@ -17,6 +18,7 @@ from shaders import SHADOW_VARIANTS, shadow_name, check_shadow_blob
 from shaders import MATERIAL_PIXELS, material_name, material_pixel, check_material_layout, POST_VS, FADE_VS
 from shaders import GREATER_NAMES, greater_pixel, FOG_VERTICES, particle_vertex
 from shaders import OUT, SCENE_PIXELS, scene_pixel, lower_game, POST_FILTERS
+from shaders import DUAL_UV, DUAL_PIXELS, check_fmul_ftz
 from shaders import COMPOSITE_PS, GEOMETRY, SKIN_DEPTH, STATIC_DEPTH, COLOR_STRIPS, LIGHT_ALTERNATES, check_geometry, geometry_name, geometry_vertex
 
 root = Path(__file__).resolve().parents[2]
@@ -29,9 +31,9 @@ symbols = subprocess.check_output([nm, '-C', elf], text=True)
 for sym in ['main','__libnx_exception_handler','sub_8366F4D0','__imp__sub_8366F4D0',
             'sub_8366FBC0', 'sub_823E8720', 'sub_83834818', 'RexSwitchPerfCount', 'RexSwitchPerfResolution',
             'sub_836FE9F8','sub_822F2E38','sub_822F0EF8','sub_83882778','sub_837EBBD0',
-            'sub_82445080','sub_82412508','sub_82413B08','sub_8237C808','sub_83882878',
+            'sub_82445080','sub_82412508','sub_82413B08','sub_8237C808','sub_83882878','sub_838828E0',
             'sub_822F3A98','sub_8235E1A0','sub_837F11C8','sub_837F1918', 'sub_837F22B8', 'sub_837F38D8',
-            'ng2::rebind::ApplyPad()',
+            'sub_837E3FD0','sub_837E4278','sub_837E4618', 'ng2::rebind::ApplyPad()',
             'sub_82411598', 'sub_836DC4F0', 'sub_823A29D0', 'sub_836D1E78', 'sub_83694680',
             'dkDeviceCreate','dkCmdBufDraw','dkCmdBufDrawIndexed','dkCmdBufDrawIndexedIndirect','dkSwapchainCreate',
             'dkSwapchainAcquireImage','dkCmdBufWaitFence',
@@ -40,20 +42,113 @@ for sym in ['main','__libnx_exception_handler','sub_8366F4D0','__imp__sub_8366F4
 assert 'plume::CreateVulkanInterface()' not in symbols
 for addr in ('83759978', '83760980', '83761EA8', '83762290', '82333C20', '823280B0',
              '8377ACE0', '83751980', '83751AD0', '83751E00',
-             '823B8528', '823BC280', '83979B70', '8397A0A0', '8377E890', '8377EAC8'):
+             '83811270', '83811598', '838118B0', '83811BD8', '83811E18', '83812040',
+             '823B8528', '823BC280', '824C1828', '8380D048', '83979B70', '83979FF8', '8397A0A0', '8377E890', '8377EAC8'):
     for prefix in ('', '__imp__'):
         assert f' T {prefix}sub_{addr}\n' in symbols, (prefix, addr)
 # NativeEnabled() is constant on Switch. Unused original guest bodies
 # can be discarded. Check the linked replacements and their operations.
 scene = (elf.parent / 'visibility.cpp').read_text()
+stage = scene.split('struct StageBank', 1)[1].split('REX_EXTERN(sub_837E4278)', 1)[0]
+assert len(re.findall(r'stage_[A-F0-9]{8}\(ctx, bank, base\);', stage)) == 5
+for addr in ('837E0E38', '83759978'):
+    assert stage.count(f'bank.save(ctx); sub_{addr}(ctx, base); bank.load(ctx);') == 1
+stream = scene.split('struct StreamBank', 1)[1].split('REX_EXTERN(sub_837E4618)', 1)[0]
+for addr in ('8375C6D0', '8375C878'):
+    assert stream.count(f'stream_{addr}(ctx, bank, base);') == 1
+assert stream.count('bank.save(ctx); sub_837645C8(ctx, base); bank.load(ctx);') == 2
+assert stream.count('bank.save(ctx); sub_83762290(ctx, base); bank.load(ctx);') == 1
+motion_ops = {'8233D3F8': (6, 3, 0), '82473628': (2, 2, 0), '82857FE8': (3, 1, 0),
+              '837EDDE8': (2, 2, 0), '837EF210': (6, 2, 0), '83810208': (0, 0, 3)}
+assert motion_ops.keys() == LOCAL_MOTION.keys()
+assert not LOCAL_MOTION.keys() & REGISTER_LEAVES.keys()
+for addr in LOCAL_MOTION.keys() | REGISTER_LEAVES.keys():
+    assert f' T sub_{addr}\n' in symbols, addr
+    leaf = scene.split(f'REX_EXTERN(sub_{addr}) {{', 1)[1].split('#endif', 1)[0]
+    init, tail = leaf.split('[&]() {\n')
+    code, save = tail.split('\n}();\n')
+    assert tuple(code.count(f'ng2::nx::{op}(') for op in
+                 ('MatrixRow', 'DotPair', 'BlendVector')) == motion_ops.get(addr, (0, 0, 0)), addr
+    regs = set(re.findall(r'\bloc([rvf]\d+)\b', code))
+    assert regs and not re.search(r'\bctx\.[rvf]\d+\b', code), addr
+    for reg in regs:
+        assert f'auto loc{reg} = ctx.{reg};' in init and f'ctx.{reg} = loc{reg};' in save, (addr, reg)
+assert not REGISTER_CALLS.keys() & (LOCAL_MOTION.keys() | REGISTER_LEAVES.keys())
+for addr, (child, _) in REGISTER_CALLS.items():
+    assert f' T sub_{addr}\n' in symbols, addr
+    body = scene.split(f'REX_EXTERN(sub_{addr}) {{', 1)[1].split('#endif', 1)[0]
+    init, rest = body.split('auto flush = [&]{\n')
+    save, rest = rest.split('\n};\n', 1)
+    before, after = rest.split(f'flush();\nsub_{child}(ctx, base);')
+    assert not re.search(r'\bctx\.[rvf]\d+\b', before) and not re.search(r'\bloc[rvf]\d+\b', after), addr
+    assert before.count('return;') == before.count('{ flush(); return; }'), addr
+    for reg in set(re.findall(r'\bloc([rvf]\d+)\b', before)):
+        assert f'auto loc{reg} = ctx.{reg};' in init and f'ctx.{reg} = loc{reg};' in save, (addr, reg)
+assert not REGISTER_GROUPS.keys() & (LOCAL_MOTION.keys() | REGISTER_LEAVES.keys() | REGISTER_CALLS.keys())
+for addr, (count, _) in REGISTER_GROUPS.items():
+    assert f' T sub_{addr}\n' in symbols, addr
+    body = scene.split(f'REX_EXTERN(sub_{addr}) {{', 1)[1].split('#endif', 1)[0]
+    init, rest = body.split('auto publish = [&]{\n')
+    save, rest = rest.split('\n};\nauto reload = [&]{\n')
+    reloads, rest = rest.split('\n};\n[&]{\n')
+    inner, end = rest.split('\n}();\npublish();\n')
+    calls = r'\bsub_[0-9A-F]{8}\(ctx, base\);'
+    assert len(re.findall(calls, inner)) == count, addr
+    assert len(re.findall(r'{ publish\(\); ' + calls + r' reload\(\); }', inner)) == count, addr
+    assert not re.search(r'\bctx\.[rfv]\d+\b', inner), addr
+    for reg in set(re.findall(r'\bloc([rfv]\d+)\b', inner)):
+        assert f'auto loc{reg} = ctx.{reg};' in init, (addr, reg)
+        assert f'ctx.{reg} = loc{reg};' in save and f'loc{reg} = ctx.{reg};' in reloads, (addr, reg)
 for addr, rows, blends in [('837F22B8', 14, 6), ('837F38D8', 1, 8), ('8235E1A0', 2, 0)]:
     body = scene.split(f'REX_EXTERN(sub_{addr}) {{', 1)[1].split('#endif', 1)[0]
     assert body.count('ng2::nx::MatrixRow(') == rows and body.count('ng2::nx::BlendVector(') == blends
 assert scene.count('batch.placement(') == 1 and scene.count('batch.begin(') == 1
-assert scene.count('scratch.LoadLeft<') == 87
-assert scene.count('ng2::nx::DotPair(') == 53
+for addr, full, scalar in [('837F11C8', 8, 27), ('837F1918', 0, 20)]:
+    body = scene.split(f'static REX_FUNC(local_sub_{addr}) {{', 1)[1].split(f'REX_EXTERN(sub_{addr})', 1)[0]
+    assert body.count('scratch.LoadLeft<') == full
+    assert body.count('vdupq_n_u32(scratch.words[') == scalar
+    assert body.count('VisibilityScratch::regularInputs(') == 1
+    assert body.count('vld1q_u8(sourceMatrix') == 4
+    assert body.count('uint32x4_t{~0u, 0, 0, 0}') == 1
+    assert 'sp >= 0x85a90400u' in body
+    if addr == '837F11C8':
+        assert body.count('vdivq_f32(vdupq_n_f32(1.f), vsqrtq_f32(len))') == 1
+        assert body.count('saveRow.template operator()') == 4
+        assert body.count('const auto len = vpaddq_f32(xy, zw)') == 1
+    else:
+        assert body.count('ng2::nx::DotRows(') == 2
+        assert all(body.count(f'store({offset},') == 1 for offset in range(144, 256, 16))
+    assert f' T __imp__sub_{addr}\n' in symbols
+assert scene.count('ng2::nx::DotPair(') == 51 + sum(pairs for _, pairs, _ in motion_ops.values())
+segments = scene.split('auto segment = [&]() __attribute__((always_inline)) {')[1:]
+assert len(segments) == 2
+for code in segments:
+    helper = code.split('\n  };', 1)[0]
+    assert helper.count('simde_mm_xor_ps(') == 2 and 'BlendVector(' not in helper
+    assert 'ng2::nx::Compared("segment", checks,' in code
 assert scene.count('ng2::nx::ResetRenderPool(') == 3
-for addr in ('822F0758', '822F07C8', '822F09D8', '82324AD0', '82328D98', '82327B88', '8231D720'):
+assert ' T sub_82346CC8\n' in symbols
+assert scene.count('!advance_effect(ctx, base, sp, r29.u32, r28.u32, step, tick)') == 1
+assert scene.count('effect_events(ctx, base);') == 1
+assert scene.count('previous_miss && try_next_light(ctx, base, sphere, r31, previous_miss)') == 2
+assert scene.count('bank.v0 = distance;') == 1
+assert scene.count('bank.distanceReady && !vmaxvq_u32(vsetq_lane_u32(0, different, 0))') == 1
+for addr, count in [('82328D98', 1), ('82327B88', 2), ('8231F8C8', 1)]:
+    assert scene.count(f'light_{addr}(ctx, bank, base);') == count
+for vector in (12, 8, 5, 9):
+    for prefix in ('bank.', 'local_'):
+        assert f'{prefix}v{vector}.u8, simde_mm_set_epi32(0, 0, 0, -1)' in scene
+for addr in ('82327CA8', '8231F998', '82327E18', '8231E2C0', '83979B70'):
+    assert scene.count(f'bank.save(ctx); sub_{addr}(ctx, base); bank.load(ctx);') == 1
+assert scene.count('ng2::nx::renderPool.claim(ctx.r3.u32);') == 1
+assert scene.count('ng2::nx::renderPool.begin(ctx.r10.u32)') == 3
+assert ' T nx_sub_837548F0\n' in symbols
+assert scene.count('ng2::nx::PublishRenderRows(ctx, base, r28.u32);') == 3
+assert scene.count('axis_polynomial(ctx, bank, base);') == 3
+for addr in ('822F6410', '822F64C0', '822F6570'):
+    assert f' T sub_{addr}\n' in symbols, addr
+    assert f'__imp__sub_{addr}(ctx, base);' in scene
+for addr in ('822F0758', '822F07C8', '822F09D8', '82324AD0', '82328D98', '82327B88', '8231D720', '8232AB30'):
     assert f' T sub_{addr}\n' in symbols, addr
 for addr in ('822F2750', '822F2870', '822F27B8'):
     assert f' T sub_{addr}\n' in symbols, addr
@@ -65,21 +160,42 @@ assert ' T nx_sub_822F3A98\n' in symbols
 publish = scene.split('REX_EXTERN(nx_sub_822F3A98) {', 1)[1].split('\n}', 1)[0]
 assert publish.count('Ng2NxNotifyFrameReady();') == 1
 assert publish.index('__ATOMIC_RELEASE') < publish.index('Ng2NxNotifyFrameReady();')
+for addr, count in (('822F15F8', 4), ('8366C270', 1), ('83672EE8', 1)):
+    assert f' T sub_{addr}\n' in symbols
+    code = scene.split(f'REX_EXTERN(sub_{addr}) {{', 1)[1].split('\n}', 1)[0]
+    assert code.count('__ATOMIC_RELEASE') == code.count('Ng2NxNotifyFrameReady();') == count
 for addr in ('823FD810', '8247DAC8', '82482F80', '8371A9A0', '8371EE68', '83716C68'):
     assert f' T nx_sub_{addr}\n' in symbols, addr
 for method in ('Reserve', 'signaled_for'):
     assert f'rex::thread::PosixCondition<rex::thread::Semaphore>::{method}(' in symbols, method
 nro = elf.with_suffix('.nro').read_bytes()
 assert nro[16:20] == b'NRO0'
-for required in (b'NG2 NX placement first=', b'NG2 NX handoff first=', b'NG2 NX validation first=', b'NG2 NX jobs first=',
+for required in (b'NG2 NX action ninpo_spend tick=', b'izuna_candidate', b'NG2 NX fx groups=',
+                 b'NG2 NX scenery first=', b'NG2 NX coverage attempt_kind_path_ps_ns_samples=',
+                 b'NG2 NX strip_blocks first=', b'NG2 NX modulate first=', b'NG2 NX prologue first=',
+                 b'NG2 NX rest_ranges first=', b'mesh_reused_bytes={}',
+                 b'NG2 NX readback overlap first=', b'NG2 NX rest first=', b'NG2 NX rigid first=', b'NG2 NX pieces first=', b'NG2 NX settled first=',
+                 b'NG2 NX brightness first=', b'NG2 NX casters first=', b'NG2 NX debris first=', b'NG2 NX clip first=', b'NG2 NX copy first=',
+                 b'NG2 NX archive hit offset=', b'NG2 NX async completed=', b'NG2 NX placement first=', b'NG2 NX handoff first=', b'NG2 NX validation first=', b'NG2 NX jobs first=',
+                 b'NG2 NX late first=', b'palette_ns={} upload_ns={}',
+                 b'NG2 NX milestones attempt_ns=', b'NG2 NX streaming first=', b'diff_ns={} cleanup_ns={}',
+                 b'NG2 NX dispatch v1=', b'NG2 NX delivery attempt_ns=', b'NG2 NX route tick_stage_xyz=',
                  b'NG2 NX blocks first=', b'only80={}', b'NG2 NX opening tick=', b'NG2 NX opening renders ticks=',
+                 b'NG2 NX streams first=', b'NG2 NX opening phase near=',
+                 b'NG2 NX kick tick_ns=', b'NG2 NX picture attempt_ns=', b'NG2 NX cadence attempt_ns=',
+                 b'NG2 NX producer first=', b'NG2 NX draw_cost attempt=',
                  b'NG2 NX skin cache first=', b'NG2 NX mission pack made=',
+                 b'NG2 NX remains attempt_path_ps_ns=', b'NG2 NX lighting first=',
                  b'uncompressed.flag', b'NG2 NX resident read offset=', b'NG2 NX draws skin_mesh_blend=',
                  b'pyramid_cuts={}', b'rgb_swaps={}', b'particle_greater={}', b'directional_used={}', b'point_none={}', b'point_one={}', b'point_dark={}', b'curve_used={}', b'color_unorm={}', b'detail_unorm={}', b'shadow_unorm={}', b'shadow_used={}', b'joint_intact={}', b'bump_used={}',
                  b'instance_light_used={}', b'instance_points={}', b'instance_curve={}', b'tail_shadow={}', b'small_swaps={}',
                  b'particle_ramp={}', b'depth_replaced={}', b'depth_restored={}',
-                 b'direct_depth={}', b'shadow_replaced={}', b'shadow_restored={}',
-                 b'nozcull.flag', b'intact_casters={}'):
+                 b'detail_pairs={}', b'detail_fallbacks={}', b'direct_depth={}', b'focus_depth={}', b'shadow_replaced={}', b'shadow_restored={}',
+                 b'nozcull.flag', b'intact_casters={}', b'solid_filters={}', b'focus_overwrites={}',
+                 b'focus_exports={}', b'focus_mirrors={}', b'focus_hits={}',
+                 b'equal_moments={}', b'reused_points={}', b'short_curve_inputs={}', b'dual_fog_inputs={}', b'dual_projected_inputs={}', b'middle_uv_inputs={}', b'middle_color_inputs={}', b'gray_inputs={}', b'native_uv_inputs={}', b'native_uv_written={}', b'native_uv_draws={}',
+                 b'focus_tests={}', b'focus_used={}', b'point_scans={}', b'point_refined={}',
+                 b'view_zero={}', b'view_pair={}', b'view_many={}', b'shared_detail_inputs={}'):
     assert required in nro, required
 assert b'NG2 NX resident verified' not in nro and b'NXREADY' not in nro
 for test_control in (b'NG2_NX_NATIVE', b'NG2_NX_VERIFY_STATIC', b'NG2 NX native verified', b'NG2 NX: guest face='):
@@ -296,6 +412,30 @@ for i, name in enumerate(UNORM_INPUTS):
     assert nro[start:start+len(blob)] == blob, name
     check_unorm_blob(name, blob)
 print('Checked UNORM color products, input locations and embedded code')
+def fragment_resources(name):
+    # DKSH program header, not a count of registers in the HLSL source.
+    binary = (shaders/'nx'/f'{name}_ps.dksh').read_bytes()
+    magic, _, _, size, offset, count = struct.unpack_from('<4s5I', binary)
+    stage, _, regs, _, _, scratch = struct.unpack_from('<6I', binary, offset)
+    assert magic == b'DKSH' and count == stage == 1 and regs, name
+    return regs, scratch, size
+
+base = fragment_resources('shadow_6b73ef334f5b4ae3')
+compact = fragment_resources('unorm_6b73ef334f5b4ae3')
+assert all(x <= y for x, y in zip(compact, base)), (compact, base)
+print(f'Checked opaque scene receiver resources {base} -> {compact}')
+for ps in ('3a55802bc9c3d94f', '5d68da19b900e295', '7f43728b7abae8fc', 'c977b75fe38d1382'):
+    # Compare each full-lighting pixel route against its own fallback.
+    # The detail pair keeps its regular material for this lighting mode.
+    routes = [(ps, f'shadow_{ps}'), (ps, f'intact_shadow_{ps}')]
+    if ps != '3a55802bc9c3d94f':
+        routes.append((f'material_{ps}', f'unorm_{ps}'))
+    if ps in ('7f43728b7abae8fc', 'c977b75fe38d1382'):
+        routes.append((f'material_{ps}', f'unorm_{ps}_intact'))
+    for base, variant in routes:
+        reference, actual = fragment_resources(base), fragment_resources(variant)
+        assert all(x <= y for x, y in zip(actual, reference)), (variant, actual, base, reference)
+print('Checked full-lighting skin fragment GPRs, per-warp scratch and code size')
 generic = (shaders/'nx'/f'{INSTANCE_VS}.glsl').read_text()
 assert generic.splitlines()[1] == '// banjo-dk ubo=5 ssbo=8000 tex=0 texb= vin='
 for mode, table in INSTANCE_TABLES:
@@ -360,13 +500,24 @@ for program in GEOMETRY:
         assert blob[16+size:] == path.with_suffix('.dksh').read_bytes()
         text = blob[16:16+size].decode()
         assert text == path.with_suffix('.glsl').read_text()
-        check_geometry(text, program, mode)
+        check_geometry(text, program, mode, three)
+        if mode.middle_base is not None and mode.middle_base.uv_base is not None:
+            check_fmul_ftz(blob[16+size:], name, separate=True)
         keep = frozenset() if program in STATIC_DEPTH else (GAME_OUTPUTS if program == SKIN_DEPTH else LIGHT_OUTPUTS[ps])
+        if (mode.middle_base or mode).uv_base is not None:
+            keep = keep - {1}
         assert output_locations(text) == (keep - {7} if mode.paired else keep)
-        assert 'gl_Position = param_var_oPos;' in text
+        if mode.middle_base is not None:
+            # Without the identity viewport multiply the compiler forwards
+            # the exact SSA value used to initialize the position output.
+            position = re.findall(r'\bvec4 param_var_oPos = (_\d+);', text)
+            assert len(position) == 1 and text.count('param_var_oPos') == 1, name
+            assert re.findall(r'\bgl_Position\s*=\s*([^;]+);', text) == position, name
+        else:
+            assert 'gl_Position = param_var_oPos;' in text, name
         assert geometry_vertex(base.read_text(), program, three, mode) == path.with_suffix('.hlsl').read_text()
         native_count += 1
-assert native_count == 257 and b'NG2 NX stages attempt_ns=' in nro and b'NG2 NX geometry first=' in nro
+assert native_count == 303 and b'NG2 NX stages attempt_ns=' in nro and b'NG2 NX geometry first=' in nro
 print(f'{native_count} native geometry programs in NRO with original variants retained')
 internal = list((root/'src/gpu/shaders').glob('*.hlsl'))
 assert len(internal) == 13 and any(f.stem == 'copy_7e3_unorm_ps' for f in internal)
@@ -409,12 +560,20 @@ check_keys(seed, 'embedded seed')
 assert any(vs == INSTANCE_HASH for (vs,) in struct.iter_unpack('<Q88x', seed[12:]))
 assert {(v, p, 6) for v, p, _, _ in LIGHT_PROGRAMS} <= set(struct.iter_unpack('<QQI76x', seed[12:]))
 pairs = set(struct.iter_unpack('<QQI76x', seed[12:]))
-assert {(v, p, 13 if v == POST_VS else 6) for v, p, _ in MATERIAL_PIXELS} <= pairs
+assert {(v, p, 13 if v == POST_VS else 8 if mode in ('focus', 'focus_mirror') else 6)
+        for v, p, mode in MATERIAL_PIXELS} <= pairs
 assert (FADE_VS, MATERIAL_PIXELS[0][1], 13) in pairs
 assert {(v, p, 6) for v, p in LIGHT_ALTERNATES.items()} <= pairs
 assert (SKIN_DEPTH[0], SKIN_DEPTH[1], 6) in pairs
 assert all((v, p, 6) in pairs and p == 1 for v, p, _, _ in STATIC_DEPTH)
-assert all((v, p, 6) in pairs and p == 0x45fbd24ec456f394 for v, p, _, _ in COLOR_STRIPS)
+assert len(COLOR_STRIPS) == 3 and COLOR_STRIPS[-1] == DUAL_UV
+assert all((v, p, 6) in pairs and p == 0x45fbd24ec456f394 for v, p, _, _ in COLOR_STRIPS[:-1])
+# The two-UV stream has nine consumers. Keep the exact topology check
+# and reject either an unlisted consumer or a missing shader pair.
+assert DUAL_UV[1] == 0xf4ed35005ad35885 and len(DUAL_PIXELS) == 8
+assert {(p, topology) for v, p, topology in pairs if v == DUAL_UV[0]} == {
+    (p, 6) for p in (DUAL_UV[1], *DUAL_PIXELS)
+}
 # The console uses one sample. The seed has a few duplicate keys after
 # converting the desktop MSAA field at byte offset 40.
 formats = {0: 0, 10: 10, 20: 22, 29: 31, 33: 35, 34: 36}
@@ -441,7 +600,8 @@ for run in sys.argv[1:]:
         # profiling metadata or per-frame records may appear in this run.
         assert not (Path(run)/'perf.flag').exists(), run
         assert 'Show FPS toggled on and off without a launch flag' in (Path(run)/'menu-result').read_text()
-        assert not re.search(r'NG2 NX (?:perf\.flag|calibration |columns |samples |FPS |pipeline|gpu |tail |geometry |stages |draws |resident |preload |handoff |validation |blocks |jobs |dlc header |opening )', log)
+        assert not re.search(r'NG2 NX (?:dispatch|delivery|route|kick|picture|replay|ready|producer) ', log), run
+        assert not re.search(r'NG2 NX (?:milestones |streaming |scenery |coverage |strip_blocks |modulate |prologue |rest_ranges |action |fx |opaque |footprint |rigid |pieces |brightness |settled |association |casters |rest |debris |remains |lighting |readback overlap |perf\.flag|calibration |columns |samples |FPS |pipeline|gpu |tail |geometry |stages |draws |resident |preload |handoff |validation |late |blocks |jobs |dlc header |opening )', log)
         changes = re.findall(r'NG2 NX: show_fps=(true|false)', log)
         assert changes == ['true', 'false'] and 'NG2 NX: settings closed' in log, run
         print(f'{run}: overlay toggled, no profiling output, no calibration ID expected')
@@ -455,21 +615,269 @@ for run in sys.argv[1:]:
         assert capture.meta.get("shadow_policy") == "steady", run
         print(f'{run}: {len(capture.frames)} matched interval/sample pairs, build {capture.meta["build"]}')
         if 'NG2 NX stages attempt_ns=' in log:
-            from mission09 import stage_marks, telemetry, draw_probes
-            gpu, _, cuts, _ = telemetry(Path(run)/'ng2.log', capture.frames)
+            from mission09 import stage_marks, telemetry, draw_probes, effect_probes
+            between, milestones = {}, {}
+            gpu, _, cuts, _ = telemetry(Path(run)/'ng2.log', capture.frames, between=between,
+                                         milestones=milestones)
+            if 'NG2 NX milestones attempt_ns=' in log:
+                assert milestones and milestones.keys() <= gpu.keys(), run
+                print(f'{run}: {len(milestones)} ordered CPU milestones and GPU list starts checked')
+            if 'NG2 NX gpu between_ns=' in log:
+                assert between, run
+                print(f'{run}: {len(between)} consecutive GPU list intervals checked')
             marks = stage_marks(Path(run)/'ng2.log', capture.frames, gpu, cuts)
             assert marks and any('present' in row for row in marks.values()), run
+            if gpu:
+                from frame_timeline import collect, missing
+                assert gpu.keys() <= marks.keys(), 'missing structural GPU phase records'
+                frames = collect(Path(run)/'ng2.log').frames
+                traced = [r for r in frames if r['attempt'] in gpu]
+                assert all('has_transfer' in r for r in traced), 'missing queue dispatch'
+                complete = sum(not missing(r, 'docker') for r in frames)
+                if milestones:
+                    assert complete, 'no complete CPU/GPU timelines'
+                print(f'{run}: {complete}/{len(frames)} complete timelines, partial rows retained')
             print(f'{run}: {len(marks)} sampled GPU lists, stage and readback marks validated')
+            effects = effect_probes(Path(run)/'ng2.log', capture.frames, gpu)
+            if "NG2 NX fx groups=" in log:
+                assert any(k.endswith("_ns") for row in effects.values() for k in row), run
+                print(f"{run}: {len(effects)} GPU effects or action records validated")
             draws = draw_probes(Path(run)/'ng2.log', capture.frames, gpu)
             if draws:
                 assert all(i not in marks or sum(probe.get(kind + '_ns', 0)
                            for kind in ('skin', 'mesh', 'blend')) <= marks[i]['end'] for i, probe in draws.items())
                 print(f'{run}: {len(draws)} scene probe groups validated')
         assert 'NG2 NX resident mismatch' not in log, run
+        paired = {}
+        compare = 'NG2 NX native verified skin-snapshot ' in log
+        for line in re.findall(r'NG2 NX streaming first=.+', log):
+            values = {k: int(v) for k, v in re.findall(r'(\w+)=(\d+)', line)}
+            assert values['hits'] <= values['lookups'], line
+            assert bool(values['warm_bytes']) == bool(values['warm_checks']), line
+        late = {}
+        for line in re.findall(r'NG2 NX late first=.+', log):
+            vals = {k: int(v) for k, v in re.findall(r'(\w+)=(\d+)', line)}
+            window = late.setdefault((vals['first'], vals['last']), {})
+            slot = vals['slot']
+            assert slot < 3 and slot not in window and 0 < vals['frames'] <= 32, line
+            unique = vals['requested'] - vals['covered']
+            if 'diff_ns' in vals:
+                assert vals['diff_ns'] + vals['cleanup_ns'] <= vals['upload_ns'], line
+                assert vals['spans'] <= vals['pending'] * 8, line
+            assert max(vals['compared'], vals['transferred']) <= unique <= vals['compared'] + vals['transferred'], line
+            if compare and vals['compared']:
+                assert 'NG2 NX native verified late-dma ' in log, line
+            window[slot] = vals
+        for first, last, requested in re.findall(r'NG2 NX validation first=(\d+) last=(\d+) .* late=(\d+)', log):
+            if int(requested):
+                window = late[int(first), int(last)]
+                assert sum(s['requested'] for s in window.values()) == int(requested), first
+                assert sum(s['frames'] for s in window.values()) == 32, first
+        if compare and re.search(r'NG2 NX rest .* baked_vertices=[1-9]', log):
+            assert 'NG2 NX native verified rest-source ' in log, run
+        def windows(tag):
+            for text in re.findall(r'NG2 NX ' + tag + r' first=.+', log):
+                values = {k: int(v) for k, v in re.findall(r'(\w+)=(\d+)', text)}
+                yield (values['first'], values['last']), values
+        rest = dict(windows('rest'))
+        if compare:
+            if any(v.get('used') for _, v in windows('scenery')):
+                assert 'NG2 NX native verified room-blocks ' in log, run
+            if any(v.get('hits') for _, v in windows('streaming')):
+                assert 'NG2 NX native verified range-directory ' in log, run
+            if any(v.get('blended') for _, v in windows('scenery')):
+                assert 'NG2 NX native verified draw-bindings ' in log, run
+        for key, data in windows('settled'):
+            assert data['pages'] <= 1536 and data['ready'] <= data['candidates'], data
+            assert data['large_ready'] <= data['large'] and data['depth_culled'] <= data['depth'], data
+            frame = rest.get(key, {'draws': 0, 'culled': 0})
+            assert max(data['depth'], data['ready'], data['large_ready']) <= frame['draws'], data
+            assert max(data['depth_culled'], data['whole']) <= frame['culled'] <= frame['draws'], data
+            if 'submitted' in data:
+                assert data['ready_culled'] <= frame['culled'], data
+                assert data['submitted'] + data['ready_culled'] == data['ready'], data
+                assert data['depth'] <= data['depth_stable'] <= data['depth_warm'] <= data['depth_draws'], data
+        settled = dict(windows('settled'))
+        for key, data in windows('association'):
+            frame = rest.get(key, {'draws': 0, 'culled': 0})
+            current = settled.get(key, {'ready': 0, 'ready_culled': 0})
+            assert current['ready'] + data['history'] + data['no_slot'] == frame['draws'], data
+            assert data['history_culled'] <= data['history'], data
+            if 'modulation_tests' in data:
+                assert data['modulation_greater'] <= data['modulation_tests'], data
+            other_culled = frame['culled'] - data['history_culled'] - current['ready_culled']
+            assert 0 <= other_culled <= data['no_slot'], data
+        for key, data in windows('lighting'):
+            assert data['intact'] <= data['shadow'] + data['material'] <= data['general'], data
+        for key, data in windows('brightness'):
+            assert 0 < data['resumes'] + data.get('starts',0) <= key[1] - key[0] + 1, data
+            if 'start_mask' in data:
+                assert data['start_mask'].bit_count() == data['starts'], data
+                assert data['resume_mask'].bit_count() == data['resumes'], data
+                assert not (data['start_mask'] & data['resume_mask']), data
+        geometry = dict(windows('geometry'))
+        for key, data in windows('skin shared'):
+            assert 0 < data['uploads_saved'] <= geometry[key]['palettes'], data
+            assert data['uploads_saved'] <= data['joints_saved'] <= 256 * data['uploads_saved'], data
+        omitted = 0
+        for key, data in windows('reuse'):
+            omitted += data['retired_omissions']
+            if compare:
+                for field, tag in (('lights', 'light-reuse'), ('materials', 'material-reuse'),
+                                   ('retired_omissions', 'rest-omit')):
+                    if data[field]:
+                        assert f'NG2 NX native verified {tag} ' in log, data
+        # Retirement counts can trail the corresponding draw by several slots.
+        assert omitted <= sum(r['culled'] for r in rest.values()), run
+        for key, data in windows('casters'):
+            assert data['culled'] <= data['tested'], data
+            if compare and data['culled']:
+                assert 'NG2 NX native verified caster-clip ' in log, data
+        rigid = dict(windows('rigid'))
+        for key, data in windows('pieces'):
+            frame = rigid[key]
+            assert max(frame['stationary'], frame['culled']) <= data['tested'] <= frame['streams'], data
+            assert data['joined'] + frame['culled'] <= frame['streams'], data
+            assert data.get('packed',0) + data.get('reused',0) <= frame['streams'], data
+            if compare:
+                for field, tag in [('packed','rigid-pack'),('reused','rigid-reuse')]:
+                    if data.get(field):
+                        assert f'NG2 NX native verified {tag} ' in log, data
+        for line in re.findall(r'NG2 NX rigid (.+)', log):
+            vals = {k: int(v) for k, v in re.findall(r'(\w+)=(\d+)', line)}
+            # Moving and stationary draws can both be culled.
+            assert max(vals['stationary'], vals['culled']) <= vals['streams'], line
+            if compare and vals['streams']:
+                assert 'NG2 NX native verified rigid-stream ' in log, line
+        for line in re.findall(r'NG2 NX debris (.+)', log):
+            vals = {k: int(v) for k, v in re.findall(r'(\w+)=(\d+)', line)}
+            assert vals['saved_indices'] >= vals['cut_draws'], line
+            assert bool(vals['saved_indices']) == bool(vals['cut_draws']), line
+            paired[vals['first'], vals['last']] = vals['paired']
+            if compare:
+                for key, check in (('cut_draws', 'cut-strip'), ('outside', 'quad-clip'),
+                                   ('paired', 'particle-merge')):
+                    if vals[key]:
+                        assert f'NG2 NX native verified {check} ' in log, line
         for line in re.findall(r'NG2 NX geometry (.+)', log):
             counts = dict(re.findall(r'(\w+)=(\d+)', line))
+            if paired:
+                window = (int(counts['first']), int(counts['last']))
+                assert paired.get(window, 0) <= int(counts['particle_merged']), line
             if 'small_swaps' in counts:
                 assert int(counts['small_swaps']) + int(counts['rgb_swaps']) <= int(counts['target_swaps']), line
+            if 'focus_used' in counts:
+                assert 0 <= int(counts['focus_used']) <= int(counts['focus_tests']), line
+                if compare and int(counts['focus_used']):
+                    assert 'NG2 NX native verified focus-ramp ' in log, line
+            if 'dual_fog_inputs' in counts:
+                assert 0 <= int(counts['dual_fog_inputs']) <= int(counts['dual_inputs']), line
+                if compare and int(counts['dual_fog_inputs']):
+                    assert 'NG2 NX native verified dual-fog ' in log, line
+            if 'dual_projected_inputs' in counts:
+                assert 0 <= int(counts['dual_projected_inputs']) <= int(counts['dual_fog_inputs']), line
+                if compare and int(counts['dual_projected_inputs']):
+                    assert 'NG2 NX native verified dual-projection ' in log, line
+            if 'point_refined' in counts:
+                frames = int(counts['last']) - int(counts['first']) + 1
+                assert 0 <= int(counts['point_scans']) <= frames * 4, line
+                if compare and int(counts['point_refined']):
+                    assert 'NG2 NX native verified mesh-point-range ' in log, line
+            if 'short_curve_inputs' in counts:
+                assert 0 <= int(counts['short_curve_inputs']) <= int(counts['curve_used']), line
+                if compare and int(counts['short_curve_inputs']):
+                    assert 'NG2 NX native verified short-curve ' in log, line
+            if 'view_zero' in counts:
+                zero, pair, many = (int(counts[k]) for k in ('view_zero', 'view_pair', 'view_many'))
+                assert 0 <= zero <= int(counts['point_none']), line
+                assert pair >= 0 and many >= 0 and pair + many <= int(counts['curve_used']), line
+                if compare and zero + pair + many:
+                    assert 'NG2 NX native verified bounded-view ' in log, line
+                if 'low_point_inputs' in counts:
+                    lows = int(counts['low_point_inputs'])
+                    last = int(counts['last_point_inputs'])
+                    assert 0 <= lows <= pair and 0 <= last <= many, line
+                    assert 0 <= int(counts['point_upload_reuses']) * 256 <= lows + last, line
+                    if compare and lows + last:
+                        assert 'NG2 NX native verified point-upload ' in log, line
+                if 'shared_detail_inputs' in counts:
+                    same = int(counts['shared_detail_inputs'])
+                    draws = int(counts['shared_detail_draws'])
+                    shared = int(counts['shared_uv_inputs'])
+                    assert 0 <= draws * 256 <= same <= shared <= zero + pair + many and bool(same) == bool(draws), line
+                    if compare and shared > same:
+                        assert 'NG2 NX native verified shared-uv ' in log, line
+                    if compare and same:
+                        assert 'NG2 NX native verified shared-detail ' in log, line
+                    if 'material_detail_inputs' in counts:
+                        used = int(counts['material_detail_inputs'])
+                        missed = int(counts['material_detail_fallback'])
+                        assert 0 <= used <= shared and 0 <= missed <= zero + pair + many - shared, line
+                        if compare and used:
+                            assert 'NG2 NX native verified material-detail ' in log, line
+            if 'detail_pairs' in counts:
+                assert int(counts['detail_pairs']) >= 0 and int(counts['detail_fallbacks']) >= 0, line
+                if compare and int(counts['detail_pairs']):
+                    assert 'NG2 NX native verified unorm-source ' in log, line
+            if 'middle_uv_inputs' in counts:
+                uv = int(counts['middle_uv_inputs'])
+                color = int(counts['middle_color_inputs'])
+                assert 0 <= uv <= int(counts['shared_uv_inputs']), line
+                if 'gray_inputs' in counts:
+                    gray = int(counts['gray_inputs'])
+                    assert 0 <= gray <= uv, line
+                    if compare and gray:
+                        assert 'NG2 NX native verified gray-ambient ' in log, line
+                    if 'native_uv_inputs' in counts:
+                        native = int(counts['native_uv_inputs'])
+                        written, calls = int(counts['native_uv_written']), int(counts['native_uv_draws'])
+                        duration = int(counts['last']) - int(counts['first']) + 1
+                        assert 0 <= calls * 256 <= native <= gray and bool(native) == bool(calls), line
+                        assert written % 24 == 0 and 0 <= written <= duration * 2688 * 24, line
+                        if native and compare:
+                            assert 'NG2 NX native verified static-uv ' in log, line
+                            assert 'NG2 NX native verified static-uv-base ' in log, line
+                assert 0 <= color <= int(counts['dual_projected_inputs']), line
+                if compare and uv + color:
+                    assert 'NG2 NX native verified middle-fog ' in log, line
+                if 'fog_writes' in counts:
+                    writes, reuses = int(counts['fog_writes']), int(counts['fog_reuses'])
+                    assert min(writes, reuses) >= 0 and (writes + reuses) * 256 <= uv + color, line
+                    if compare and writes:
+                        assert 'NG2 NX native verified fog-steps ' in log, line
+                    if compare and reuses:
+                        assert 'NG2 NX native verified fog-step-reuse ' in log, line
+                    if 'packed_lights' in counts:
+                        packed, single = int(counts['packed_lights']), int(counts['packed_single'])
+                        pairs, shared = int(counts['pair_writes']), int(counts['pair_reuses'])
+                        assert 0 <= single <= packed <= min(uv, int(counts['view_many'])), line
+                        assert min(pairs, shared) >= 0 and 256*(pairs + shared) <= uv, line
+                        if compare and packed:
+                            assert 'NG2 NX native verified light-remap ' in log, line
+                        if compare and pairs + shared:
+                            assert 'NG2 NX native verified light-pair ' in log or 'NG2 NX native verified light-remap ' in log, line
+            if 'solid_filters' in counts:
+                if 'focus_depth' in counts:
+                    assert int(counts['focus_depth']) >= 0, line
+                    if compare and int(counts['focus_depth']):
+                        assert 'NG2 NX native verified focus-depth ' in log, line
+                if 'focus_exports' in counts:
+                    exports = int(counts['focus_exports'])
+                    mirrors = int(counts['focus_mirrors'])
+                    # The saved image can outlive this reporting window.
+                    assert 0 <= mirrors <= exports and 0 <= int(counts['focus_hits']), line
+                    if compare and mirrors:
+                        assert 'NG2 NX native verified focus-mirror ' in log, line
+                assert 0 <= int(counts['solid_filters']) <= int(counts['filters']), line
+                assert 0 <= int(counts['focus_overwrites']) <= int(counts['small_swaps']), line
+                assert 0 <= int(counts['equal_moments']) <= int(counts['mesh']), line
+                assert 0 <= int(counts['reused_points']) <= int(counts['point_checks']), line
+                if compare:
+                    if int(counts['solid_filters']):
+                        assert 'NG2 NX native verified clear-moments-h ' in log, line
+                    for field, tag in (('equal_moments', 'equal-moments'), ('reused_points', 'point-reuse')):
+                        if int(counts[field]):
+                            assert f'NG2 NX native verified {tag} ' in log, line
             if 'transform_indices' in counts:
                 assert 0 <= int(counts['transform_fast']) <= int(counts['transform_indices']), line
             if 'exposure' in counts:
@@ -532,6 +940,7 @@ for run in sys.argv[1:]:
             if ('vertex shaders round toward zero: no' in log and ' exposure=' in log):
                 assert 'NG2 NX native verified tone-exposure ' in log, 'no eligible tone pair exercised'
             for name in ('compact-fetch', 'quad-index', 'uniform-separate', 'inline-blocks',
+                         'draw-state', 'inline-state',
                          'mesh-input', 'skin-input', 'geometry-material', 'shadow-pixel', 'tone-map', 'filter-512', 'resolve-exchange',
                          'filter-overwrite', 'composite-overwrite', 'register-blocks', 'rgb-overwrite',
                          'small-overwrite', 'exposure-overwrite', 'depth-replace', 'depth-rotate', 'unorm-resolve',
@@ -551,6 +960,7 @@ for run in sys.argv[1:]:
                     assert 'NG2 NX native verified instance-capture ' in log
                     assert 'NG2 NX native verified instance-transform ' in log
                 assert 'NG2 NX native verified draw-bindings ' in log, 'missing queued state checks'
+                assert 'NG2 NX native verified draw-register ' in log, 'missing register bank checks'
                 assert 'TU3 composite shader uses the sampled color directly' in log
                 assert re.search(r'NG2 NX: composite input \d+x\d+ format \d+', log)
                 for name in ("skin-input", "geometry-material", "geometry-original", "strip-material",
@@ -559,7 +969,7 @@ for run in sys.argv[1:]:
                              "single-texture", "particle-greater",
                              "compact-fetch", "quad-index", "uniform-separate", "uniform-native",
                              "lighting", "lighting-three", "lighting-base", "shared-ranges", "shared-reuse",
-                             "uniform-subset", "draw-defaults", "material", "mesh-direct", "mesh-indirect",
+                             "uniform-subset", "draw-defaults", "pipeline-key", "binding-node", "material", "mesh-direct", "mesh-indirect",
                              "present-single", "packed-color", "queued-color", "shared-sampler", "texture-layout"):
                     assert f'NG2 NX native verified {name} ' in log, name
                 assert re.search(r'\blighting_hits=[1-9]', log), 'no guarded lighting program selected'

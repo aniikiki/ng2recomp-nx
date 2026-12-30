@@ -31,6 +31,8 @@ run_ng2_build switch bash -ec '
     out/nx/shadow_test
     g++ -std=c++17 -O2 packaging/switch/resolve_read_test.cpp -o out/nx/resolve_read_test
     out/nx/resolve_read_test
+    g++ -std=c++17 -O2 -Ithirdparty/rexglue-sdk/thirdparty/xxHash packaging/switch/resolve_hash_test.cpp -o out/nx/resolve_hash_test
+    out/nx/resolve_hash_test
     g++ -std=c++17 -O2 packaging/switch/render_rings_test.cpp -o out/nx/render_rings_test
     out/nx/render_rings_test
     g++ -std=c++17 -O2 packaging/switch/steady_use_test.cpp -o out/nx/steady_use_test
@@ -39,8 +41,12 @@ run_ng2_build switch bash -ec '
     out/nx/texture_schedule_test
     g++ -std=c++20 -O2 packaging/switch/frame_stats_test.cpp -o out/nx/frame_stats_test
     out/nx/frame_stats_test
-    g++ -std=c++20 -O2 packaging/switch/frame_pipeline_test.cpp -o out/nx/frame_pipeline_test
+    # Compare the two separately rounded focus-ramp expressions on ARM too.
+    g++ -std=c++20 -O2 -ffp-contract=off packaging/switch/frame_pipeline_test.cpp -o out/nx/frame_pipeline_test
     out/nx/frame_pipeline_test
+    python3 packaging/switch/frame_checks_test.py
+    g++ -std=c++20 -O2 -ffp-contract=off packaging/switch/rest_mesh_test.cpp -o out/nx/rest_mesh_test
+    out/nx/rest_mesh_test
     g++ -std=c++20 -O2 -ffp-contract=off packaging/switch/tu3_kernels_test.cpp -o out/nx/tu3_kernels_test
     out/nx/tu3_kernels_test
     g++ -std=c++20 -O3 -ffp-contract=off packaging/switch/instance_batch_test.cpp -o out/nx/instance_batch_test
@@ -57,7 +63,9 @@ run_ng2_build switch bash -ec '
     python3 packaging/switch/native_vmx_test.py
     python3 packaging/switch/fps_test.py
     python3 packaging/switch/calibrate_test.py
+    python3 packaging/switch/opening_budget_test.py
     python3 packaging/switch/mission09_test.py
+    python3 packaging/switch/frame_timeline_test.py
     python3 packaging/switch/wait_test.py
     python3 packaging/switch/verify.py
 ' 2>&1 | tee out/nx/logs/target-build.log

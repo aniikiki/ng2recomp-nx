@@ -47,12 +47,14 @@ same 2^−126 constant. Where a local boolean already holds a comparison,
 selected variants combine that result with the other local test at
 the point of use. Joint loads and light branches stay in place.
 The NRO includes precompiled pixel programs for both alpha-test settings.
-Four particle programs also have a precompiled GREATER comparison for
+Four particle programs and the 91c2 modulation program also have a
+precompiled GREATER comparison for
 listed single-sample draws with alpha testing enabled and alpha-to-coverage
 off. The draw's own function selects the program and its threshold is
 read from the same snapshot. All other comparisons use the original path.
-For these four materials, the alpha-tested programs calculate opacity
+For these five materials, the alpha-tested programs calculate opacity
 before the independent RGB work so discarded fragments can exit early.
+The modulation path keeps both tiny-operand checks in every lane.
 The two batched variants use the same ordering. The rewrite checks the
 exact translated shader body and preserves the opacity math and threshold.
 Identical GLSL variants share one DKSH record.
@@ -86,11 +88,11 @@ position and UV. Each float pair keeps its own word limit, the original
 address mask, byte order and fallback values. The shader builder checks
 the input layout before applying this specialization.
 
-Two world-space particle materials can combine up to 16 adjacent quads in
+Two world-space particle materials can combine up to 29 adjacent quads in
 one indexed draw. The queue must still belong to the producer. Sending a
 batch or inserting any command ends the group. The draws share the same
-pipeline, targets, depth buffer, viewport, scissor, texture bindings,
-index buffer, shared uniform, camera and fog. Only implicit four-vertex
+pipeline, targets, depth buffer, viewport, scissor, index buffer,
+camera and fog. Only implicit four-vertex
 quads with single-sample GREATER testing are eligible. Each keeps its
 two transforms and color in the first draw's private register upload.
 The shader reads these in the original order and passes the color
@@ -120,6 +122,36 @@ extent starts a new batch. Adjacent game draws can share a slot-zero
 binding when the guest address, size and stride all match. Texture
 selection and the vertex reads still run for each draw. A list change
 or any intervening operation invalidates the remembered binding.
+
+The normalized fade material can switch between two texture and sampler
+pairs in the same batch. The producer copies both bindings into a private
+table and keeps the submission order. The sign of the flat, strictly
+positive opacity selects the sampler. The pixel shader uses the original
+magnitude, with gradients taken before the branch. This path requires
+stencil disabled and depth writes off. It requests early depth testing
+and can reject a fragment before sampling when even the maximum texture
+alpha would fail the original test. Visible layers retain their blend,
+fog, opacity and order. Other batches require identical bindings.
+
+For a checked unit quad the producer tests the four corners against the
+current homogeneous X and Y clip planes. It omits the draw only when
+one plane excludes the whole quad with a rounding margin. The check
+requires a stable vertex stream and uses the current projection on each
+draw, including when a ground stain reuses its world transform.
+The unorm color and tint paths and both instanced variants request early
+depth tests only with read-only depth, no stencil, one sample and no
+alpha-to-coverage. They preserve blending and discard. Four intact
+skinned material variants use the current depth buffer before shading.
+The generator checks that their joint deletion and texture tests are
+inactive and the pipeline requires alpha testing to be off. Other material
+variants retain their original tests. No previous-frame visibility or
+occlusion query authorizes skipping a draw.
+
+For the fixed, single-sample modulated quad the worker reads the same
+96-byte vertex snapshot as the draw. It can discard the quad when all
+four color alphas are zero under the original GREATER test or when
+one clip plane excludes all four corners. Pending writes, a different
+stream layout, stencil changes and depth writes disqualify the check.
 
 The 20-byte `192d3813b5783765` strips paired with `8c68b792aaddd9f8`
 or `c7f64b7edffa560e` can use integer vertex attributes for GREATER draws.
@@ -182,6 +214,16 @@ Homebrew Menu uses [ng2.jpg](ng2.jpg),
 the Microsoft Store's 256×256 JPEG of the [square Xbox 360 cover](../../THIRD_PARTY.md#artwork-and-credits).
 It includes the full left-hand Xbox 360 strip without cropping or padding.
 `verify.py` checks that the NRO embeds this exact file.
+
+For local test iterations under `out/nx/workN/`, finish with
+`python3 -B packaging/switch/retain_tests.py --apply` after both opening
+replays and one mission pass. Omit `--apply` to preview the rotation.
+The helper checks that the current NRO matches the snapshot and requires
+completed verification reports. It keeps the two newest verified test
+packages and removes older test NROs, replay screenshots, raw Docker logs
+and Mesa cache files. It also removes staged shader copies that match
+the live build byte for byte. It leaves device logs, performance tables, DLC,
+save data, source files and releases intact.
 
 For a release, take only
 `out/nx/switch/ng2-startup.nro` from the build and provide the license notices.
@@ -335,8 +377,10 @@ Static and first-use uploads are grouped at the front of the same submission.
 A map of 256-byte blocks tracks guest buffer reads. Each distinct range
 is registered once per frame. Repeated and overlapping copies and copies
 following memory exports keep their position in the command list.
-Uniform reuse is confined to one frame. A different shader or a write to
-a four-register block the shader uses ends reuse. For a Docker comparison, set
+Uniform reuse is confined to one frame. A different shader or a changed
+register the shader uses ends reuse. The packet carries a four-bit row
+mask and all 64 bytes of each changed block. Full snapshots still mark
+all four registers. For a Docker comparison, set
 `NG2_NX_OVERLAP=0 NG2_PROLOGUE=0` to restore two slots and in-order uploads.
 
 Draw records use a byte count separate from the initialized size of each
@@ -345,7 +389,11 @@ storage, including when the worker takes a batch or a delayed inline draw
 changes buffers. Only the recorded bytes are copied or replayed.
 AArch64 compares four vectors per device block and writes changed data
 directly into the reserved batch span. Surface headers use three vectors.
-The comparison run checks both surface masks and every live header.
+The comparison run checks both surface masks, every live header and the
+five translated surface pointers. The worker keeps pointers only when
+the presence mask, backing headers and pointer block are unchanged.
+Ordinary TU3 draw-state packets use native big-endian writes. The original
+writer handles multi-target restores and any packet near the ring end.
 
 The worker queues a complete draw state and draw call together. The render
 thread receives the GPU addresses and a cached CPU copy of the 640 bytes
@@ -364,6 +412,33 @@ the small ones, a fence can release the previous frame's CPU readback
 before postprocessing finishes. Extra readbacks after the fence or a
 failed wait restore the full wait. Only the final submission fence allows
 command or upload storage to be reused. Guest visibility stays at Swap.
+
+On a threaded 60 Hz swap with three independent slots, the worker can
+queue frame N before retiring N−2 when N−1 has a required readback and
+N−2 has none. It retires N−2 and delivers N−1 to the guest before waking
+the producer. A full drain still waits for all replay work. With
+`perf.flag`, `NG2 NX readback overlap` counts these submissions within
+each 32-attempt window. A submission count cannot establish time saved.
+When a complete 15-image batch starts after a gap and both older
+slots have no pending readback, the worker publishes the present and
+submission ticket before retiring N−2. On the next swap with a required
+readback it can prepare private vertex data during the wait. The same
+N−1 data must be visible to the game before release. `NG2 NX brightness`
+counts the source submissions in `starts` and the following transitions
+in `resumes`. Extra copies invalidate early fence coverage.
+The producer flushes at 32 records or 32 KiB and checks for an idle
+consumer every two records. A resolve after eight queued records also
+flushes the batch. Up to twelve batches can exchange storage before the
+producer has to append to the newest pending batch. The frame ring and
+Swap completion condition stay unchanged. Replay publishes at most 16 consecutive
+draw completions together and flushes before other records, at the
+end of a batch and on observing a waiter.
+
+The draw worker keeps 256 pipeline hints. It compares the complete key
+before reusing a pipeline. Two keys that share the low seven bits of
+the lookup index can now use separate entries. A collision still falls
+back to the full pipeline map. The additional 16 KiB is fixed storage.
+The cooldown for repeated misses and the draw order are unchanged.
 
 The Switch 7e3 color resolve reads unfiltered RGBA16F samples.
 Below 1/4 the RGB step is 1/512. Above that threshold, rounding
@@ -428,6 +503,16 @@ Each pair gives the maximum elapsed nanoseconds for batches of up to
 Zero means no sample. These times overlap on the guest workers and
 include scheduling delays. They exclude the preceding pose animation.
 
+TU3 resets two fields in each of 13,056 render records in three places.
+Both allocation paths claim records from the end of the array and call
+`8232AB30`. After one complete sweep, the renderer clears the entire range
+from the lowest index ever claimed to the end on every pass, including
+released records and gaps. The original final iteration handles index zero.
+Unknown or misaligned claims permanently enable full sweeps. With no
+observed claims the full sweep remains in use. The build checks the TU3
+allocators and initializers, and Docker verification scans every omitted
+pair of words before each reset.
+
 The Switch preloads five versions of vertex shader `928fe7bf0651686b`
 for instanced geometry with zero to four consecutive point lights.
 Selection checks the complete pipeline key, the masked vertex boolean
@@ -479,6 +564,13 @@ the checked directional light and matrix paths. For the original pixel
 program the vertex shader keeps TEXCOORD7, including the dynamic shadow
 matrix and the original disabled path. Only the paired material omits
 this output. A missing variant uses the matching generic lighting path.
+
+For paired mesh programs the shader generator can also remove the
+projection that fed TEXCOORD7. It checks the TU3 instruction block
+and every subsequent use of each written register component before
+removing it. Unrecognized blocks, live components and programs with
+higher register demand keep the original calculation. Shadow receivers
+that consume the coordinates retain both branches.
 
 When the vertex shadow bit is set and the pixel stage reads TEXCOORD7,
 the draw worker checks c8 through c11 from the same register snapshot
@@ -581,6 +673,40 @@ buffer holds eight pages, each reused only after all referencing frame
 fences complete. A change to any covered 4 KiB shadow page invalidates
 the entry. Dynamic streams, memory exports, overlapping late copies and
 cache exhaustion fall back to the general vertex program.
+The full D7/5e3a rigid mesh pair preserves lighting flag bit 8. This
+allows detached rigid parts to use the 32-byte native stream. Bounds
+cover the entire stream and track changes to its source pages. Reusing
+a prior clip result also requires the same world matrix, projection
+and NDC transform. A shadow pass uses its own transform.
+The two position-only static caster layouts read c21. Streams larger
+than 4,096 vertices can use a smaller interval when the validated base
+and maximum index bound every referenced vertex. The complete source
+range still has to pass the immutable shadow checks.
+Two full D7 programs accept a native 32-byte rigid stream. The 8 MiB
+conversion buffer keys that layout separately from 32-byte skins.
+Five words and three UV pairs change byte order once per stream
+generation. Dynamic sources and unavailable storage keep the original
+program. The current matrices and lighting flag bit 8 remain live.
+
+For four checked skinned color pairs and the matching orthographic
+caster pair a shortened strip can omit a
+triangle when all three vertices select the same deleted joint and
+each X component of TEXCOORD6 lies in [0,1). Mixed edges keep the
+original pixel test. The producer preserves strip winding and restarts,
+and uses the original buffer if filtering would save no indices.
+Cache entries include both buffer generations, vertex base and stride,
+index range and all four deletion constants. A frame can scan up to
+32,768 source indices on misses. Existing frame fences protect the
+compacted buffer. The depth pass uses its own geometry and cut state.
+Each entry retains the first and last remaining indices. It can select
+an intact material only when the closed joint ID interval of every
+remaining triangle excludes all active cut values. IDs are integers
+and the shader tests a 0.0001 radius. Repeated-index bridges have no
+coverage. Other mixed edges that span a cut keep the pixel test.
+The four opaque intact shadow receivers can
+test depth before shading. They require inactive alpha and coverage
+tests, and use the depth buffer for the current camera and frame.
+
 The renderer checks the end of the last referenced vertex using
 64-bit arithmetic. A short stream or an incompatible layout takes the
 original fetch path. Skinning keeps the two joint IDs, original half
@@ -599,6 +725,14 @@ final add in the original operand order. Tangent programs retain the
 shared final add for both branches.
 Position, normal and tangent use
 the original component order, tiny-value semantics and final addition.
+On a cached draw the shader skips source normal and tangent unpacking
+as well as the joint transforms. UVs, light inputs, view and cut data
+remain live. A pose revision allows repeated lookups to reuse the last
+byte comparison. Changing any active byte, recycling a slot or changing
+the joint count invalidates that revision. The final Swap snapshot
+selects the stream. The 28-byte caster keeps a separate joint history
+and can use up to 64 of the 512 vertices before color work, then any
+unused budget after it.
 
 While byte-swapping a pose, the uploader records the first two joints
 with any coefficient magnitude outside [2⁻⁴⁸, 2¹⁰]. It stores their
@@ -802,6 +936,23 @@ use `NG2_NX_TEST=chapter NG2_NX_MEASURE_OPENING=1 NG2_PROFILE=1` in
 place of `NG2_NX_TEST=opening`. Leave extra data comparisons and cutscene
 skips disabled. The same run produces both `opening-result` and `chapter-result`.
 
+- For a separate texture validation capture, set `NG2_NX_VALIDATION_DIR`
+  to an existing output directory. Only the Linux smoke build writes
+  `validation.csv`. Each row records the render frame, logic frame, unlock
+  sequence, base address and bytes, mip address and bytes, fetch format,
+  top five texture key bits, flags and level count, in decimal. Flags
+  from bit 0 to bit 7 indicate stable content, a new unlock stamp, a
+  header texture, eligible single-level blocks, reused storage, no host
+  texture, a differing hash and an active or pending memory export.
+  Validation requests may share a hash. Use the renderer's byte counters
+  for actual bytes hashed. Leave the variable unset for timing runs.
+- Set `NG2_NX_MESH_DIR` to an existing directory to capture only static
+  detail draws using the middle fog interval in the Linux smoke build.
+  The columns in `mesh_streams.csv` are present attempt, guest address,
+  stream size, stride, base vertex, minimum and maximum index, input
+  count, gray lighting selected, last change frame, stable range and
+  shared detail sample. The stable range flag checks the current draw.
+  Reusing data in a later frame still requires a fresh source check.
 - The Linux trace also records `layouts.csv` and `samplers.csv` in the
   first 16 of every 128 logic frames. Each row starts with the logic frame
   and six hexadecimal fetch words. The layout file adds the key, block
@@ -867,6 +1018,14 @@ used by the test and its helper after running both on the same input.
 
 ### TU3 native paths
 
+
+The ARM64 generator also handles loops that call other recompiled functions.
+For the TU3 bodies listed in `REGISTER_GROUPS`, it copies register values
+to the PPC context before each child call and reads them back afterward.
+An early return publishes the last values. The generator checks the digest
+and call count before transforming a body. `native_vmx_test.py` reverses
+the generated substitutions and checks the original code byte for byte.
+
 - The Switch hooks handle ordinary SetTexture calls, vertex constant
   uploads and indexed and non-indexed draws. They retain shader binding,
   callbacks, packet bytes and ring accounting. Unbinding, deferred resource
@@ -897,6 +1056,37 @@ used by the test and its helper after running both on the same input.
   local registers with the two visibility callers. Two point transforms
   skip guest stack temporaries when all operands are aligned. The generated
   game files stay unchanged.
+- The TU3 point stream tests zero-centered spheres against the current
+  view before building their orientation. Only a strict rejection can
+  bypass the transform, and only inside an active run with a following
+  active record. The first active element supplies the view and radius.
+  Edge cases, stream writes and full-buffer exits follow TU3. Each pass
+  reads the live table again, including objects created between passes.
+  The host comparison run checks rejected objects with the original code.
+- The material setters keep PPC registers local across calls up to the
+  device upload. They publish and reload the registers at that boundary.
+  Nine common D3D state setters can run inline when both the live device
+  callback address and its dispatch table entry still match TU3. Other
+  callbacks see the full register bank. State tracking, restoration order
+  and dirty masks remain live even on repeated values. The four VS reset
+  rows reuse one broadcast, with a separate flag and mask write per row.
+  The host can verify the setter leaves and the reset against TU3.
+  The draw worker looks up the register bank once per draw. With static
+  verification enabled the host checks each direct register read against
+  the normal lookup.
+- Six TU3 effect transforms share a lazy 512-entry cache on each calling
+  thread. Each lookup checks the callback and every input vector by value.
+  The cache holds only the world matrix. Camera, color, lifetime and
+  draw lists stay live. The particle paths also accept the E0 heap via
+  the guest address translator when the other range is in ordinary memory.
+- NEON transforms the emitter attachment point and updates the common
+  192-byte particle state. The native update handles delay, motion,
+  rotation, scale and linear or quadratic opacity ramps. Sine ramps go
+  back to TU3 before the first write. TU3 still controls emission, random
+  numbers, collisions and removal. For particles with zero velocity
+  and zero rates, a per-thread table records exact fixed points of
+  the six transform vectors. All 96 bytes, drag and time inputs must
+  match before reusing one. Tint, age, delay and opacity remain live.
 - TU3 heap copies of at least 32 bytes and fills of at least 16 bytes use
   the host C library on ordinary virtual heaps. Overlapping copies and
   special mappings keep the guest routines.
@@ -918,24 +1108,58 @@ diagnosis. Neither variable is present in the NRO.
 
 ### Buffer reuse and checks
 
-Mission 01 and 09 loading can prepare selected BC textures until the
+Mission Mode loading (TU3 scenarios 58 through 108) can prepare selected BC textures until the
 first live HUD. Array prefixes use texture dimensions, formats and
 relative page distances. Unknown packs load on demand. A prepared image
-still has to pass the live key and content checks. With `perf.flag`,
+still has to pass the live key and content checks. Only the two missions
+with measured early waves use the previous enemy and effect hints. Other
+scenarios limit uploads to common equipment and confirmed scenery. A
+24-descriptor prefix separates scenery from a large similar effect pack.
+The scheduler does not use guest addresses or a mission-specific file list.
+With `perf.flag`,
 `NG2 NX mission pack` reports work completed and consumed by the first
 HUD. The loader skips long runs unused by the starting camera. Ready
-entries survive the next 24 swaps to cover enemy spawns. No new speculative
-uploads run during this grace period. The later texture summary includes
+entries survive the next 24 swaps to cover enemy spawns. The mission
+loader stops accepting work at the HUD. The later texture summary includes
 hits during cleanup.
+
+Room changes and scenario loads can separately queue relocated BC
+descriptors, including packs outside the upload profiles. During loading
+a candidate base level must start or end within eight pages of a confirmed
+image boundary in the same scenario. This prevents a single large pack
+from filling the cache before other resources arrive. Live room hints
+can arrive independently of those boundaries. The game drops hints on
+contention. The draw worker only starts a batch
+before 11 ms of elapsed worker time with no pending readback in the current
+slot. It examines up to six descriptors and converts at most one
+candidate of up to 128 KiB per swap. Only
+the CPU byte swap and tile conversion run ahead. The draw checks
+the live layout and content before uploading. A job exceeding
+250 microseconds pauses preparation for 60 displayed frames. The
+ready cache holds at most 48 images and 3 MiB. A scenario change invalidates
+the CPU snapshots. After the first playable HUD the cache expires after
+180 displayed frames without a new hint, including pauses. Normal image
+creation handles misses, unready pages and content mismatches.
+Separately, the loader can retain up to 64 already uploaded BC images
+within 6 MiB for up to 1,800 displayed frames. A live key and content
+match is required. Shadow images keep their own lifetime.
 
 A small directory caches stable texture map nodes. Every hit requires
 all six fetch words to match and still follows the normal invalidation
-and content checks. A frame-local page map filters late copies before
+and content checks. Stable BC1 and BC3 views may skip layout work between
+checks. A content hash for a single-level block can cover another view
+only within the same frame, unlock generation and resolve epoch, with
+the exact same byte range. The binding table can retain immutable
+samplers across frames. Image descriptors are looked up again on each
+new frame or unlock. A frame-local page map filters late copies before
 checking exact byte overlap for native vertices and fullscreen draws.
 
 Large geometry buffers and mipmapped block-compressed textures that stay in
 use for consecutive logic frames can enter the renderer's existing four-
-and eight-frame check cycles earlier. A gap restarts the warm-up period.
+and eight-frame check cycles earlier. For eligible BC images, the first
+checked upload counts towards nine consecutive observations. A matching
+loading snapshot and first live check can qualify the image immediately.
+A gap restarts the warm-up period.
 A detected change or unlock disables early reuse for that cache entry.
 Inline vertices, late bone matrices and UI updates keep their normal checks.
 An unannounced in-place write can still be visible a few frames late.
@@ -968,6 +1192,14 @@ physical view on each hit. It checks both small 128×128 targets and the
 only for fully read-only, contiguous samples. Missing aliases fall back to
 the physical view. A mismatch or zero hits in the opening fails the test.
 For a sample contained within a 4 KiB page, one backing lookup suffices.
+With the SDK's xxHash 0.8.3, large resolves feed the initial 4 KiB and
+the 64 intermediate spans directly to the XXH3 accumulator in their original
+order. The streaming API finishes the last 4 KiB. Other library versions
+use the streaming API throughout. `resolve_hash_test.cpp` compares the
+hash and all 66 reads for distinct, potentially unaligned spans. In Docker
+`NG2_NX_VERIFY_STATIC=1` also checks the direct path against the original
+streaming calculation during rendering.
+
 During texture preparation on Switch the SDK checks uniform permissions
 on up to 64 pages per call. Copies stop at permission boundaries and use
 separate page lookups if two backing blocks are nonadjacent. An inaccessible
@@ -1065,6 +1297,60 @@ Keep the default file logging and info level. Profiling adds CPU and logging
 work. No extra GPU fences are inserted. The SDK also writes
 `logs/rex/rex_profile.log` after warm-up. An old report may remain on disk
 after a normal launch.
+
+### Inspect one frame
+
+From 0.1.221 the same `perf.flag` enables a per-frame timeline in the game
+log. No other flag is needed. Start recording before the slow area and
+keep playing for a few seconds after leaving it so pending GPU slots and
+log batches retire. Save every rotated part from that launch. Each file
+can grow to 32 MiB while profiling. The SDK profile is optional for this
+report.
+
+```sh
+python3 -B packaging/switch/frame_timeline.py ng2_001.log --html frames.html --csv frames.csv
+python3 -B packaging/switch/frame_timeline.py ng2_001.1.log ng2_001.log \
+    --first 34017 --last 34432 --html section.html --csv section.csv
+```
+
+Use the first command for a single file. For a rotated session give all
+parts in chronological order, oldest first. Replace the example range
+with inclusive swap attempt numbers from this run. Open the HTML locally,
+click the graph, type a swap attempt or use the arrow keys. Each graph
+column keeps its longest interval. The CSV keeps raw values in ns or µs
+as indicated by the suffix. `--gameplay` and `--scenario` are optional
+filters. `--check` fails if a selected frame lacks required timing data.
+The first cycle or trailing batches may be incomplete. The report keeps
+those presentation intervals and marks uncovered time explicitly.
+
+- `gap_ns` measures the time between two successful application present
+  returns. The `delivery_` fields partition that interval. Panel scanout
+  is unavailable.
+- `cpu_cycle_ns` spans successive main submissions. Its `cycle_` fields
+  include waiting and are clipped to that cycle. Thread CPU samples and
+  nested timers use their own boundaries and can overlap.
+- `gpu_cycle_ns` is the interval between consecutive main list completions.
+  It equals `gpu_between_ns` plus `gpu_main_ns`. The `gap_` and `main_`
+  durations subdivide those terms. Neither cycle is added to `gap_ns`.
+- `dispatch v1` records the attempt, transfer flag, acquisition start and
+  end, start of the device clock read, device timestamp, first submit,
+  driver return, first queue front timestamp, prologue begin and end,
+  main queue front timestamp, and render enqueue and dequeue times.
+  `delivery` records the attempt, present call start and end, and pacing
+  duration. `route` records the observed logic tick, stage and player XYZ
+  during gameplay. The `kick` and `picture` records now cover gameplay too.
+- Switch samples the GPU clock inside a CPU time bracket on each submit.
+  Only the part definitely preceding submission is assigned to
+  `gap_before_submit_ns`. The `pre_` fields show which CPU phases overlap
+  that portion under all allowed clock offsets. Waiting can be part of a
+  phase. The analyzer keeps the clock uncertainty, submission to queue
+  front, front to execution markers, transfer commands including barriers,
+  and time up to the main list separate. Queue markers can overlap the
+  previous list. Missing or inconsistent samples leave an unknown interval.
+  Docker exercises the joins and copy markers with Vulkan. Its software
+  driver cannot validate the Switch clock or queue front.
+
+### Other frame reports
 
 On a local copy of the log, run `python3 packaging/switch/fps.py ng2_001.log`.
 It reports the scene average, the slowest reporting window and the rate
@@ -1258,13 +1544,25 @@ timings can change together. Only the measured input is used by `--check`.
   dynamic. `lighting_three` and `lighting_three_inputs` count the second
   variant within the totals. Both variants require a triangle strip and
   omit only constant zero outputs unused by both fragment variants.
+  On bounded detail meshes using shared UVs and middle fog, a full
+  mesh or strip bound can prove a light is outside the entire draw.
+  When one or two lights remain, including a higher slot, compatible
+  material programs can consume their position, color and attenuation
+  in the original slot order. Shared rows 96 through 101 hold those
+  values with a disabled second slot for a single remapped light.
+  Only the draw's private flags change. The original shader constants
+  and pixel shader stay intact. `packed_lights` counts remapped index
+  inputs and `packed_single` counts the one-light subset. `pair_writes`
+  and `pair_reuses` also include draws already using the low slots.
   For static and skinned meshes the directional version checks each
   enabled point-light slot in the live mask. A normal squared-distance
   coefficient and a zero or subnormal linear coefficient let it replace
   the second product with +0 at its original position in the sum.
   The full curve retains both products. With a valid light basis,
   `point_checks` counts mesh draws that also test the active radii,
-  RGB colors and attenuation coefficients. `point_bounded` counts
+  RGB colors and attenuation coefficients. `reused_points` counts the
+  subset that reused a check for the same mask and register contents.
+  Writes invalidate the affected checks. `point_bounded` counts
   draws with the checked values and absolute Y and Z light coordinates
   in [2^-16, 2^16], allowing positive zero for colors and the linear
   coefficient. Subtracting either coordinate from a binary32 value
@@ -1274,6 +1572,10 @@ timings can change together. Only the measured input is used by `--check`.
   distance by their original coefficients in order. When the square
   is subnormal, even the largest allowed coefficients leave both
   products too small to change the sum with the constant term.
+  A static strip may also use a negative linear term in a·d² + b·d + c
+  when the absolute coefficients pass the range checks, a and c are
+  positive and b² ≤ 2ac. This keeps the denominator at least c/2 before
+  rounding. The check leaves the sign of b in the shader unchanged.
   For static meshes, the positive distance bias bounds
   the inverse distance and packed normals are finite. The ZXY dot
   product checks the X direction after scaling. On Switch, the vertex
@@ -1357,10 +1659,50 @@ timings can change together. Only the measured input is used by `--check`.
   This makes the middle weight finite and either zero or normal.
   Other slopes use the original fog arithmetic.
   A negative middle color retains the general path.
+  Twenty middle fog programs share the RGB difference between
+  c46 and c45 and the opacity difference between one and c43.w.
+  These four subtractions use round-to-nearest and the validated
+  fog inputs. Other rounding modes keep the general program.
+  A fresh shared upload writes the result to row 104 (16 bytes).
+  The version of these four inputs participates in reuse checks.
+  `fog_writes` counts these writes and `fog_reuses` counts draws
+  that use the same upload again. Distance, slope and the order of
+  the final multiply and add stay unchanged for each vertex.
   Static and skinned meshes can also simplify the fog ramps after
   validating c43 through c46. They retain their own distance and
   light calculations. The full shadow paths for 63db and 7769 keep
   the original fog code to avoid higher register use on Maxwell.
+  For a bounded static detail mesh with identical UV pairs, the
+  `gray_inputs` counter tracks a subset of `middle_uv_inputs`.
+  The shared UV programs pass the first pair through directly. Their
+  existing input check excludes non-finite half values and negative
+  zero, so taking the maximum of the pair with itself has no effect.
+  The second texture coordinate and all sampler choices stay independent.
+  A static detail stream can keep a native 24-byte copy of the indexed
+  subrange. The decoder swaps four 32-bit words and four 16-bit lanes
+  and drops the redundant final UV pair. The original index stream,
+  restart positions and drawing order stay intact. The 6 MiB cache is
+  allocated on reuse. It converts up to 2,688 vertices (63 KiB) per
+  frame and pins completed ranges until every referencing frame retires.
+  Incomplete, changed or unavailable ranges use the original 28-byte
+  input. `native_uv_inputs` counts indices drawn from the converted
+  buffer, `native_uv_draws` counts those draws, and `native_uv_written`
+  also includes bytes written toward incomplete subranges.
+  The fog interval test uses the nearest point on the enclosing box
+  when no single axis proves separation. It keeps the 1/32 distance
+  margin and the far bound on all three axes. Draws crossing a fog
+  transition continue to select the interval per vertex.
+  Each of c68 and c69 must have three bit-identical finite RGB lanes.
+  The absolute values of c68.x and the three enabled light directions
+  in c71–73 must be between 2^-48 and 65,536 per component. The absolute
+  value of c69.x must be at most 65,536. These checks allow Maxwell to
+  use a zero clamp for diffuse light. The paired program also clamps
+  the reflection dot before the logarithm for positive finite powers.
+  A failed check keeps the original middle fog lighting calculation.
+  The packed normals also have to be nonzero and avoid the most
+  negative signed value in each component. This lets the shader
+  compute the initial ambient term once and broadcast it. Directional
+  and point lights continue to use their individual RGB channels.
   With or without shadows, a second instance check tests the last
   active point light (the final two with four lights). Only when every
   RGB channel on those lights is zero or subnormal does the vertex
@@ -1383,8 +1725,11 @@ timings can change together. Only the measured input is used by `--check`.
   The per-light powers, channel order and accumulation order are unchanged.
   `matrix_bound_bytes` and `matrix_copy_bytes` compare the declared matrix
   ranges to the uploaded prefixes. Cached ranges in older builds may not
-  have required a copy. `mesh_copy_bytes` and `mesh_draws` measure the extra
-  per-draw mesh uploads before padding. `tested_instances` and `hidden_instances` count
+  have required a copy. `mesh_draws` counts local instance meshes.
+  `mesh_copy_bytes` measures their new uploads before padding and
+  `mesh_reused_bytes` counts bytes served by pinned mesh buffers. Each
+  draw still uses its own projection, matrices and lighting.
+  `tested_instances` and `hidden_instances` count
   the bounds tests and the instances wholly outside the frustum.
   `hidden_indices` counts their template entries including restarts.
   `indirect_draws` counts large validated instance draws. Their indirect
@@ -1392,10 +1737,131 @@ timings can change together. Only the measured input is used by `--check`.
   input, preserving the original order. An entirely clipped batch retains
   one masked instance so the original draw command remains in place.
   Actual vertex invocations and GPU time require separate measurements.
+- `NG2 NX strip_blocks` counts eligible fixed-position strips, input indices,
+  bounds built and blocks tested. `reduced` includes the fully clipped
+  subset counted by `omitted`. `saved` measures net index savings after
+  restoring strip winding and restart boundaries. `uploaded_bytes` counts new packed
+  streams before alignment. A repeated mask can reuse the pinned output
+  after a fresh visibility test. Groups of eight blocks share a parent
+  bound. Fully inside parents keep every index. Intersecting groups
+  still test children individually. Each rendered frame allows up to 32
+  new block bounds and 1,536 tests. Any untested region stays visible.
+  An unchanged matrix, viewport adjustment, index allocation and
+  vertex generation allow the previous mask to be used again.
+- `NG2 NX scenery` records materials skipped before texture lookup
+  (`early`), blocks excluded by a parent (`parent`), mask decisions
+  reused (`reused`), grouped static draws (`grouped`) and modulated
+  quads proven empty (`quads`). `inside` counts blocks retained as a group.
+  `blended` counts consecutive indexed blends sharing a command packet.
+  Each keeps its own draw, geometry, constants, textures and ordering.
+  The worker postpones material setup
+  only for checked fixed-position, single-target strips with no vertex
+  texture fetches or memory exports. `views` counts stable texture
+  lookups. `hashes` and `bytes` measure avoided scans. `prepared` and
+  `used` count preprocessed room textures and live cache hits in the reporting window.
+  `prefix` counts copies encoded early for gameplay. `submits` counts
+  complete lists scheduled before the oldest slot retires. The ring
+  depth and submission count stay fixed. `pose` counts opportunities
+  to prepare private mesh data during an existing readback wait.
+- `NG2 NX rest_ranges` records tests, shorter ranges and saved indices
+  for unchanged, associated poses. The depth pass uses its own projection.
+  Each strip block covers 128 triangle positions. A prior cut suggests
+  up to eight neighboring blocks to check together. NEON merges their
+  bounds from the current pose. The worker tests the result against the
+  current pass before removing any part of a strip. The budget remains
+  192 tests per frame. These are draw counts. A single actor can have
+  several materials.
+- `NG2 NX modulate` counts adjacent transparent quads merged into a
+  preceding draw. Compare with the same window's `association` modulation
+  count. The original blending order and pixel coverage still apply.
+- `NG2 NX prologue` reports adjacent copies joined, restart candidates,
+  the largest prefix at restart and copies encoded early. Early encoding
+  keeps the same submission and readback fences.
+- `NG2 NX rest` reports pose matches by address, draws using cached
+  vertices, their fully clipped subset and newly prepared vertices.
+  This covers all unchanged models, including living characters. Only
+  the final swap snapshot can validate a predicted cull. Shadow draws
+  use their own projection. The worker prepares up to 512 vertices
+  per frame. The original 6 MiB holds variable contiguous runs of 4 KiB
+  pages. In-flight frames pin the pages until their fences retire.
+  A cache hit reads native positions, normals and tangents directly.
+  A miss uses the original skinned draw. Bounds cover the union of
+  ready parts for a pose and up to 64 ranges per mesh. Groups of eight
+  ranges share parent bounds. Both the view
+  and the final mesh snapshot must match before excluding any range.
+- `NG2 NX settled` counts eligible draws matching stationary, depleted
+  non-player slots (`candidates`) and their cache hits (`ready`). The
+  producer samples slots at Swap. Ambiguous matches, live segments,
+  moving roots and gaps prevent direct identification. A previously
+  matched pose can retain preparation priority across slot reuse if
+  its address, size and bytes remain unchanged and gaps are at most
+  six frames. Direct matches precede historical matches within the
+  color and caster queues. History breaks ties within each remaining
+  size class. The caster reservation and shared 512-vertex budget
+  are unchanged. All poses and streams are still verified.
+  `large` and `large_ready` measure the independent subset above the old
+  192 KiB limit, and may overlap the candidate counts. `depth` counts
+  cached 28-byte draws and `depth_culled` the rejected subset. `whole`
+  counts rejected draws using the combined bound. `pages` is a recent
+  allocation sample. These numbers count draws. `ready_culled` and
+  `submitted` partition `ready` after the final pose check. Submitted
+  draws can still fail hardware depth tests. `depth_draws`, `depth_warm`
+  and `depth_stable` separate eligibility, prior history and final
+  confirmation. `joined` counts ordered skin commands appended to a
+  compatible group. Each part retains its own palette binding.
+- `NG2 NX association` partitions ready draws into direct matches
+  (`settled.ready`), prior matches (`history`) and others (`no_slot`).
+  A ready mesh follows the same generation and exact palette prefix
+  across rotating addresses for gaps up to six frames. `history_culled`
+  counts rejected historical draws. `crowded` separately counts
+  ambiguous roots and can overlap other counts. These are draw counts,
+  so multiple pieces may refer to one actor. `distortion` and
+  `modulation` count blended draws for c50a636d6a7246ea and
+  91c2a24292abb82d respectively. Either shader may also render
+  unrelated effects. `modulation_greater` counts specialized selections
+  out of `modulation_tests` before batching and final visibility checks.
+  `mission09.py` reports the highest 32-frame mean
+  for direct submissions and the longest continuous run of windows
+  averaging at least 30 such draws per frame. A gap ends the run.
+  The separate historical count keeps the direct metric comparable
+  with older captures.
+- `NG2 NX lighting` records independent material and shadow selections
+  for full lighting. `intact` is a subset. The direction, projection
+  and attenuation rejection counts include other lit geometry too.
+- `NG2 NX remains` annotates existing sampled GPU draws. The analysis
+  tool joins each tag by attempt, pixel program and elapsed nanoseconds.
+  `settled` and `settling` refer to a stationary actor candidate with
+  a ready or pending mesh. `history` indicates a prior match.
+  `baked` includes other stable poses, `skin`
+  uses live joints and `culled` has zero final indices. `rigid_same`
+  and `quad_same` indicate matching transforms. These classes can
+  contain objects unrelated to dismemberment. A query can include
+  queued GPU work. Never total the samples as a frame time.
+- `NG2 NX casters` counts independently tested and culled unskinned
+  depth draws. `NG2 NX pieces` counts rigid bounds tests, adjacent
+  commands joined and newly packed or reused native rigid streams.
+  Groups hold up to five compatible draws. Each draw keeps its own
+  indices, vertex range, constants and order.
+- `NG2 NX rigid` reports eligible D7/5e3a streams. `stationary` counts
+  unchanged world matrices on a matching stream last seen one to six
+  frames ago. `culled` counts fully clipped draws, including moving
+  pieces. These material counts can include other rigid objects.
+- `NG2 NX debris` covers all eligible effects and meshes. `stable`
+  counts repeated world rows on checked quads. `outside` counts quads
+  entirely beyond a single view plane. `paired` counts appends from
+  the second texture's introduction through the end of each batch,
+  including later uses of the first texture. It overlaps `particle_merged`.
+  `cut_hits` includes cached decisions to keep the original strip.
+  `cut_draws` and `saved_indices` measure actual reductions. `cut_material`
+  counts proven unaffected strips and `narrowed` counts tighter index
+  ranges. Compatible effects stream seven rows directly from the current
+  register bank into frame-owned storage in submission order. None of
+  these counters identifies blood or detached limbs by object type.
 - `NG2 NX geometry` covers the same 32 attempts. `intact_casters` counts
   depth-only draws that used the intact joint path. `skin` and `depth`
-  count skinned draws, and `palettes` counts distinct poses packed at
-  Swap in the original snapshot order. `NG2 NX skin cache` reports
+  count skinned draws, and `palettes` counts palette uploads. Parts sharing
+  a matrix address have one final pose observation per pass per swap. Each part
+  checks its own joint range before using cached vertices. `NG2 NX skin cache` reports
   converted and reused streams and compares packed joint counts with
   full 256-joint palettes over the same attempts. `mesh` counts static draws using
   20-, 24-, 28- or 32-byte integer vertex inputs. This includes two
@@ -1407,9 +1873,16 @@ timings can change together. Only the measured input is used by `--check`.
   point lights, scroll and shadow projection dynamic. They omit the
   shadow coordinate only with the matching shadow-free material.
   `alternate` counts selections using
-  the four added shader pairs and can overlap `mesh`. `filters` covers both
-  512×512 shadow passes. They keep all five horizontal and four vertical
-  samples. The vertical program requires an R16G16_SNORM input.
+  the four added shader pairs and can overlap `mesh`. `filters` covers
+  512×512 and 1024×1024 shadow filter selections. The programs use the
+  resolved source size for all five horizontal and four vertical taps.
+  The vertical program requires an R16G16_SNORM input.
+  `solid_filters` counts full filter passes filled with (1, 1) after
+  verifying the untouched zero depth clear or its horizontal result,
+  the source binding, sampling coordinates and target coverage.
+  `equal_moments` counts f7be and 855d draws that can reuse the
+  shadow-free material with the matching vertical result and sampler.
+  A write to the texture revokes the guarantee.
   `tone` covers tone mapping and `fades` counts the
   guarded full-screen material. Within the `tone` draws, `exposure` counts
   quads with two single-level 1×1 R32 resolves sampled at the center.
@@ -1454,10 +1927,13 @@ timings can change together. Only the measured input is used by `--check`.
   stream. Neither counter measures eliminated draws.
   `particle_candidates` counts eligible quads and `particle_merged` counts
   submissions saved by instancing adjacent quads.
-  `particle_saved` counts merged quads that also avoided a fresh
+  `NG2 NX fx discard` counts UNORM quads whose maximum possible opacity
+  fails the original GREATER test. Fade shaders require fog disabled
+  for this bound. Commands with stencil or export effects remain intact.
+  `particle_saved` counts merged world or view quads that also avoided a fresh
   4 KiB vertex constant allocation. The allocation size includes
   unused registers. Only live rows would have been written. A change
-  in framebuffer, bindings, camera, fog or profiling boundaries still
+  in framebuffer, incompatible bindings, camera, fog or profiling boundaries still
   commits the original constants before publishing the next draw.
   `directional_used` out of `directional_inputs` and `instance_light_used`
   out of `instance_light_inputs` count input indices on eligible
@@ -1471,6 +1947,13 @@ timings can change together. Only the measured input is used by `--check`.
   slot 1 supplies the second texture of the detail material. The draw
   must use a single sample, no alpha test, no alpha-to-coverage and a
   regular non-anisotropic sampler. Resolves keep the general shader.
+  `detail_pairs` and `detail_fallbacks` count successful and failed
+  checks of the base image in slot 0 after the detail image in slot 1
+  qualifies. Both descriptors and their samplers must still be valid
+  on this draw. For these seven programs the base stays finite even
+  when doubled. The Switch compiler checks that the separate Maxwell
+  products flush subnormal inputs to zero. Alpha, the remaining color
+  checks and the portable shader retain their original behavior.
   With shadows disabled, `normal_material_used` out of
   `normal_material_tests` counts draws using the shorter normal-mapped
   program. Two checks cover the normal map in slot 2 and the color
@@ -1501,8 +1984,32 @@ timings can change together. Only the measured input is used by `--check`.
   coefficient, `curve_used` counts indices using full attenuation with
   checked directional lights and fog. This count belongs to `directional_used`
   and excludes the `point_inputs` draws above.
-  For the no-light, slot-0 and dark variants the four enable bits must
-  match 0 or 1 exactly. When the only enabled point light has zero
+  For eligible static strips, the renderer checks the distance from
+  each light to the current geometry bounds. It expands the light
+  radius by 1/1024 of the radius plus 1/64 unit. If every active
+  light falls outside, `point_none` also includes those inputs.
+  `short_curve_inputs` counts the subset of `curve_used` where slots
+  2 and 3 are disabled or out of reach. Slots 0 and 1 retain their
+  original flags and attenuation. Neither path changes guest registers.
+  With all four slots active, a static strip whose bounds intersect a
+  light can still have every vertex outside its radius. The renderer
+  checks up to 16 block boxes and scans at most four blocks of 130
+  indices per frame, including the two preceding indices. It uses the
+  expanded radii above and keeps the coarse result until the entire
+  strip is covered. A vertex or index update or a change to c96–99
+  invalidates the result. With `perf.flag`, `point_scans` counts blocks
+  scanned and `point_refined` counts input indices with a tighter mask.
+  The final shader selection still checks the material and fog.
+  The dual-UV vertex program checks the active projection and fog
+  parameters. With direct UVs and bounded nonnegative vertex color
+  scales, it keeps the two half-precision coordinate pairs and removes
+  the scroll branches. A draw with scrolling, negative zero or an
+  out-of-range scale retains the original path. The shadow coordinates
+  remain available to every pixel program that reads them.
+  With `perf.flag`, compare `dual_fog_inputs` with `dual_inputs`.
+  All these input counts include repeated indices.
+  Without a bounds proof the no-light, slot-0 and dark variants require
+  an enable mask of 0 or 1. When the only enabled point light has zero
   RGB, two UV programs share the same radius predicate for the zero
   assignment and color addition. Other masks, both
   tangent-space skin programs and unavailable variants keep the dynamic
@@ -1586,10 +2093,18 @@ timings can change together. Only the measured input is used by `--check`.
   depth until the next resolve. `depth_restored` counts deferred conversions
   performed on demand, including before a partial overwrite, sampling
   or reuse of a live source. Multisampling stays on the original path.
-  `direct_depth` counts horizontal shadow draws that read the original
-  512×512 depth view. The five red-channel taps retain the guest point
-  sampler and offsets. A second spare image keeps this depth available
-  across clears of both depth and stencil. `shadow_replaced` counts
+  `focus_depth` counts depth-of-field draws that read the saved scene
+  depth directly. The source must be a single-sample 960×540 D32S8
+  surface with unused stencil, independent of the live depth attachment.
+  The shader reads only the depth channel with the original linear
+  clamp sampler. An incompatible read still materializes the R32 copy.
+  Use `depth_replaced` and `depth_restored` to check how many copies
+  were ultimately avoided. A direct read alone leaves the snapshot live.
+  `direct_depth` counts horizontal shadow draws bound to the original
+  512×512 or 1024×1024 depth view, including eligible solid fills.
+  The renderer keeps separate depth histories for the two sizes.
+  A spare D32S8 image for the larger size can use an additional
+  8 MiB before alignment when allocated. `shadow_replaced` counts
   superseded conversions and `shadow_restored` counts those performed
   on demand for other reads or writes. These counters require `perf.flag`.
   `target_swaps` counts copies avoided once the old surface has been
@@ -1607,8 +2122,25 @@ timings can change together. Only the measured input is used by `--check`.
   adaptation draws still sample the resolved images, including the
   previous exposure. The readback batch retains all 15 values and its
   original completion point. Only the redundant EDRAM copy can be elided.
+  The 64×64 pass reuses the same luminance dot product for each tap.
+  The reduction pass retains all 48 reads. Full, unscaled R32 transfers
+  at 64×64 and 16×16 write contiguous 8×2 blocks in guest tile order.
+  Smaller and incompatible layouts use the general conversion path.
   `small_swaps` counts the separate subset for 128×128 R32 and RGBA8
-  passes and the 242×137, 160×135 and 160×90 RGBA8 bloom passes.
+  passes, the 242×137, 160×135, 160×90, 240×540 and 240×135 RGBA8
+  passes and the 1280×720 depth-of-field composite. `focus_overwrites`
+  counts the composites that avoid restoring the previous target.
+  `focus_used` out of `focus_tests` measures a separate optimization
+  for ordered near and far distances with bounded positive scales.
+  The shader selects one ramp before scaling. Both color samples,
+  depth, the animated focal distances and the alpha test remain live.
+  On a complete unblended RGBA8 rectangle with the alpha test disabled,
+  the composite can write a second identical target for a later restore.
+  `focus_exports` counts the extra outputs, `focus_mirrors` counts the
+  matching target swaps and `focus_hits` counts the restores that use
+  that result. Each hit avoids reading and writing the 1280×720 image
+  in a separate copy. Account for the extra color write when comparing
+  traffic. The ordinary restore remains available for all other draws.
   The original draws and texture samples remain. The Gaussian pass
   uses source alpha and a zero destination factor on all channels.
   Before discarding the saved surface the renderer checks the specific
@@ -1624,12 +2156,39 @@ timings can change together. Only the measured input is used by `--check`.
   These durations already lie inside the GPU list. They describe individual
   draws and cannot be summed or multiplied to recover a whole pass.
   Run `python3 packaging/switch/mission09.py ng2_001.log --mission 1 --csv m01.csv`
-  for Mission 01. Mission 09 is the default.
+  for Mission 01. Mission 09 is the default. Use `--mission 20 --csv m20.csv`
+  for the arena in scenario 81. Docker CPU projection remains limited to Mission 09.
+- `NG2 NX coverage` optionally records samples passed for one rotating
+  skin, mesh or blend draw on a sampled Switch list. The CSV joins
+  the class, path, pixel shader and duration to the same attempt.
+  Missing queries leave their cells empty. A zero count alone cannot
+  distinguish depth rejection, clipping, alpha discard or empty geometry.
+- `NG2 NX action` records a charge decrease (`ninpo_spend`), a rapid
+  drop (`fall`), or a matching combo followed by a rise and landing
+  (`izuna_candidate`). The last is a candidate because the observer has
+  no authoritative move ID. The CSV joins observations by logic tick.
+- `NG2 NX fx groups` samples four particle programs and other blended
+  scene geometry on the same fourth-frame cadence. Each tuple gives
+  attempt, pixel and vertex shader hashes, texture slot 0 descriptor,
+  class command count, sampled index, adjacent commands in the group,
+  original draws, summed scissor area, GPU nanoseconds and optional
+  samples passed. A different program or texture, a barrier, or queue
+  publication ends a group. The scissor area only bounds the region
+  for each draw. The deko3d counter includes overdraw. Its absence
+  leaves the CSV cell empty. These groups cover only part of a pass
+  and their times are already included in the GPU list duration.
 - `NG2 NX stages` records the first occurrence of each pass on every
-  fourth frame. Each record gives the attempt, list duration, and
+  profiled frame from 0.1.221. Older builds sample every fourth frame.
+  Individual draw and coverage probes still rotate every fourth frame.
+  Each record gives the attempt, list duration, and
   nanosecond offsets for shadow geometry, horizontal and vertical filters,
   the scene, tone mapping, composite, UI, presentation, readback and
-  (since 0.1.43) the display copy. On deko3d, the interval from
+  (since 0.1.43) the display copy. Version 0.1.147 appends
+  `composite_done` for the end of the first composite draw. This separates
+  that draw from overlays before the UI. Starting with 0.1.157,
+  `focus` and `focus_done` bracket the first depth-of-field draw on
+  either shader path. This time is already part of the list duration.
+  On deko3d, the interval from
   `present` to `blit` brackets the recorded image wait including marker
   overhead. It is already in the list duration. Vulkan smoke tests exercise
   the markers with the original semaphore, so they cannot time this wait.
@@ -1638,6 +2197,14 @@ timings can change together. Only the measured input is used by `--check`.
   intervals, including any intervening work. `--csv` keeps all frames,
   leaving unsampled offsets blank. Query results are collected at normal
   slot retirement. All extra marks and counters require `perf.flag`.
+- `NG2 NX gpu between_ns` reports the time from the previous main
+  list's final GPU timestamp to the next list's initial timestamp.
+  The worker uses the existing timestamps after retirement. This
+  interval can include transfer work and queue waits. For consecutive
+  attempts the CSV adds `gpu_between_ns` to `gpu_main_ns` to compute
+  `gpu_end_interval_ns`, the time between GPU list completions.
+  Missing, reordered or discontinuous samples leave blank cells.
+  CPU present intervals and panel scanout are separate measurements.
 - `NG2 NX tail` logs each wait for a guest readback after handing off
   the present command. Each record gives the worker attempt, the GPU source
   attempt (zero if unavailable), total, submit and fence nanoseconds, and
@@ -1703,10 +2270,36 @@ on the SD card.
 With `perf.flag` active, use the swap attempt numbers to align the
 following records with the existing frame and GPU reports.
 
-- `validation` counts normal texture hash bytes and initial, changed
-  and late upload bytes per 32 attempts. `blocks` separates single-level
+- `validation` counts normal texture hash bytes, initial and changed
+  upload bytes and the original late requests per 32 attempts. `blocks` separates single-level
   BC1 and BC3 validation. The smoke runtime can independently compare
   skipped data with `NG2_NX_VERIFY_STATIC=1`.
+- `NG2 NX late` breaks each window with late requests down by real frame
+  slot. `requested` includes every distinct stream, `covered` counts
+  overlapping bytes already supplied by an earlier Swap snapshot, and
+  `transferred` counts actual DMA bytes. `compared` records exact byte
+  comparisons and can overlap `transferred`. Divide each slot's
+  `check_ns`, `palette_ns` and `upload_ns` by its own `frames` to measure
+  the three portions of final memory processing. All three are included
+  in frame completion. `diff_ns` and `cleanup_ns` are included in
+  `upload_ns`. `pending` counts comparisons and `spans` counts the
+  resulting copies. The first large upload is complete. On later
+  Swaps, compare the bytes of each 4 KiB page with an intact baseline
+  and always resend the part of any invalidated page inside the range.
+  Trim equal outer chunks in 64-byte steps. Adjacent dirty pages can
+  share a copy, with at most eight spans per eligible stream. GPU exports,
+  intervening writes during this Swap and uncertain ordering keep
+  the original copy path.
+- `NG2 NX milestones` pairs each threaded swap with the CPU request time,
+  replay offset, memory finish start and end offsets, queue submit offset
+  and GPU main-list start. The offsets are relative to the CPU request in
+  nanoseconds. CPU and GPU clocks have independent origins. The CSV leaves
+  missing entries blank and checks consecutive GPU starts against the
+  preceding duration plus the measured gap.
+- `NG2 NX streaming` counts queued descriptors, budget and lock deferrals,
+  skips, failures and expirations. `held`, `matched` and `stale` track
+  already uploaded images. `lookups` and `hits` count live buffer directory
+  probes. `warm_checks` and `warm_bytes` cover BC checks before stable reuse.
 - `jobs` lists the number of TU3 completion events, age of the latest
   completion and age of the latest ready store per swap. Ages are in
   nanoseconds. Zero denotes no new event since the previous observation.
@@ -1719,6 +2312,151 @@ following records with the existing frame and GPU reports.
 - `opening renders` groups 120 eligible script ticks. Extra passes are
   counted separately from preparation, queue, prediction horizon, deadline
   and quit rejections. The 60 Hz cap permits at most two passes per tick.
+
+### Chapter 1 tower timing
+
+Use the empty `perf.flag` beside `ng2-startup.nro` and start New Game.
+Let the opening run without skipping through the two towers and the next
+camera cut. Wait another ten seconds for the batches to finish, then exit
+normally. Keep the entire current launch, including any rotated log files.
+For a split run concatenate the parts in chronological order before analysis.
+
+```sh
+python3 -B packaging/switch/opening_trace.py ng2_001.log --csv towers.csv
+python3 -B packaging/switch/opening_budget.py ng2_001.log --prior previous.log
+```
+
+The report selects opening updates 1294 through 1429 inclusive, starting at
+one for the first observed scenario 9, phase 2, event 3 tick. One row is one
+presentation interval. A missing second picture has no measured duration.
+Older recordings leave unavailable columns empty. Only compare like workloads
+and pass counts. A Linux Vulkan replay cannot measure deko3d frame times.
+
+The budget report keeps long intervals and checks for gaps in the hardware
+capture. It reports measured throughput and the time still needed to fit a
+first and second picture in each 33.333 ms logic period. The capacity estimate
+uses the measured mean cost of the observed second pictures for missing ones.
+An optional previous capture provides a backtest over the same camera motion.
+Use both `--reference baseline.log` and `--prior intervening.log` to track
+which intervals slowed down between those two recordings. The history rows
+separate missing pictures, remaining losses, recoveries and new slowdowns.
+The similar-workload subset requires each pair of captures to agree within
+2% on draws and 0.5% on vertices. All intervals stay in the overall totals.
+For three hardware captures, the measured rows split the same intervals
+at each Swap request. A negative first part means the request preceded
+the previous presentation. The second part includes queueing and replay.
+The GPU time overlaps these intervals. The total excess counts only time
+above each individual 60 Hz budget. Faster intervals cannot cancel a missed
+deadline, and missing second pictures have no measured cost.
+An observed first-ready signal must be inside the current render wait and
+at or after that update's logic kick. Only then does the CSV split time
+into kick-to-ready and ready-to-render. The last write logged by older builds
+can follow the start of rendering and cannot measure wake-up latency.
+The first-picture sensitivity check removes the entire handoff, the Swap
+queue, or both, holding other costs fixed and retaining the measured GPU
+floor. It includes single-picture updates. This describes how many first
+pictures would still be late under each assumption. It predicts no change
+in scheduling or in the number of pictures produced.
+The first-minus-second report pairs two actual pictures of one update.
+Handoff, recording, the queue at Swap and a signed remainder account for
+the difference in intervals. Texture and memory sync timers can overlap
+this work. Use them to locate costs without adding them to the intervals.
+A recovery in a forecast is still a prediction. The full comparison also
+reports intervals outside the workload thresholds.
+This estimate cannot guarantee that a future build meets every 16.667 ms
+display deadline. Check the interval counts, worst interval and cadence
+decisions too. GPU and CPU work overlap.
+
+The observed pair report uses only two consecutive presentations belonging
+to the same logic update. It gives the mean and worst difference from
+33.333 ms and identifies the worst update. Positive values are overruns.
+Single presentations stay in the frame statistics. No duration is assigned
+to their missing second pictures in the observed pair report. A pair that
+fits can still contain one interval longer than 16.667 ms.
+
+Use `--reference older.log` to check a previous hardware run with different
+second-pass coverage. It compares each matching update and pass ordinal,
+counts how many meet the draw and vertex tolerances, and keeps every paired
+interval in the timing comparison. Passes seen in only one run are counted
+separately. Matching ordinals can still have different interpolation or
+effects. The total and peak for each full capture include unpaired intervals.
+
+With a per-picture CPU forecast, use `--timeline candidate.csv`. The report
+checks the original hardware times, IDs and service ratios and retains the
+measured GPU floor. Add `--compare-timeline previous.csv` only for forecasts
+based on the same hardware capture. A faster mean can hide individual
+slowdowns, new deadline misses and lost second pictures.
+
+For an experiment on that fixed workload, add `--require-improvement` to
+the two timeline options. The command exits with status 1 if either CPU
+model fails the comparison. Both the full capture and the first pictures
+must take less total time, with no increase in P95 or the maximum. The
+slowest window, total time above individual budgets and worst observed
+pair must also hold or improve. A newly late picture or a pair that no
+longer fits its budget fails even when a different picture recovers.
+Check the measured picture count separately. Passing this comparison
+cannot establish that a missing second picture will be produced or that
+the Switch will sustain 60 Hz. Also check image correctness and repeated
+control runs before attributing a change to the renderer.
+
+For sensitivity checks, `--cpu-ratios` takes four new/old CPU service ratios
+in order, producer and worker for the first picture, then producer and
+worker for the second. Use 1 for unchanged or unmeasured work. Weight each
+function's paired timings by its share of that thread before applying a
+ratio. The report keeps both assumptions about when the worker can start.
+It also keeps the captured GPU work, handoff delays and scheduling gaps.
+Each scenario counts late intervals, identifies the worst attempt and
+reports missing second pictures separately. Even a capacity of 60 fps
+can include late pictures.
+Neither scenario measures a new build on the console.
+
+The following buffered records use the same `perf.flag`. Times are nanoseconds.
+CPU absolute times use the steady clock. GPU timestamps use a separate clock.
+
+- `kick` records the logic tick, logic boundary, time just before TU3 starts
+  the handoff, and time spent parked on the preceding handoff and vblank
+  since the previous kick. Both pictures can refer to the same logic row.
+- `ready` records the first observed ready store between consecutive samples.
+  Zero means no new store. The CSV reports a wake delay only when that
+  timestamp falls inside the wait leading into the first picture. TU3 can
+  write the flag again after rendering has already started.
+- `picture` records the swap attempt, tick, zero-based pass, interpolation
+  fraction in millionths, render entry, paced pass start, setup completion,
+  swap request, predicted present, frame wait and guest fence wait. The last
+  two are render-thread totals since the preceding request. A zero pass
+  start or prediction means VFR was inactive.
+- `cadence` records the first attempt and the decision code (0 continue,
+  1 preparation stopped, 2 queue full, 3 horizon, 4 deadline, 5 quit).
+  Remaining fields are signed phase residual, next slot minus horizon,
+  time left in the logic window, elapsed pass time, smoothed front cost,
+  backend cost, slot step, total queued, margin, horizon tolerance and
+  in-flight presents. Code 1 has no prediction check. Its unused fields
+  are zero. The in-flight count is part of the total queued count.
+- `producer` records request-to-resume duration, outstanding draw records
+  including locally buffered work and early release status. Each batch
+  corresponds to the same 32 swaps as `handoff`.
+- `replay` records 32 consecutive Swap attempts. Each row contains the
+  attempt, records before Swap, count of waits on an empty queue after
+  taking the first batch, records processed before the last such wait,
+  elapsed time from taking the first batch to reaching Swap, time spent in
+  those waits and time since the last wake. All three durations use ns.
+  The last duration equals the full span if the queue never ran dry.
+  The initial wait and execution of Swap itself are excluded. The waits
+  include wake-up and mutex reacquisition. The span includes scheduling,
+  command processing and any empty waits. These times overlap the CPU
+  intervals already reported. Inline rendering has no replay span.
+  The other five values are checked primary vertex bytes, index bytes
+  probed, index bytes reused, texture validation bytes and texture bytes
+  already validated by the helper. A reuse or assist is a subset of the
+  corresponding total. These counters describe requests and can cover
+  the same memory multiple times. The opening CSV includes signed offsets
+  from the Swap request to first batch and last wake when observed.
+  Previous builds have no such rows.
+- `draw_cost` samples one replay in eleven. Each elapsed time and call
+  count pair covers bounds, strip blocks, lighting selection, static UV
+  stream lookup, instancing or texture binding, in that order. These
+  measurements overlap other stage timers. Never add them to the frame
+  time. Unsampled frames have no cost record.
 
 For a reference recording, place the empty `perf.flag` next to the NRO,
 use the target clocks above, start New Game on Path of the Acolyte and let
@@ -1865,7 +2603,7 @@ The SDK profile alone cannot identify which scene was playing.
   per opening frame and one per frame during the first fight.
 - `ring_reuses` counts redundant protection changes skipped, normally ten per
   render pass after warm-up. `late_alias_bytes` and `late_direct_bytes`
-  count bytes copied at the end of the frame from the alternate and normal
+  count bytes inspected at the end of the frame from the alternate and normal
   guest views. With reuse enabled the writable streams contribute direct
   bytes. The original protected path has 276 then 648 KiB of alias reads per
   frame around the first shop scene, including overlapping uploads.
