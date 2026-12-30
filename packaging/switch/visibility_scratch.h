@@ -10,6 +10,37 @@ namespace ng2::nx {
 struct VisibilityScratch {
   alignas(16) uint32_t words[16];
 
+  // Do not change the sign/payload of a NaN or propagate denormals
+  // differently from the guest. Read only the original input ranges.
+  static bool regularInputs(const uint8_t* sphere, const uint8_t* matrix, const uint8_t* view) {
+    const auto bad = [](const uint8_t* p) {
+      const auto raw = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p)));
+      const auto mag = vshlq_n_u32(raw, 1);
+      // Either signed zero, or 2^-48 <= |x| < 2^15.
+      const auto offset = vsubq_u32(mag, vdupq_n_u32(0x4f000000u));
+      return vandq_u32(vcgeq_u32(offset, vdupq_n_u32(0x3f000000u)), mag);
+    };
+    // Test two blocks at a time. The leading halfword holds the
+    // entire exponent. Both halves matter when checking for a zero.
+    const auto pair = [](const uint8_t* a, const uint8_t* b) {
+      const auto x = vreinterpretq_u16_u8(vld1q_u8(a));
+      const auto y = vreinterpretq_u16_u8(vld1q_u8(b));
+      const auto top = vuzp1q_u16(x, y);
+      const auto low = vuzp2q_u16(x, y);
+      const auto high = vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(top)));
+      const auto mag = vshlq_n_u16(high, 1);
+      const auto offset = vsubq_u16(mag, vdupq_n_u16(0x4f00u));
+      return vandq_u16(vcgeq_u16(offset, vdupq_n_u16(0x3f00u)), vorrq_u16(mag, low));
+    };
+    auto mask = vorrq_u16(pair(matrix, matrix + 16), pair(matrix + 32, matrix + 48));
+    mask = vorrq_u16(mask, vreinterpretq_u16_u32(bad(sphere)));
+    if (view) {
+      // The last two loads overlap by two words. Do not read past byte 55.
+      mask = vorrq_u16(mask, vorrq_u16(pair(view, view + 16), pair(view + 32, view + 40)));
+    }
+    return vmaxvq_u16(mask) == 0;
+  }
+
   explicit VisibilityScratch(const uint8_t* src) {
     for (int i = 0; i != 16; i += 4)
       vst1q_u32(words + i, vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(src + i * 4))));

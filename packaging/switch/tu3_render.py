@@ -12,7 +12,15 @@ EXPECTED = {
     '82328D98': 'b3d8af3e401efe9f',
     '82327B88': '033c0cf44281f07a',
     '8231D720': '282b9c3f67a1ecfe',
+    '8232AB30': '538d0e3aab81b965',
+    '8232AEE8': 'c2c9eb5d07a1311e',
+    '8232B020': 'bb7abda4a45fb2d2',
+    '822F02E8': 'c32470b032a5cf4b',
+    '8399E140': '93ecfcea19c87395',
+    '837548F0': '2dd73595101e963b',
 }
+# The two allocators and both initializers are contract checks only.
+POOL_AUDIT = {'8232AEE8', '8232B020', '822F02E8', '8399E140'}
 # Stack below r1, bytes in caller's parameter area, bytes written at r3.
 WRITES = {
     '82324AD0': (80, 0, 16),
@@ -35,7 +43,16 @@ def pool_reset(address, body):
     marker = f'loc_{label}:'
     prefix = f'''#if defined(__aarch64__) && !defined(REX_GUEST_ACCESSES_VOLATILE)
     if (ng2::nx::NativeEnabled()) {{
-        ng2::nx::ResetRenderPool(REX_RAW_ADDR(ctx.r10.u32));
+        const auto first = ng2::nx::renderPool.begin(ctx.r10.u32);
+        auto* records = REX_RAW_ADDR(ctx.r10.u32);
+#ifdef NG2_NX_SMOKE
+        if (first > 1 && ng2::nx::CompareNative()) {{
+            static thread_local uint64_t checked;
+            ng2::nx::Compared("pool-{address}", checked, ng2::nx::PoolPrefixClear(records, first));
+        }}
+#endif
+        ng2::nx::ResetRenderPool(records, first);
+        ng2::nx::renderPool.swept(ctx.r10.u32);
         r11.s64 = ctx.r10.s64 + ng2::nx::poolStride + ng2::nx::poolField;
     }}
 #endif
@@ -43,8 +60,32 @@ def pool_reset(address, body):
     return replace_once(body, marker, prefix + marker)
 
 
+def forward_light_mask(body, vector, source):
+    # The audited sphere and falloff routines store {0, 0, 0, ~0} in guest
+    # order before each of these lvx instructions. No intervening guest write
+    # overlaps that slot. Preserve every stack store and the original load
+    # when lvx rounds down to a different address.
+    dest = f'(simde__m128i*)ctx.v{vector}.u8'
+    address = 'ctx.r8' if source == 8 else 'r11'
+    site = f'// lvx128 v{vector},r0,r{source}\n\tea = ({address}.u32) & ~0xF;'
+    load = (f'simde_mm_store_si128({dest}, simde_mm_shuffle_epi8('
+            'simde_mm_load_si128((simde__m128i*)REX_RAW_ADDR(ea)), '
+            'simde_mm_load_si128((simde__m128i*)VectorMaskL)));')
+    return replace_once(body, site + '\n\t' + load, f'''{site}
+#if defined(__aarch64__) && !defined(REX_GUEST_ACCESSES_VOLATILE)
+    if (!({address}.u32 & 15)) {{
+        simde_mm_store_si128({dest}, simde_mm_set_epi32(0, 0, 0, -1));
+    }} else
+#endif
+    {{
+        {load}
+    }}''')
+
+
 def fold_modes(address, body):
     if address == '82327B88':
+        for vector in (8, 5, 9):
+            body = forward_light_mask(body, vector, 11)
         # vspltisw v11,1 followed by vcfsx v11,v11,1 is exactly 0.5f in
         # every lane. Keep the scalar FP mode through the intervening store.
         a = body.index('// vcfsx v11,v11,1')
@@ -53,6 +94,7 @@ def fold_modes(address, body):
         return replace_once(body, '// lfs f12,-11524(r9)\n\tctx.fpscr.disableFlushModeUnconditional();',
                             '// lfs f12,-11524(r9)')
     if address == '82328D98':
+        body = forward_light_mask(body, 12, 8)
         # f0 is independent of the vector subtraction. Square it in the
         # scalar mode already selected by fadds. Keep vsub and vmsum
         # together, with the original flush mode and operand order.
@@ -87,13 +129,62 @@ def local_math(address, body):
 {body}'''
 
 
+def table_copy(body):
+    # All three loops start with r11 = 0. The flipped side in r31 stays
+    # live across the callbacks. Retain the original loops on invalid sides.
+    for label in ('83754AD0', '83754DC0', '83755078'):
+        start = body.index(f'loc_{label}:')
+        end = body.index('\n', body.index(f'goto loc_{label};', start))
+        body = body[:start] + f'''    if (r31.u64 <= 1) {{
+        REX_LABEL_BARRIER();
+        ng2::nx::PublishRenderRows(ctx, base, r28.u32);
+        r11.s64 = 64;
+        cr6.compare<int32_t>(r11.s32, 64, xer);
+        ctr.u64 = 0;
+    }} else {{
+{body[start:end]}
+    }}''' + body[end:]
+    start = body.index('loc_8375523C:')
+    end = body.index('\n', body.index('goto loc_8375523C;', start))
+    return body[:start] + '''    // Copy each adjacent flag pair in the 320 fixed-stride records.
+    REX_LABEL_BARRIER();
+    for (unsigned i = 0; i < 320; ++i) {
+        auto* dst = REX_RAW_ADDR(ctx.r10.u32 + i * 112);
+        std::memcpy(dst, dst - 2, 2);
+    }
+    ctx.r5.u64 = REX_LOAD_U8(ctx.r10.u32 + 319 * 112 - 2);
+    ctx.r4.u64 = REX_LOAD_U8(ctx.r10.u32 + 319 * 112 - 1);
+    ctx.r9.u64 = 0;
+    cr6.compare<uint32_t>(ctx.r9.u32, 0, xer);
+    ctx.r10.u64 += 320 * 112;''' + body[end:]
+
+
 def render_routine(address, source):
     name = f'sub_{address}'
     body = source.read_text().split(f'DEFINE_REX_FUNC({name}) {{', 1)[1].split('\n}', 1)[0]
     if sha256(''.join(body.split()).encode()).hexdigest()[:16] != EXPECTED[address]:
         raise ValueError(f'review changed TU3 render function {name}')
+    if address in POOL_AUDIT:
+        return ''
+    if address == '8232AB30':
+        return f'''DECLARE_REX_FUNC({name});
+REX_EXTERN({name}) {{
+    ng2::nx::renderPool.claim(ctx.r3.u32);
+    __imp__{name}(ctx, base);
+}}
+'''
     calls = sorted(set(re.findall(r'\b(sub_[A-F0-9]+)\(ctx, base\);', body)))
     decl = '\n'.join(f'DECLARE_REX_FUNC({call});' for call in [name, *calls])
+    if address == '837548F0':
+        return f'''{decl}
+REX_EXTERN(nx_{name}) {{
+#ifdef REX_GUEST_ACCESSES_VOLATILE
+    __imp__{name}(ctx, base);
+#else
+{table_copy(body)}
+#endif
+}}
+'''
     if address not in WRITES:
         return f'{decl}\nREX_EXTERN({name}) {{\n{pool_reset(address, body)}\n}}\n'
 

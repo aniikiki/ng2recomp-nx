@@ -26,13 +26,16 @@ inline float32x4_t BigFloats(const uint8_t* src) {
   return vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(src)));
 }
 
-inline bool InBounds(const uint8_t* box, const uint8_t* sphere) {
-  const auto p = BigFloats(sphere);
+inline bool InBoundsPacked(const uint8_t* box, float32x4_t p) {
   const auto extent = vdupq_laneq_f32(p, 3);
   const auto lo = vsubq_f32(BigFloats(box + 16), extent);
   const auto hi = vaddq_f32(BigFloats(box + 32), extent);
   const auto inside = vandq_u32(vcgeq_f32(p, lo), vcgeq_f32(hi, p));
   return vminvq_u32(vsetq_lane_u32(~0u, inside, 3)) != 0;
+}
+
+inline bool InBounds(const uint8_t* box, const uint8_t* sphere) {
+  return InBoundsPacked(box, BigFloats(sphere));
 }
 
 // Four independent VMX dot products. Each reduction keeps the two pairwise
@@ -43,6 +46,17 @@ inline float32x4_t DotRows(float32x4_t a, float32x4_t b, float32x4_t c, float32x
 inline float32x4_t Blend(float32x4_t delta, float32x4_t t, float32x4_t base) {
   // Guest VMX uses separate operations. Compile without FP contraction.
   return vaddq_f32(vmulq_f32(delta, t), base);
+}
+
+// In vmaddfp the product is the first addend. FADD is commutative for
+// ordinary values but not for two different quiet NaNs. Fix *both*
+// operand orders in the emitted AArch64 instructions. A preceding sign
+// XOR must also remain outside the multiply. No fusion or memory fence.
+inline float32x4_t OrderedVmxBlend(float32x4_t a, float32x4_t b, float32x4_t c) {
+  float32x4_t product, result;
+  __asm__("fmul %0.4s, %1.4s, %2.4s" : "=w"(product) : "w"(a), "w"(b));
+  __asm__("fadd %0.4s, %1.4s, %2.4s" : "=w"(result) : "w"(product), "w"(c));
+  return result;
 }
 
 // TU3 vector accumulator. Its 64 weights are formed by four interleaved

@@ -2,23 +2,39 @@
 import re
 
 
-def frame_publisher(source):
+READY_SITES = {'822F3A98': ('r28', 1), '822F15F8': ('ctx.r8', 4),
+               '8366C270': ('ctx.r10', 1), '83672EE8': ('ctx.r8', 1)}
+
+
+def frame_publisher(source, address='822F3A98'):
     """Wake the render thread at the ready store, before unrelated work."""
-    name = 'sub_822F3A98'
+    name = 'sub_' + address
+    register, count = READY_SITES[address]
     body = source.read_text().split(f'DEFINE_REX_FUNC({name}) {{', 1)[1].split('\n}', 1)[0]
-    store = 'REX_STORE_U32(r11.u32 + 13364, r28.u32);'
-    if (body.count(store) != 1 or '// li r28,1' not in body.split(store)[0] or
-            'r11.s64 = -2067464192;' not in body.split(store)[0][-200:]):
-        raise ValueError('unexpected ready word in TU3')
+    store = f'REX_STORE_U32(r11.u32 + 13364, {register}.u32);'
+    parts = body.split(store)
+    if (len(parts) != count + 1 or f'// li {register.split(".")[-1]},1' not in parts[0] or
+            any('r11.s64 = -2067464192;' not in before[-200:] for before in parts[:-1])):
+        raise ValueError(f'unexpected ready word in TU3 {name}')
+    # Keep the guest's complete control flow, including branches that never
+    # publish. The same word can be written again after the next tick starts.
     calls = sorted(set(re.findall(r'\b(sub_[A-F0-9]+)\(ctx, base\);', body)))
     declarations = '\n'.join(f'DECLARE_REX_FUNC({call});' for call in calls)
-    publish = '''__atomic_store_n(reinterpret_cast<uint32_t*>(REX_RAW_ADDR(r11.u32 + 13364)),
-                     __builtin_bswap32(r28.u32), __ATOMIC_RELEASE);
+    publish = f'''__atomic_store_n(reinterpret_cast<uint32_t*>(REX_RAW_ADDR(r11.u32 + 13364)),
+                     __builtin_bswap32({register}.u32), __ATOMIC_RELEASE);
     Ng2NxNotifyFrameReady();'''
+    entry = 'nx_' + name if address == '822F3A98' else name
+    fallback = '' if entry != name else f'''
+DECLARE_REX_FUNC({name});
+'''
+    guard = '' if entry != name else f'''
+#ifdef NG2_NX_SMOKE
+  if (!ng2::nx::NativeEnabled()) {{ __imp__{name}(ctx, base); return; }}
+#endif'''
     return f'''
 void Ng2NxNotifyFrameReady();
-{declarations}
-REX_EXTERN(nx_{name}) {{
+{declarations}{fallback}
+REX_EXTERN({entry}) {{{guard}
 {body.replace(store, publish)}
 }}
 '''

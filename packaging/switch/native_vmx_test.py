@@ -4,8 +4,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
-from native_vmx import lower, visibility_slots
-from tu3_jobs import frame_publisher, job_counters
+from native_vmx import LOCAL_MOTION, REGISTER_CALLS, REGISTER_GROUPS, REGISTER_LEAVES, local_before_call, local_group, local_motion, motion
+from native_vmx import (lower, matrix_inputs, normalize_planes, ortho_planes, visibility_slots, visibility_splats,
+                        visibility_vectors, narrow_left)
+from tu3_jobs import READY_SITES, frame_publisher, job_counters
+from tu3_material import EXPECTED as MATERIAL_FUNCS, material
+from tu3_stages import EXPECTED as STAGE_FUNCS, STREAMS, TEXTURES, stage_updates
 
 
 def dot(dest, a, b):
@@ -46,6 +50,190 @@ class JobScheduling(unittest.TestCase):
             with self.assertRaises(ValueError):
                 visibility_slots('// addi r5,r1,144\n// lvlx v0,0,r5', address)
 
+    def test_stage_calls(self):
+        import json
+        root = Path(__file__).resolve().parents[2] / 'generated/default'
+        if not (root / 'codegen.partition.json').exists():
+            self.skipTest('TU3 code not generated')
+        parts = json.loads((root / 'codegen.partition.json').read_text())['assignments']
+        inputs = [root / f'ng2_recomp.{parts[x]}.cpp' for x in STAGE_FUNCS]
+        result = stage_updates(inputs)
+        textures, streams = result.split('struct StreamBank')
+        for prefix, code, group in [('stage', textures, TEXTURES), ('stream', streams, STREAMS)]:
+            for x in group:
+                self.assertEqual(code.count(f'{prefix}_{x}(ctx, bank, base);'), 1)
+                index = list(STAGE_FUNCS).index(x)
+                changed = Mock()
+                changed.read_text.return_value = f'DEFINE_REX_FUNC(sub_{x}) {{\nreturn;\n}}'
+                with self.assertRaisesRegex(ValueError, f'review changed TU3 {prefix} {x}'):
+                    stage_updates([*inputs[:index], changed, *inputs[index + 1:]])
+        for x in ('837E0E38', '83759978'):
+            self.assertEqual(textures.count(f'bank.save(ctx); sub_{x}(ctx, base); bank.load(ctx);'), 1)
+        self.assertEqual(streams.count('bank.save(ctx); sub_837645C8(ctx, base); bank.load(ctx);'), 2)
+        draw = 'bank.save(ctx); sub_83762290(ctx, base); bank.load(ctx);'
+        self.assertEqual(streams.count(draw), 1)
+        for x in ('8375C6D0', '8375C878'):
+            self.assertLess(streams.index(f'stream_{x}(ctx, bank, base);'), streams.index(draw))
+        self.assertIn('__imp__sub_837E4618(ctx, base);', streams)
+
+    def test_sphere_comparisons(self):
+        import json
+        root = Path(__file__).resolve().parents[2] / 'generated/default'
+        if not (root / 'codegen.partition.json').exists():
+            self.skipTest('TU3 code not generated')
+        parts = json.loads((root / 'codegen.partition.json').read_text())['assignments']
+        for address in ('837F11C8', '837F1918'):
+            part = root / f'ng2_recomp.{parts[address]}.cpp'
+            body = part.read_text().split(f'DEFINE_REX_FUNC(sub_{address}) {{', 1)[1].split('\n}', 1)[0]
+            old = lower(visibility_slots(body, address), address)
+            out = visibility_splats(old, address)
+            self.assertEqual(out.count(' ? ~0u : 0u)'), 6)
+            self.assertEqual(out.count('.f32[0] >= '), 1)
+            self.assertEqual(out.count('.f32[0] > '), 5)
+            self.assertEqual(out.count('cr6.compare<'), old.count('cr6.compare<'))
+            path = root / f"ng2_recomp.{parts['837F1120']}.cpp"
+            helper = path.read_text().split('DEFINE_REX_FUNC(sub_837F1120) {', 1)[1].split('\n}', 1)[0]
+            packed = visibility_vectors(out.replace('sub_837F1120(ctx, base);', helper), address)
+            if address == '837F11C8':
+                rows = normalize_planes(packed)
+                self.assertEqual(rows.count('vsqrtq_f32(len)'), 1)
+                self.assertEqual(rows.count('saveRow.template operator()'), 4)
+                self.assertEqual(rows.split('loc_837F15DC:')[1], packed.split('loc_837F15DC:')[1])
+                with self.assertRaisesRegex(ValueError, 'review changed'):
+                    normalize_planes(packed.replace('REX_LOAD_U32(ctx.r4.u32 + 44)', '0'))
+            else:
+                rows = ortho_planes(packed)
+                self.assertEqual(rows.count('ng2::nx::DotRows('), 2)
+                self.assertEqual(rows.split('loc_837F1C84:')[1], packed.split('loc_837F1C84:')[1])
+                self.assertLess(rows.index('store(160,'), rows.index('REX_LOAD_U32(r11.u32 + 36)'))
+                self.assertLess(rows.index('REX_LOAD_U32(r11.u32 + 36)'), rows.index('store(176,'))
+                with self.assertRaisesRegex(ValueError, 'review changed'):
+                    ortho_planes(packed.replace('REX_LOAD_U32(r11.u32 + 36)', '0'))
+            native = matrix_inputs(rows, address)
+            self.assertEqual(native.count('vld1q_u8(sourceMatrix'), 4)
+            self.assertNotIn('#pragma GCC unroll 8', native)
+            self.assertEqual(native.count('uint32x4_t{~0u, 0, 0, 0}'), 1)
+            loop = 'loc_837F15DC:' if address == '837F11C8' else 'loc_837F1C84:'
+            self.assertEqual(native.split(loop)[1], rows.split(loop)[1])
+            with self.assertRaisesRegex(ValueError, 'review changed'):
+                matrix_inputs(rows.replace('ctx.r1.u32 + 144', 'ctx.r1.u32 + 128'), address)
+            self.assertEqual(out.count('sub_837F1120(ctx, base);'), 1)
+            with self.assertRaises(ValueError):
+                visibility_splats(old.replace('0x80;', '0x40;'), address)
+
+    def test_all_ready_stores_preserve_guest_branches(self):
+        import json
+        root = Path(__file__).resolve().parents[2] / 'generated/default'
+        if not (root / 'codegen.partition.json').exists():
+            self.skipTest('TU3 code not generated')
+        parts = json.loads((root / 'codegen.partition.json').read_text())['assignments']
+        for address, (reg, count) in READY_SITES.items():
+            part = root / f'ng2_recomp.{parts[address]}.cpp'
+            src = part.read_text().split(f'DEFINE_REX_FUNC(sub_{address}) {{', 1)[1].split('\n}', 1)[0]
+            out = frame_publisher(part, address)
+            self.assertEqual(out.count('__ATOMIC_RELEASE'), count)
+            store = f'REX_STORE_U32(r11.u32 + 13364, {reg}.u32);'
+            replacement = ('__atomic_store_n(reinterpret_cast<uint32_t*>(REX_RAW_ADDR(r11.u32 + 13364)),\n'
+                           f'                     __builtin_bswap32({reg}.u32), __ATOMIC_RELEASE);\n'
+                           '    Ng2NxNotifyFrameReady();')
+            self.assertIn(src, out.replace(replacement, store))
+
+    def test_actual_tu3_motion_leaves(self):
+        import json
+        import re
+        root = Path(__file__).resolve().parents[2] / 'generated/default'
+        if not (root / 'codegen.partition.json').exists():
+            self.skipTest('TU3 code not generated')
+        parts = json.loads((root / 'codegen.partition.json').read_text())['assignments']
+        for name in LOCAL_MOTION.keys() | REGISTER_LEAVES.keys():
+            with self.subTest(address=name):
+                source = root / f'ng2_recomp.{parts[name]}.cpp'
+                body = source.read_text().split(f'DEFINE_REX_FUNC(sub_{name}) {{')[1].split('\n}')[0]
+                expected = body if name in REGISTER_LEAVES else lower(body, name)
+                generated = motion(name, source, wrapped=False)
+                self.assertIn(f'REX_EXTERN(sub_{name}) {{', generated)
+                self.assertIn(f'__imp__sub_{name}(ctx, base);', generated)
+                init, after = generated.split('[&]() {\n')
+                code, save = after.split('\n}();\n')
+                reg = r'\bctx\.([rvf]\d+)\b'
+                self.assertNotRegex(code, reg)
+                for r in set(re.findall(reg, expected)):
+                    self.assertEqual(init.count(f'auto loc{r} = ctx.{r};'), 1)
+                    self.assertEqual(save.count(f'ctx.{r} = loc{r};'), 1)
+                # Reversing the renames must recover the full function,
+                # including each memory access, branch and early return.
+                self.assertEqual(re.sub(r'\bloc([rvf]\d+)\b', r'ctx.\1', code), expected)
+                with self.assertRaisesRegex(ValueError, 'motion leaf'):
+                    local_motion(body + '\n\tsub_822F2750(ctx, base);', name)
+                with self.assertRaisesRegex(ValueError, 'motion leaf'):
+                    local_motion(body + '\n\treturn;', name)
+
+    def test_actual_tu3_single_call(self):
+        import json
+        import re
+        root = Path(__file__).resolve().parents[2] / 'generated/default'
+        if not (root / 'codegen.partition.json').exists():
+            self.skipTest('TU3 code not generated')
+        parts = json.loads((root / 'codegen.partition.json').read_text())['assignments']
+        for name, (child, _) in REGISTER_CALLS.items():
+            with self.subTest(address=name):
+                source = root / f'ng2_recomp.{parts[name]}.cpp'
+                body = source.read_text().split(f'DEFINE_REX_FUNC(sub_{name}) {{')[1].split('\n}')[0]
+                call = f'sub_{child}(ctx, base);'
+                generated = motion(name, source, wrapped=False)
+                self.assertIn(f'__imp__sub_{name}(ctx, base);', generated)
+                code = local_before_call(body, name)
+                self.assertIn(code, generated)
+                init, rest = code.split('auto flush = [&]{\n')
+                save, rest = rest.split('\n};\n', 1)
+                before, after = rest.split('flush();\n' + call)
+                prefix, suffix = body.split(call)
+                reg = r'\bctx\.([rfv]\d+)\b'
+                self.assertNotRegex(before, reg)
+                for r in set(re.findall(reg, prefix)):
+                    self.assertEqual(init.count(f'auto loc{r} = ctx.{r};'), 1)
+                    self.assertEqual(save.count(f'ctx.{r} = loc{r};'), 1)
+                self.assertEqual(before.count('{ flush(); return; }'), prefix.count('return;'))
+                original = before.replace('{ flush(); return; }', 'return;')
+                self.assertEqual(re.sub(r'\bloc([rvf]\d+)\b', r'ctx.\1', original), prefix)
+                self.assertEqual(after, suffix)
+                for altered in (body.replace(call, ''), body + call, body + '\n\treturn;'):
+                    with self.assertRaisesRegex(ValueError, 'TU3 call'):
+                        local_before_call(altered, name)
+
+    def test_actual_tu3_call_groups(self):
+        import json
+        import re
+        root = Path(__file__).resolve().parents[2] / 'generated/default'
+        if not (root / 'codegen.partition.json').exists():
+            self.skipTest('TU3 code not generated')
+        parts = json.loads((root / 'codegen.partition.json').read_text())['assignments']
+        for name, (count, _) in REGISTER_GROUPS.items():
+            with self.subTest(address=name):
+                path = root / f'ng2_recomp.{parts[name]}.cpp'
+                body = path.read_text().split(f'DEFINE_REX_FUNC(sub_{name}) {{')[1].split('\n}')[0]
+                generated = motion(name, path, wrapped=False)
+                code = local_group(body, name)
+                self.assertIn(code, generated)
+                self.assertIn(f'__imp__sub_{name}(ctx, base);', generated)
+                init, rest = code.split('\nauto publish = [&]{\n')
+                save, rest = rest.split('\n};\nauto reload = [&]{\n')
+                loads, rest = rest.split('\n};\n[&]{\n')
+                inner, end = rest.split('\n}();\npublish();\n')
+                self.assertEqual(end, '')
+                regs = sorted(set(re.findall(r'\bctx\.([rfv]\d+)\b', body)))
+                self.assertTrue(regs)
+                self.assertEqual(init.splitlines(), [f'auto loc{r} = ctx.{r};' for r in regs])
+                self.assertEqual(save.splitlines(), [f'ctx.{r} = loc{r};' for r in regs])
+                self.assertEqual(loads.splitlines(), [f'loc{r} = ctx.{r};' for r in regs])
+                self.assertNotRegex(inner, r'\bctx\.[rfv]\d+\b')
+                original, calls = re.subn(r'{ publish\(\); (sub_[0-9A-F]{8}\(ctx, base\);) reload\(\); }',
+                                          r'\1', inner)
+                self.assertEqual(calls, count)
+                self.assertEqual(re.sub(r'\bloc([rfv]\d+)\b', r'ctx.\1', original), body)
+                with self.assertRaisesRegex(ValueError, 'TU3 call group'):
+                    local_group(body.replace('(ctx, base);', '(ctx, base); return;', 1), name)
+
     def test_actual_tu3_counters(self):
         import json
         root = Path(__file__).resolve().parents[2] / 'generated/default'
@@ -70,6 +258,56 @@ class JobScheduling(unittest.TestCase):
 
 
 class Vmx(unittest.TestCase):
+    def test_material_chain(self):
+        import json
+        root = Path(__file__).resolve().parents[2] / 'generated/default'
+        if not (root / 'codegen.partition.json').exists():
+            self.skipTest('TU3 code not generated')
+        parts = json.loads((root / 'codegen.partition.json').read_text())['assignments']
+        sources = [root / f'ng2_recomp.{parts[addr]}.cpp' for addr in MATERIAL_FUNCS]
+        out = material(sources)
+        self.assertEqual(out.count('sub_837EE2A0(ctx, base);'), 1)
+        self.assertEqual(out.count('upload_light_rows(ctx, base);'), 1)
+        upload = out.split('static REX_FUNC(upload_light_rows) {')[1].split('static REX_FUNC(material_chain)')[0]
+        self.assertEqual(upload.count('temp.u32 = colorWords['), 4)
+        self.assertEqual(upload.count('asm volatile("" : "+w"('), 3)
+        before, middle, after = upload.split('sub_83760980(ctx, base);')
+        self.assertIn('+ 89u) << 4;', before)
+        self.assertIn('+ 97u) << 4;', middle)
+        self.assertIn('REX_LOAD_U32(r30.u32 + 1300)', middle)
+        self.assertIn('sub_837EE2A0(ctx, base);', after)
+        self.assertEqual(out.count('simde_mm_add_ps('), 2)
+        self.assertEqual(out.count('simde_mm_sub_ps('), 2)
+        self.assertEqual(out.count('ng2::nx::ReverseVmx('), 33)
+        self.assertEqual(out.count('save();'), 2)
+        for marker in ('simde_mm_add_ps(', 'simde_mm_sub_ps('):
+            for part in out.split(marker)[:-1]:
+                mode = part.rsplit('.fpscr.', 1)[-1]
+                self.assertTrue(mode.startswith('enableFlushModeUnconditional();'))
+        bad = Mock()
+        bad.read_text.return_value = sources[0].read_text().replace(
+            'sub_837F3580(ctx, base);', 'sub_837F3668(ctx, base);')
+        with self.assertRaises(ValueError):
+            material([bad, *sources[1:]])
+
+    def test_left_lanes(self):
+        left = 'scratch.LoadLeft<20>(ctx.v0.u8);'
+        def shuffle(ctrl, src=0, dst=0):
+            return (f'simde_mm_store_si128((simde__m128i*)ctx.v{dst}.u32, simde_mm_shuffle_epi32('
+                    f'simde_mm_load_si128((simde__m128i*)ctx.v{src}.u32), {ctrl}));')
+        for ctrl in ('0x0', '0x55', '0xAA', '0xE7', '0x4E', '0x1B'):
+            src = left + '\n' + shuffle(ctrl)
+            self.assertEqual(narrow_left(src), src)
+        src = left + '\n' + shuffle('0xFF')
+        self.assertIn('vdupq_n_u32(scratch.words[5])', narrow_left(src))
+        for barrier in ('loc_1234:', 'if (x) goto other;', 'sub_1234(ctx, base);',
+                        'use(ctx.v0.f32);', '{ save(); return; }'):
+            body = left + '\n' + barrier + '\n' + shuffle('0xFF')
+            self.assertEqual(narrow_left(body), body)
+        # A read by another register leaves the original live at exit.
+        body = left + '\n' + shuffle('0xFF', dst=1)
+        self.assertEqual(narrow_left(body), body)
+
     def test_independent(self):
         body = block(*(dot(i, i, 9) for i in range(4)))
         self.assertEqual(body.count("MatrixRow("), 1)

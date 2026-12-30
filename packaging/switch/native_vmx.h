@@ -58,12 +58,22 @@ inline void MatrixRow(const float* a, const float* b, const float* c, const floa
 }
 
 inline void BlendVector(float* dst, const float* delta, const float* weight, const float* base) {
-  const auto v = Blend(vld1q_f32(delta), vld1q_f32(weight), vld1q_f32(base));
+  auto a = vld1q_f32(delta), b = vld1q_f32(weight), c = vld1q_f32(base);
+  const auto v = OrderedVmxBlend(a, b, c);
 #ifdef NG2_NX_SMOKE
   if (CompareNative()) {
     static thread_local uint64_t count;
     const auto expected = simde_mm_add_ps(simde_mm_mul_ps(simde_mm_load_ps(delta),
                                           simde_mm_load_ps(weight)), simde_mm_load_ps(base));
+    if (std::memcmp(&v, &expected, 16)) {
+      uint32_t x[4], y[4];
+      std::memcpy(x, &v, 16);
+      std::memcpy(y, &expected, 16);
+      for (unsigned i = 0; i < 4; ++i) if (x[i] != y[i])
+        REXLOG_ERROR("NG2 NX blend lane={} a={:08x} b={:08x} c={:08x} actual={:08x} expected={:08x}",
+                     i, std::bit_cast<uint32_t>(delta[i]), std::bit_cast<uint32_t>(weight[i]),
+                     std::bit_cast<uint32_t>(base[i]), x[i], y[i]);
+    }
     Compared("blend", count, !std::memcmp(&v, &expected, 16));
   }
 #endif

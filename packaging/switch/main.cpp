@@ -50,6 +50,9 @@ REXCVAR_DEFINE_BOOL(switch_profile_report, false, "Diagnostics",
                     "Enable SDK reports when perf.flag is present at launch");
 #endif
 
+extern "C" void Ng2TraceFileReads(bool);
+extern "C" void Ng2DrainFileReads();
+
 namespace {
 class Ng2Switch final : public rex::ReXApp {
 #ifdef __SWITCH__
@@ -79,8 +82,8 @@ class Ng2Switch final : public rex::ReXApp {
     zcull = !std::filesystem::is_regular_file(root / "nozcull.flag", ec);
     ng2::nx::ConfigureAppCores();
 #endif
-    // Leave room for one whole Chapter 1 capture in the same sequential log.
-    if (ng2::nx::perfEnabled) rex::cvar::SetFlagByName("log_max_file_size_mb", "16");
+    // Allow for the per-frame timelines in the existing rotating log.
+    if (ng2::nx::perfEnabled) rex::cvar::SetFlagByName("log_max_file_size_mb", "32");
     std::filesystem::create_directories(paths.cache_root, ec);
     ng2::video::SetPipelineListPath(paths.cache_root / "ng2-pipelines.bin");
     ng2::video::SetAppContext(&app_context());
@@ -168,11 +171,18 @@ class Ng2Switch final : public rex::ReXApp {
     ng2::dlc::InstallPackages(runtime()->kernel_state(), game_data_root(), user_data_root());
     auto& reads = ng2::nx::missionReads();
     reads.trace = ng2::nx::perfEnabled;
+    Ng2TraceFileReads(reads.trace);
     reads.disc = ng2::nx::MissionReads::Range::normalized(game_data_root());
     const auto package = user_data_root() / "0000000000000000/544307D5/00000002"
                          / "F591AD78AA8F87452542887FF97DCF985459A18054";
     const bool sprite = reads.sprite.load(package / "sprite/game_mission/game_mission.spr", 0, reads.spriteBytes);
     const bool menu = reads.menu.load(game_data_root() / "other.ng2", reads.menuStart, reads.menuBytes);
+    reads.archives.start(reads.disc, [] {
+#ifdef __SWITCH__
+      svcSetThreadPriority(threadGetCurHandle(), 0x36);
+#endif
+    });
+    if (reads.trace) REXLOG_INFO("NG2 NX archive index={}", reads.archives.running.load());
     if (reads.trace) REXLOG_INFO("NG2 NX preload mission={} menu={}", sprite, menu);
   }
 
@@ -182,6 +192,7 @@ class Ng2Switch final : public rex::ReXApp {
   }
 
   void OnShutdown() override {
+    Ng2DrainFileReads();
     ng2::nx::missionReads().stop();
     ng2::video::DestroyHostDevice();
   }
