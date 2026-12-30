@@ -1,0 +1,28 @@
+--- a/app/thirdparty/plume/plume_deko3d_commands.cpp
++++ b/app/thirdparty/plume/plume_deko3d_commands.cpp
+@@ -3,6 +3,7 @@
+ // device). docs/deko3d-renderer.md section 4 maps each plume call to deko3d.
+ //
+ #include "plume_deko3d.h"
++#include "draw_words.h"
+ 
+ #include <switch.h>
+ 
+@@ -668,7 +669,16 @@
+             DkResHandle handles[32];
+             const uint32_t n = std::min<uint32_t>(uint32_t(bindings.size()), 32);
+             bool same = n == boundTexCount[st];
+-            for (uint32_t k = 0; k < n; k++) {
++            if (sharedWords && limit == ng2::nx::DrawWords::bytes) {
++                // The NG2 worker owns a compact CPU snapshot. Keep the
++                // original shader offsets and whole-prefix invalidation.
++                readEnd = 640;
++                for (uint32_t k = 0; k < n; k++) {
++                    const auto &b = bindings[k];
++                    handles[k] = ng2::nx::DrawWords::handle(words, b.textureWord, b.samplerWord);
++                    same = same && handles[k] == boundTex[st][k];
++                }
++            } else for (uint32_t k = 0; k < n; k++) {
+                 const Deko3DShaderUsage::TexBinding &b = bindings[k];
+                 uint32_t texture = 0, sampler = 0;
+                 if (b.textureWord + 4u <= limit) {

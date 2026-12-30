@@ -1,0 +1,18 @@
+diff --git a/sdk/include/rex/system/xfile.h b/sdk/include/rex/system/xfile.h
+--- a/sdk/include/rex/system/xfile.h
++++ b/sdk/include/rex/system/xfile.h
+@@ -114,3 +114,13 @@
+   bool is_synchronous() const { return is_synchronous_; }
+-
++  // ReXGlue async completion. Publish the IOSB before calling Complete.
++  void ResetCompletion() { async_event_->Reset(); }
++  void Complete(uint32_t apc_context, uint32_t bytes, X_STATUS status) {
++    XIOCompletion::IONotification notify;
++    notify.apc_context = apc_context;
++    notify.num_bytes = bytes;
++    notify.status = status;
++    NotifyIOCompletionPorts(notify);
++    async_event_->Set();
++  }
++
+   void SetFindPattern(const std::string_view pattern) {

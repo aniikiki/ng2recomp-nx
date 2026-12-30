@@ -16,7 +16,7 @@ set(REXGLUE_SWITCH_NO_NVK ON CACHE BOOL "" FORCE)
 add_subdirectory("${SDK}" sdk EXCLUDE_FROM_ALL)
 add_subdirectory("${LAZARUS}/app/thirdparty/uam" uam EXCLUDE_FROM_ALL)
 add_library(ng2_deko STATIC "${PLUME}/plume_deko3d.cpp" "${PLUME}/plume_deko3d_commands.cpp")
-target_include_directories(ng2_deko PUBLIC "${PLUME}")
+target_include_directories(ng2_deko PUBLIC "${PLUME}" PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_definitions(ng2_deko PUBLIC PLUME_PLATFORM_SWITCH=1)
 target_link_libraries(ng2_deko PRIVATE uamlib deko3d nx)
 

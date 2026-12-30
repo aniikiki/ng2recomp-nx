@@ -5,6 +5,12 @@ root=$PWD/out/nx
 mkdir -p "$root/switch"
 exec 8>"$root/switch/package.lock"
 flock -x 8
+# An incremental build may use a checkout prepared before the compact
+# descriptor layout. Keep the deko3d consumer in sync with the draw worker.
+plume_commands="$root/ref/Lazarus/app/thirdparty/plume/plume_deko3d_commands.cpp"
+if ! grep -qF 'ng2::nx::DrawWords::handle(' "$plume_commands"; then
+    git -C "$root/ref/Lazarus" apply "$PWD/packaging/switch/draw_words.patch"
+fi
 unset NG2_NX_PENDING_VERSION
 if (($# == 0)); then set -- ng2-startup; fi
 for target in "$@"; do

@@ -1,0 +1,44 @@
+diff --git a/sdk/src/core/guest_memory_switch.cpp b/sdk/src/core/guest_memory_switch.cpp
+--- a/sdk/src/core/guest_memory_switch.cpp
++++ b/sdk/src/core/guest_memory_switch.cpp
+@@ -851,4 +851,29 @@
+ }
+ 
++/* Optional validation on the frame handoff thread. Never wait for a mapping
++ * operation. Keep the view and shadow alive until this small copy completes.
++ * The caller discards the whole scratch buffer on any failure. */
++bool RexGmTryCopyPages(uint8_t* dst, const uint8_t* src, size_t size) {
++    const auto address = reinterpret_cast<uintptr_t>(src);
++    if (!dst || !size || size > 4 * kPageSize || (address | size) % kPageSize) return false;
++    State& s = S();
++    std::unique_lock<std::mutex> lock(s.mutex, std::try_to_lock);
++    if (!lock || !s.base) return false;
++    const auto window = reinterpret_cast<uintptr_t>(s.base);
++    if (address < window || size > s.size || address - window > s.size - size) return false;
++    const View* v = ViewFor(s, address);
++    if (!v) return false;
++    const size_t delta = address - reinterpret_cast<uintptr_t>(v->base);
++    if (size > v->length - delta) return false;
++    const size_t offset = v->offset + delta;
++    for (size_t n = 0; n < size; n += kPageSize) {
++        if (!(AccessOf(s, address - window + n) & REX_GM_READ)) return false;
++    }
++    Chunk* c = ChunkAt(s, offset);
++    if (!c || !c->shadow || size > c->length - (offset - c->offset)) return false;
++    memcpy(dst, static_cast<const uint8_t*>(c->shadow) + (offset - c->offset), size);
++    return true;
++}
++
+ void* RexGmShadowFor(uint64_t window_address) {
+     State& s = S();
+diff --git a/sdk/src/core/guest_memory_switch.h b/sdk/src/core/guest_memory_switch.h
+--- a/sdk/src/core/guest_memory_switch.h
++++ b/sdk/src/core/guest_memory_switch.h
+@@ -171,4 +171,7 @@
+ void* RexGmShadowFor(uint64_t window_address);
+ 
++/* Non-blocking, whole pages only. Copy at most 16 KiB under the mapping lock. */
++bool RexGmTryCopyPages(uint8_t* dst, const uint8_t* src, size_t size);
++
+ /* Bytes of backing committed right now. For diagnostics. */
+ size_t RexGmCommittedBytes(void);
