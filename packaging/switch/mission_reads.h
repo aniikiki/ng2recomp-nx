@@ -1,4 +1,5 @@
 #pragma once
+#include "archive_reads.h"
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -69,6 +70,7 @@ struct MissionReads {
     }
   };
   Range sprite, menu;
+  ArchiveReads archives;
   bool trace = false;
 
   // The first playable seconds of TU3 chapter 1 issue these exact reads.
@@ -134,6 +136,7 @@ struct MissionReads {
     return std::unique_ptr<uint8_t[]>(published[i].exchange(nullptr, std::memory_order_acquire));
   }
   void stop() {
+    archives.stop();
     cancelChapter();
     if (reader.joinable()) reader.join();
     for (auto& p : published) delete[] p.exchange(nullptr);

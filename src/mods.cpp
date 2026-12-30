@@ -28,6 +28,9 @@
 //   load_img.bin's table once that is loaded (sub_8366C178).
 
 #include "mods.h"
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+#include "packaging/switch/mission_reads.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -429,6 +432,20 @@ using ng2::mods::g;
 // The loader's request for a file (sub_823D61D8): r3 the file id, r10 its
 // load-loose byte, just before it is tested. ng2_codegen.toml places it.
 void Ng2ModFileRequest(PPCRegister& r3, PPCRegister& r10) {
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  const auto fid = r3.u32 & 0xffffu;
+  // Character/item descriptors generally precede the model, effects
+  // and motion in the same archive. Only the exact VFS range can hit.
+  if (fid < ng2::nx::ArchiveReads::files && !r10.u8) {
+    size_t n = 0;
+    const auto* path = ng2::mods::GuestString(ng2::guest::Load32(0x83B01718 + 4 * fid), 256, &n);
+    if (path && n >= 4) {
+      const std::string_view ext(path + n - 4, 4);
+      if (ext == ".chr" || ext == ".itm")
+        ng2::nx::missionReads().archives.hint(fid, ext == ".chr" ? 3 : 1);
+    }
+  }
+#endif
   if (!g.active.load(std::memory_order_acquire)) return;
   const uint32_t id = r3.u32 & 0xFFFF;
   const bool modded = id < g.byId.size() && g.byId[id] >= 0;
@@ -462,6 +479,15 @@ void Ng2ModOpenPath(PPCRegister& r3) {
 // A file's size (sub_823D6428), r11 before its rounding to 2 KB, r31 the id:
 // at least the mod's file's.
 void Ng2ModFileSize(PPCRegister& r11, PPCRegister& r31) {
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  const auto fid = r31.u32 & 0xffffu;
+  if (fid < ng2::nx::ArchiveReads::files && r11.u32 >= ng2::nx::ArchiveReads::chunk) {
+    auto& reads = ng2::nx::missionReads();
+    const auto& range = reads.archives.index[fid];
+    if (!ng2::nx::MissionReads::candidate(range.offset, range.bytes))
+      reads.archives.hint(fid);
+  }
+#endif
   if (!g.active.load(std::memory_order_acquire)) return;
   const uint32_t id = r31.u32 & 0xFFFF;
   if (id >= g.byId.size() || g.byId[id] < 0) return;

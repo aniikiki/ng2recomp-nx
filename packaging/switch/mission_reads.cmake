@@ -8,11 +8,44 @@ set(check_read [=[  if (!(file_access_ & (FileAccess::kGenericRead | FileAccess:
     return X_STATUS_ACCESS_DENIED;
   }]=])
 set(cache_read [=[
-  if (ng2::nx::MissionReads::candidate(byte_offset, buffer.size()) && file_handle_ && entry() &&
+  if ((ng2::nx::MissionReads::candidate(byte_offset, buffer.size()) ||
+       ng2::nx::ArchiveReads::eligible(buffer.size())) && file_handle_ && entry() &&
       !(file_access_ & (FileAccess::kGenericWrite | FileAccess::kFileWriteData |
                         FileAccess::kFileAppendData | FileAccess::kGenericAll))) {
     auto& ranges = ng2::nx::missionReads();
     const auto& path = static_cast<HostPathEntry*>(entry())->host_path();
+    if (ng2::nx::ArchiveReads::eligible(buffer.size()) && ranges.archives.running) {
+      unsigned prefix = 0;
+      if (auto request = ranges.archives.take(ng2::nx::MissionReads::Range::normalized(path),
+                                               byte_offset, buffer.size(), prefix)) {
+#ifdef __SWITCH__
+        if (entry()->is_read_only()) {
+          std::memcpy(buffer.data(), request->data.get(), prefix);
+          size_t tail = 0;
+          if (prefix == buffer.size() ||
+              (file_handle_->Read(byte_offset + prefix, buffer.data() + prefix,
+                                  buffer.size() - prefix, &tail) && tail + prefix == buffer.size())) {
+            *out_bytes_read = buffer.size();
+            if (ranges.trace) REXLOG_INFO("NG2 NX archive hit offset={} bytes={} ready={}",
+                                          byte_offset, buffer.size(), prefix);
+            return X_STATUS_SUCCESS;
+          }
+        }
+#else
+        // On the writable hosted mount compare every published byte
+        // with an independent file read. Never substitute mismatched data.
+        if (file_handle_->Read(byte_offset, buffer.data(), buffer.size(), out_bytes_read)) {
+          if (*out_bytes_read < prefix || std::memcmp(buffer.data(), request->data.get(), prefix)) {
+            REXLOG_ERROR("NG2 NX archive mismatch offset={} bytes={}", byte_offset, prefix);
+          } else if (ranges.trace) {
+            REXLOG_INFO("NG2 NX archive verified offset={} bytes={} ready={}", byte_offset, buffer.size(), prefix);
+          }
+          return X_STATUS_SUCCESS;
+        }
+        return X_STATUS_END_OF_FILE;
+#endif
+      }
+    }
     auto chapter = ranges.takeChapter(path, byte_offset, buffer.size());
     if (const auto* src = chapter ? chapter.get() : ranges.lookup(path, byte_offset, buffer.size())) {
 #ifdef __SWITCH__

@@ -6,6 +6,54 @@
 using ng2::nx::MissionReads;
 namespace fs = std::filesystem;
 
+static void testArchive(const fs::path& disc) {
+  using ng2::nx::ArchiveReads;
+  ArchiveReads reads;
+  assert(!reads.build(disc, std::vector<uint8_t>(3, 0xff)));
+  reads.start(disc);
+  assert(reads.running && reads.index[844].next == 842);
+  // TU3's model, effects and motion follow the character descriptor.
+  // Hints for the same resources cannot enqueue duplicate reads.
+  for (unsigned i = 0; i < 100 && !reads.issued; ++i) {
+    reads.hint(844, 3);
+    std::this_thread::yield();
+  }
+  reads.hint(844, 3);
+  assert(reads.issued == 3);
+  auto path = disc / "char.ng2";
+  for (unsigned id : {842u, 4969u, 843u}) {
+    auto r = reads.index[id];
+    assert(reads.paths[r.archive] == path);
+    unsigned prefix = 0;
+    assert(!reads.take(disc / "cmn.ng2", r.offset, r.bytes, prefix));
+    assert(!reads.take(path, r.offset+1, r.bytes, prefix));
+    assert(!reads.take(path, r.offset, r.bytes-1, prefix));
+    for (unsigned waited = 0; waited < 5000; ++waited) {
+      bool ready = false;
+      {
+        std::lock_guard lock(reads.mutex);
+        for (auto& q : reads.queue)
+          if (q && q->region.offset == r.offset && q->ready == r.bytes) ready = true;
+      }
+      if (ready) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    auto value = reads.take(path, r.offset, r.bytes, prefix);
+    MissionReads::Range ref;
+    assert(value && prefix == r.bytes && ref.load(path, r.offset, r.bytes));
+    assert(!std::memcmp(ref.bytes.get(), value->data.get(), r.bytes));
+    assert(!reads.take(path, r.offset, r.bytes, prefix));
+  }
+  assert(!reads.used && reads.hits == 3);
+  reads.hint(844, 3);
+  reads.clear();
+  assert(!reads.used);
+  reads.hint(ArchiveReads::files);
+  reads.stop();
+  assert(!reads.running);
+  std::puts("Archive index, descriptor group, duplicate hints and cancellation passed");
+}
+
 int main(int argc, char** argv) {
   MissionReads cache;
   const auto temp = fs::temp_directory_path() / ("ng2-reads-" + std::to_string(
@@ -60,6 +108,7 @@ int main(int argc, char** argv) {
     assert(!absent.takeChapter(temp / r.name, r.start, r.bytes));
   if (argc == 2) {
     cache.disc = fs::absolute(argv[1]);
+    testArchive(cache.disc);
     auto first = cache.chapter.front();
     assert(!cache.takeChapter(cache.disc / first.name, first.start, first.bytes));
     cache.beginChapter();

@@ -1,0 +1,13 @@
+get_target_property(runtime_root rexruntime SOURCE_DIR)
+get_filename_component(io_src "${runtime_root}/../kernel/xboxkrnl/xboxkrnl_io.cpp" ABSOLUTE)
+get_filename_component(io_dir "${io_src}" DIRECTORY)
+set(io_pc "${NG2}/thirdparty/rexglue-sdk/src/kernel/xboxkrnl/xboxkrnl_io.cpp")
+set(io_script "${CMAKE_CURRENT_LIST_DIR}/async_reads.py")
+set(io_out "${CMAKE_CURRENT_BINARY_DIR}/ng2_async_io.cpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${io_src}" "${io_pc}" "${io_script}")
+execute_process(COMMAND python3 -B "${io_script}" "${io_src}" "${io_pc}" "${io_out}.in"
+                COMMAND_ERROR_IS_FATAL ANY)
+configure_file("${io_out}.in" "${io_out}" COPYONLY)
+set_source_files_properties("${io_src}" TARGET_DIRECTORY rexruntime PROPERTIES HEADER_FILE_ONLY TRUE)
+set_source_files_properties("${io_out}" TARGET_DIRECTORY rexruntime PROPERTIES INCLUDE_DIRECTORIES "${io_dir}")
+target_sources(rexruntime PRIVATE "${io_out}")
