@@ -13,6 +13,7 @@
 #include <cstring>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
@@ -77,6 +78,9 @@ struct SubFrameSnapshot {
   uint64_t ring1Count = 0;
   uint32_t ring0Addr = 0;
   uint32_t ring1Addr = 0;
+  uint32_t effectViewsIndex = ~0u;
+  uint8_t effectViews[kEffectViewsSize] = {};
+  std::vector<uint8_t> effectPointers;  // what their lists hold
 };
 
 std::atomic<bool> g_vblank120Active{false};
@@ -317,6 +321,22 @@ int64_t PredictPassPresentNs(int64_t nowNs, const ng2::video::VfrPresentTelemetr
   return s.slotNs;
 }
 
+// The lists of the effects' views in a buffer, each of pointers to records: f(first, bytes).
+template <typename F>
+void ForEachEffectList(uint32_t index, F&& f) {
+  constexpr uint32_t kViews = 4, kViewSize = kEffectViewsSize / kViews, kLists = 6;
+  for (uint32_t v = 0; v < kViews; v++) {
+    for (uint32_t l = 0; l < kLists; l++) {
+      // (first, how many fit, end, how many were added)
+      uint32_t list = kEffectViews + index * kEffectViewsStride + v * kViewSize + 16 * (l + 1);
+      uint32_t first = ng2::guest::Load32(list), fit = ng2::guest::Load32(list + 4), end = ng2::guest::Load32(list + 8);
+      if (first && end > first && (end - first) / 4 <= fit) {
+        f(first, end - first);
+      }
+    }
+  }
+}
+
 void CaptureSnapshot() {
   using ng2::guest::Load32;
   g_snapshot.postPasses = Load32(kPostPasses);
@@ -334,6 +354,17 @@ void CaptureSnapshot() {
   g_snapshot.ring1Addr = Load32(kRenderMgr + 1300);
   g_snapshot.ring0Count = g_snapshot.ring0Addr ? Load64(g_snapshot.ring0Addr) : 0;
   g_snapshot.ring1Count = g_snapshot.ring1Addr ? Load64(g_snapshot.ring1Addr) : 0;
+  g_snapshot.effectViewsIndex = Load32(kEffectViewsDrawn);
+  if (g_snapshot.effectViewsIndex < 2) {
+    std::memcpy(g_snapshot.effectViews,
+                ng2::guest::Virtual(kEffectViews + g_snapshot.effectViewsIndex * kEffectViewsStride),
+                kEffectViewsSize);
+    g_snapshot.effectPointers.clear();
+    ForEachEffectList(g_snapshot.effectViewsIndex, [](uint32_t first, uint32_t bytes) {
+      const uint8_t* p = ng2::guest::Virtual(first);
+      g_snapshot.effectPointers.insert(g_snapshot.effectPointers.end(), p, p + bytes);
+    });
+  }
 }
 
 void RestoreSnapshot() {
@@ -359,6 +390,21 @@ void RestoreSnapshot() {
   }
   if (g_snapshot.ring1Addr) {
     Store64(g_snapshot.ring1Addr, g_snapshot.ring1Count);
+  }
+  // The effects' views the render thread draws: the main loop's entries, to which each pass adds its own (Chapter 9's
+  // water surface), and which only the main loop clears, once a tick. Back to the main loop's alone, or a later pass
+  // drew the earlier ones' again: the water, translucent, darker every other frame (#246).
+  if (g_snapshot.effectViewsIndex < 2 && ng2::guest::Load32(kEffectViewsDrawn) == g_snapshot.effectViewsIndex) {
+    std::memcpy(ng2::guest::Virtual(kEffectViews + g_snapshot.effectViewsIndex * kEffectViewsStride),
+                g_snapshot.effectViews, kEffectViewsSize);
+    // Their contents too: a pass sorts the lists in place, its own entries among the main loop's.
+    size_t at = 0;
+    ForEachEffectList(g_snapshot.effectViewsIndex, [&at](uint32_t first, uint32_t bytes) {
+      if (at + bytes <= g_snapshot.effectPointers.size()) {
+        std::memcpy(ng2::guest::Virtual(first), g_snapshot.effectPointers.data() + at, bytes);
+      }
+      at += bytes;
+    });
   }
 }
 

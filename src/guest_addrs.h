@@ -29,6 +29,12 @@ constexpr uint32_t kRenderMgr = 0x859EEB64;
 constexpr uint32_t kRenderMgrSlotParity = kRenderMgr + 1316;
 constexpr uint32_t kSceneActive = kRenderMgr + 1324;  // 0x859EF090
 constexpr uint32_t kTileResetFlag = 0x859F0518;
+// The effects' views (a draw list each: a record buffer's cursor and count, then lists' ends and counts), four per
+// frame in two buffers: the main loop fills one while the render thread draws the other (its index at +0x4AC).
+constexpr uint32_t kEffectViews = 0x852B6080;
+constexpr uint32_t kEffectViewsStride = 0x254;
+constexpr uint32_t kEffectViewsSize = 4 * 0x8C;
+constexpr uint32_t kEffectViewsDrawn = kEffectViews + 0x4AC;
 }  // namespace render
 
 // Options screen and menu state (sub_823E59A0, used by recomp_settings).
