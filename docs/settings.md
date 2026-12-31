@@ -59,7 +59,7 @@ each defaults to the game's own behaviour.
   Controls brings everything back. A key or button given to an action leaves the one that had it.
   The sticks' clicks (L3, R3), which the game leaves unused, can be given to an action too. The
   sticks, the d-pad, START and BACK stay the controller's, and the menus keep A and B (Return
-  and Backspace on the keyboard). The game's own prompts show the buttons chosen.
+  and Escape on the keyboard). The game's own prompts show the buttons chosen.
 
 The game's own Options (camera, controller, sound, screen) are where they always were.
 

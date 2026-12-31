@@ -337,6 +337,18 @@ uint32_t MissionScreenState() {
   return Load32(kMissionScreen + 4 * (Load32(kMissionScreen + 16) & 3));
 }
 
+namespace ng2::extras {
+// A chapter card or a mission briefing waits for START or A to go on.
+bool CardWaits() {
+  return Load32(kChapterCardState) == 5 || MissionScreenState() == 3;
+}
+// One is up at all, coming or going too.
+bool CardUp() {
+  uint32_t mission = MissionScreenState();
+  return Load32(kChapterCardState) != 0 || (mission >= 1 && mission <= 5);
+}
+}  // namespace ng2::extras
+
 // The pad state, before the four pads are merged: r5 the first pad's words.
 void Ng2ExtrasPad(PPCRegister& r5) {
   bool press = false;
@@ -349,7 +361,7 @@ void Ng2ExtrasPad(PPCRegister& r5) {
       if (Load32(kChapterCardIntro) != 1) {
         Store32(kChapterCardState, 4);
       }
-    } else if (card == 5 || MissionScreenState() == 3) {
+    } else if (ng2::extras::CardWaits()) {
       press = true;
     }
   }

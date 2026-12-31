@@ -218,8 +218,9 @@ Set Chosen() {
   }
 }
 
-// The key a cell shows: in a menu, the menus' own for A, B and Y (Return,
-// Backspace, Delete: menu_mouse.cpp; Delete X in the Controls table) and no
+// The key a cell shows: in a menu, the menus' own for A and B (Return, Escape:
+// menu_mouse.cpp), Delete for Y on the title's menus (the load screen's
+// Delete; X in the Controls table), the bound key for the pause menu's Y, and no
 // mouse button (the mouse's are the menus' there); in play or on a ninja
 // scroll (picked up or viewed from the pause menu), the first key bound to
 // each action; in the in-game manual, play's keys for A, X and Y (#238).
@@ -239,10 +240,11 @@ std::string ShownKey(const char* bind) {
     return "Return";
   }
   if (name == "keybind_b") {
-    return "Backspace";
+    return "Escape";
   }
   // Delete is Y (the load screen's Delete), or X in the Controls table (its Clear).
-  if (name == (deleteClears ? "keybind_x" : "keybind_y")) {
+  const bool deleteKey = name == (deleteClears ? "keybind_x" : "keybind_y");
+  if (deleteKey && (deleteClears || !inStage)) {
     return "Delete";
   }
   std::string keys = rex::cvar::GetFlagByName(bind);
@@ -257,7 +259,8 @@ std::string ShownKey(const char* bind) {
     }
     at = comma + 1;
   }
-  return FirstKey(bind);
+  // (only mouse buttons bound: Delete still presses the pause menu's Y)
+  return deleteKey ? "Delete" : FirstKey(bind);
 }
 
 std::atomic<uint32_t> g_generation{0};

@@ -5,7 +5,8 @@
 // pad helpers run) the pointer is free and shown (controls.cpp), and its
 // buttons and wheel are the pad's: the left button A, the right B, the
 // wheel the d-pad's up and down, each click or step one press; the Delete
-// key is Y (the load screen's Delete). They're taken ahead of the keyboard
+// key is Y (the load screen's Delete), and Escape is B while a menu itself is
+// up (elsewhere it stays START: #248). They're taken ahead of the keyboard
 // driver (whose buttons are attacks), and pressed into every pad's words
 // just before the four pads are merged (extras.cpp's Ng2ExtrasPad), as a
 // pad's would be. In play the mouse is the keyboard driver's again.
@@ -28,6 +29,7 @@ namespace {
 constexpr uint32_t kA = 0x10, kB = 0x20, kX = 0x40, kY = 0x80, kUp = 0x1, kDown = 0x2, kLeft = 0x4, kRight = 0x8;  // the game's pad bits
 
 std::atomic<bool> g_menu{false};
+std::atomic<bool> g_escapeBack{false};  // a menu itself, not a cutscene or a loading screen: Escape goes back
 // Clicks not yet pressed: each one press of a frame, with a frame let go
 // before the next (holding the button doesn't repeat it).
 std::atomic<int> g_leftClicks{0}, g_rightClicks{0}, g_middleClicks{0};  // (middle: the Delete key)
@@ -89,6 +91,21 @@ class MenuMouse final : public rex::ui::WindowInputListener {
   // Delete: Y in a menu (the load screen's Delete), a key out of the way for
   // it.
   void OnKeyDown(rex::ui::KeyEvent& e) override {
+    // Escape: B in a menu, as the right button (#248). Its repeats are ours
+    // too until it's let go: the menu it closed gone, one would be START and
+    // open the inventory.
+    if (e.virtual_key() == rex::ui::VirtualKey::kEscape) {
+      if (!e.prev_state()) {
+        tookEscape_ = g_menu.load() && g_escapeBack.load();
+        if (tookEscape_ && g_rightClicks.load() < kMostQueued) {
+          g_rightClicks.fetch_add(1);
+        }
+      }
+      if (tookEscape_) {
+        e.set_handled(true);
+      }
+      return;
+    }
     if (g_menu.load() && e.virtual_key() == rex::ui::VirtualKey::kDelete && !e.prev_state()) {
       if (g_middleClicks.load() < kMostQueued) {
         g_middleClicks.fetch_add(1);
@@ -121,6 +138,8 @@ class MenuMouse final : public rex::ui::WindowInputListener {
   }
 
  private:
+  bool tookEscape_ = false;  // (UI thread)
+
   static void Track(rex::ui::MouseEvent& e) {
     g_x.store(e.x());
     g_y.store(e.y());
@@ -139,7 +158,8 @@ void AddListener(rex::ui::Window* window) {
   window->AddInputListener(&g_listener, kBelowKeyCapture);
 }
 
-void SetMenu(bool menu) {
+void SetMenu(bool menu, bool escapeBack) {
+  g_escapeBack.store(menu && escapeBack);
   if (!menu && g_menu.exchange(false)) {
     g_leftClicks.store(0), g_rightClicks.store(0), g_middleClicks.store(0), g_wheel.store(0);
     g_tookLeft.store(false), g_tookRight.store(false);

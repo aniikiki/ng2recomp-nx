@@ -223,8 +223,8 @@ a controller is.
 
 In the menus the mouse points and clicks: the left button confirms, the right one goes back, the
 wheel moves through a list (or cycles the slots on Load Game, the costumes and the New Game paths),
-and the arrows on screen can be clicked. Return and Backspace confirm and go back there too, and
-Delete deletes a save.
+and the arrows on screen can be clicked. Return confirms and Escape or Backspace goes
+back there too, and Delete deletes a save.
 
 | Key | Action | Key | Action |
 |---|---|---|---|

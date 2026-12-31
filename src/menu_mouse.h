@@ -14,8 +14,10 @@ namespace ng2::menu_mouse {
 
 // On the UI thread, once the window is up (controls.cpp).
 void AddListener(rex::ui::Window* window);
-// Each frame: whether a menu is up (controls.cpp, from aspect.cpp's buckets).
-void SetMenu(bool menu);
+// Each frame: whether a menu is up (controls.cpp, from aspect.cpp's buckets;
+// the title's screens, cutscenes and loading count too), and whether Escape
+// goes back in it (a menu itself; START's in the others: skip, proceed).
+void SetMenu(bool menu, bool escapeBack);
 // The game's frames, counted at each frame's start (controls.cpp): the
 // menus' signs are kept for a couple of them, not a time (a slow frame
 // doesn't end a menu).

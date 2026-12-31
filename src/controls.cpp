@@ -13,7 +13,7 @@
 //   Shift      LT (block)                 Q, middle mouse   RT
 //   R          LB                         V           RB
 //   Z / X      stick clicks               Tab         BACK
-//   Escape     START                      arrows      d-pad
+//   Escape     START (B in the menus)     arrows      d-pad
 //   Return, Backspace: A and B too (menus)
 //
 // Whichever of the keyboard and a pad was used last is the one in use (the
@@ -55,6 +55,10 @@
 #include "gpu/guest.h"
 #include "menu_mouse.h"
 #include "rebind.h"
+
+namespace ng2::extras {
+bool CardUp();  // extras.cpp
+}
 
 bool HudInPlay();  // extras.cpp
 
@@ -150,10 +154,15 @@ void Frame() {
   if (play) {
     ng2::menu_mouse::NoteStage(true);
   }
-  bool menu = !play || ng2::aspect::MenuShown() ||
-              ng2::menu_mouse::MenuInputLately();
+  bool menuItself = ng2::aspect::MenuShown() || ng2::menu_mouse::MenuInputLately();
+  bool menu = !play || menuItself;
   // (not under the SDK's own overlay, F3/F4: its clicks are its own)
-  ng2::menu_mouse::SetMenu(menu && !overlay);
+  // Escape goes back in a menu, but stays START on a chapter card or a briefing (drawn as menus, with
+  // nothing to go back to) and once play goes on while a closed menu is still drawn, fading (its pause
+  // count: rebind.cpp's InMenuForRemap).
+  constexpr uint32_t kGamePaused = 0x84C53A48;
+  bool closed = play && int32_t(ng2::guest::Load32(kGamePaused)) <= 0;
+  ng2::menu_mouse::SetMenu(menu && !overlay, menuItself && !closed && !ng2::extras::CardUp());
   // There the pointer shows once the mouse is used, and hides again when a
   // controller's button is pressed (the merged pad's presses, unless the
   // mouse's own).
