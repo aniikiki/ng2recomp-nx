@@ -88,6 +88,28 @@ address = 0x822F337C
 name = "Ng2ExtrasPad"
 registers = ["r5"]
 
+# Auto Skip Cutscenes: the two skip checks' button and seen byte (real-time
+# cutscenes, then movies).
+[[midasm_hook]]
+address = 0x83655D50
+name = "Ng2CutsceneSkipCheck"
+registers = ["r10"]
+
+[[midasm_hook]]
+address = 0x83655D78
+name = "Ng2CutsceneSkipCheck"
+registers = ["r10"]
+
+[[midasm_hook]]
+address = 0x8365E844
+name = "Ng2MovieSkipCheck"
+registers = ["r11"]
+
+[[midasm_hook]]
+address = 0x8365E858
+name = "Ng2MovieSkipCheck"
+registers = ["r11"]
+
 # Skip Death Screen: the death sequence's waits, and the GAME OVER caption.
 [[midasm_hook]]
 address = 0x82442EB4

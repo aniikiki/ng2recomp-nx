@@ -2,7 +2,7 @@
 //
 // The Gameplay page of RECOMP SETTINGS (recomp_settings.cpp).
 //
-// Skip Cutscenes: the game lets a cutscene be skipped (Start or A, mask 0x110
+// Allow Skipping Cutscenes: the game lets a cutscene be skipped (Start or A, mask 0x110
 // in the pad's newly pressed buttons) only once it has been seen. Both of
 // its checks read the event's id (u16 0x84C3F0B4) and a seen byte: movies
 // in the event-script command sub_8365E760 (0x84C3EC4F + id; skipping sets
@@ -14,6 +14,11 @@
 // with a skip argument: u16 0x84A69AD4), and put back the next frame: the
 // profile isn't changed. A script that can't be skipped at all (its skip
 // argument 0) still can't.
+//
+// Auto Skip Cutscenes: both checks are answered as if the button were pressed
+// and the cutscene seen (ng2_codegen.toml's hooks on them), so each is skipped
+// as soon as the game would let a press do it. No press reaches anything else,
+// and the seen bytes aren't touched.
 //
 // Skip Intro: the boot movie (NinjaVI.wmv, the first movie played) isn't
 // opened by the host movie player (src/movie), so it ends at once.
@@ -33,6 +38,8 @@
 REXCVAR_DEFINE_BOOL(skip_intro, false, "Gameplay", "Skip the opening movie at launch");
 REXCVAR_DEFINE_BOOL(skip_cutscenes, false, "Gameplay",
                     "Any cutscene can be skipped, seen or not");
+REXCVAR_DEFINE_BOOL(auto_skip_cutscenes, false, "Gameplay",
+                    "Cutscenes that can be skipped are, without a press");
 
 namespace {
 
@@ -43,6 +50,7 @@ constexpr uint32_t kEventId = 0x84C3F0B4;        // u16
 constexpr uint32_t kMovieSeen = 0x84C3EC4F;      // + id
 constexpr uint32_t kMovieSeenCount = kEventId - kMovieSeen;  // room before the id
 constexpr uint32_t kScriptSkip = 0x84A69AD4;     // u16: the running script's skip argument
+constexpr uint32_t kSkipState = 0x84A69AEA;      // u16: 1 while the running cutscene waits for a skip
 constexpr uint32_t kProfile = 0x84C559E0;        // -> profile
 constexpr uint32_t kCutsceneSeen = 104;          // profile + id
 constexpr uint32_t kCutsceneCount = 384;
@@ -107,6 +115,22 @@ bool InCutscene() {
 
 namespace ng2::rebind {
 void ApplyPad();  // rebind.cpp
+}
+
+// Auto Skip Cutscenes: the skip checks' values, the button masked from the pad
+// and then the seen byte: any but 0 passes.
+void Ng2CutsceneSkipCheck(PPCRegister& r10) {
+  // (only while it waits for a skip: at 2, one already asked for, a press
+  // would hold it back)
+  if (REXCVAR_GET(auto_skip_cutscenes) && Load16(kSkipState) == 1) {
+    r10.u64 = 1;
+  }
+}
+
+void Ng2MovieSkipCheck(PPCRegister& r11) {
+  if (REXCVAR_GET(auto_skip_cutscenes)) {
+    r11.u64 = 1;
+  }
 }
 
 // The input update, once a frame: the pads read, the scripts still to run.

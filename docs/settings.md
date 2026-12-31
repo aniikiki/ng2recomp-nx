@@ -41,7 +41,8 @@ each defaults to the game's own behaviour.
   always filtered); Show FPS; Button Prompts (Auto follows the device in use; Xbox, PlayStation,
   Nintendo, Keyboard); Mouse Sensitivity (0.25 to 8); Achievement Notifications; Menu Language
   (only with a mod that translates these settings; Auto follows the game's language)
-- **Extras**: Skip Intro; Skip Cutscenes (any, watched or not); Skip Death Screen (straight to the
+- **Extras**: Skip Intro; Allow Skipping Cutscenes (any, watched or
+  not); Auto Skip Cutscenes (by themselves); Skip Death Screen (straight to the
   game over menu); Auto Chapter Screen (chapter cards and mission briefings go on by themselves);
   More Blood (twice the blood sprays and stains)
 - **Gameplay**: Input Latency (Original, the default: each frame shown after the game's wait for the vblank,

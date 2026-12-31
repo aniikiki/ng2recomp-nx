@@ -183,7 +183,7 @@ constexpr Setting kSettings[] = {
     {u"Unlock Difficulties", {u"On", u"Off"}, 2, "cheat_unlock_difficulties", Kind::kOnOff},
     {u"Unlock Costumes", {u"On", u"Off"}, 2, "cheat_unlock_costumes", Kind::kOnOff},
     {u"Skip Intro", {u"On", u"Off"}, 2, "skip_intro", Kind::kOnOff},
-    {u"Skip Cutscenes", {u"On", u"Off"}, 2, "skip_cutscenes", Kind::kOnOff},
+    {u"Allow Skipping Cutscenes", {u"On", u"Off"}, 2, "skip_cutscenes", Kind::kOnOff},
     {u"Aspect Ratio", {u"16:9", u"16:10", u"21:9", u"32:9", u"4:3"}, 5, "aspect_ratio", Kind::kAspect},
     // The prompts follow the device in use (gpu/prompts.cpp).
     {u"Button Prompts", {u"Auto", u"Xbox", u"PlayStation", u"Nintendo", u"Keyboard"}, 5,
@@ -241,6 +241,7 @@ constexpr Setting kSettings[] = {
      {u"Default", u"45", u"55", u"60", u"65", u"70", u"75", u"80", u"85", u"90"},
      10, "fov", Kind::kFov},
     {u"Menu Language", {}, 1, "menu_language", Kind::kLanguage},
+    {u"Auto Skip Cutscenes", {u"On", u"Off"}, 2, "auto_skip_cutscenes", Kind::kOnOff},
 };
 // The window sizes for the chosen aspect ratio.
 const WindowSize* WindowSizes() {
@@ -386,7 +387,7 @@ constexpr Page kPages[] = {
      8},
     // The Audio Settings page (5, builder sub_836D54F8, which stores its
     // page number at +12; Restore Defaults at +0x1380).
-    {"extras", u"Extras", 5, 0x1460, {{Row(12), Row(13), Row(17), Row(18), Row(10), Row(35)}}, 6},
+    {"extras", u"Extras", 5, 0x1460, {{Row(12), Row(13), Row(46), Row(17), Row(18), Row(10), Row(35)}}, 7},
     // Shown on the Copyright Information page (6: what the category list
     // shows for its sixth category; builder sub_836D57B8), run as page 11
     // (the Options loop runs page 6 inline, 11 through sub_823E7C40); no
@@ -1871,6 +1872,7 @@ std::u16string_view NoteOf(std::string_view name) {
       {"cheat_all_skulls", u"All 30 crystal skulls count as found."},
       {"cheat_max_health_ninpo", u"Life and ninpo upgrades full from the start."},
       {"skip_cutscenes", u"Any cutscene can be skipped, even unseen ones."},
+      {"auto_skip_cutscenes", u"Cutscenes are skipped by themselves, even unseen ones."},
       {"skip_death_screen", u"Straight to the game over menu after dying."},
       {"auto_chapter_screen", u"Chapter cards and mission briefings go on by themselves."},
       {"hud_mode", u"Fade Out hides the HUD while you aren't fighting."},
