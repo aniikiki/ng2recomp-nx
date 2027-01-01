@@ -42,9 +42,15 @@ inline void changedDrawRegisters(const uint8_t* dev, const uint8_t* shadow, Emit
   check(0x29b0, 16);  // trace reads 2293, 2300, 2301
   check(0x29c0, 16);  // 2302 vertex control
   check(0x2a50, 16);  // 2380..2383 polygon offsets
-  check(0x2e20, 16);  // declaration pointer
+  // The declaration travels in PutDrawCopies. ApplyDrawCopies always
+  // replaces its address before reading any vertex elements.
   check(0x2e40, 16);  // scissor enable
 }
+
+// Omit the guest index and surface pointers at 0x3080. The ordinary
+// and inline draw packets carry their own resource snapshots. Preserve
+// every stride, the scissor crossing 0x3180 and both shader objects.
+inline constexpr unsigned drawInputs = 0x30c0;
 
 // One independent difference bit for each 64-byte guest register block.
 // Pairwise maxima reduce all four blocks before crossing into scalar code.

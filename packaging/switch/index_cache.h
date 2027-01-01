@@ -1,9 +1,12 @@
 #pragma once
 
+#include "asset_pages.h"
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
@@ -139,8 +142,9 @@ class IndexCache : public IndexPages<12> {
     uint16_t minimum = 0;
   };
 
+  template<class Qualify = std::nullptr_t>
   Result store(uint32_t slot, uint32_t address, const uint8_t* data, uint32_t size,
-               uint8_t* shadow, uint8_t* mapped, bool smallStrip = false) {
+               uint8_t* shadow, uint8_t* mapped, bool smallStrip = false, Qualify qualify = nullptr) {
     if (size < (smallStrip ? 64u : minBytes) || size > maxBytes || (size & 1) || slot >= 3) return {};
     auto& ways = directory_[(address * 0x9e3779b1u) >> 23];
     Entry* replace = nullptr;
@@ -149,11 +153,20 @@ class IndexCache : public IndexPages<12> {
       if (e.generation != page.generation || !e.size) {
         replace = &e;
       } else if (e.address == address && e.size == size) {
-        // No frame-based freshness guesses. Even a single changed byte
-        // invalidates a hit. The old entry can still be in use by the GPU.
-        if (!sameBytes(data, shadow + e.offset, size)) {
-          e.size = 0;
-          return {};
+        bool resident = false;
+        AssetPages::IndexProof next{};
+        if constexpr (!std::is_same_v<Qualify, std::nullptr_t>) {
+          if (size >= minBytes) resident = qualify(e.proof, next);
+        }
+        if (!resident) {
+          if (!sameBytes(data, shadow + e.offset, size)) {
+            // Even a single changed byte invalidates a hit. The old
+            // entry can still be in use by the GPU.
+            e.size = 0;
+            e.proof = {};
+            return {};
+          }
+          e.proof = next;
         }
         page.slots |= 1u << slot;
         return {e.offset, true, e.maximum, e.minimum};
@@ -167,7 +180,7 @@ class IndexCache : public IndexPages<12> {
     std::atomic_signal_fence(std::memory_order_seq_cst);
     uint16_t minimum;
     const auto maximum = convertStrip(mapped + offset, shadow + offset, size / 2, &minimum);
-    *replace = {address, size, offset, maximum, minimum, generation(offset)};
+    *replace = {address, size, offset, maximum, minimum, generation(offset), {}};
     return {offset, false, maximum, minimum};
   }
 
@@ -176,6 +189,7 @@ class IndexCache : public IndexPages<12> {
     uint32_t address, size, offset;
     uint16_t maximum, minimum;
     uint64_t generation;
+    AssetPages::IndexProof proof;
   };
   std::array<std::array<Entry, 4>, 512> directory_{};
 };

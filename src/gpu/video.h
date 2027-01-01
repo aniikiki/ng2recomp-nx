@@ -66,6 +66,8 @@ void OnTextureUnlock(uint32_t address);
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
 void OnTextureRelocated(uint32_t object);
 void OnVertexRelocated(uint32_t object, uint32_t allocation, uint32_t load);
+void OnIndexRelocated(uint32_t object, uint32_t load);
+void OnIndexWrite(uint32_t address);
 #endif
 void OnSwap(uint32_t device, uint32_t frontBuffer, bool keepAlive);
 // Whether a frame is presented before the D3D library's Swap (Input Latency Low, Lowest) or after it.

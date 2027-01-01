@@ -483,8 +483,8 @@ void BeginRecord(Rec type, uint32_t device, uint32_t fetchBlocks = ~0u) {
   // 3. Booleans, registers and shader objects (0x2780..0x3200, 42 blocks).
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
   if (draw) {
-    // Match Register(), the boolean bank, declaration, scissor switches,
-    // buffer pointers, stream strides, scissor rect and shader objects.
+    // Device state only. Draw resource pointers are overwritten with
+    // mirror addresses in Replay before RunDraw can observe them.
     static_assert(kBlock == 64);
     auto group = [&](uint32_t off) {
       auto mask = nx::changedRegisters(dev + off, w.shadow + off);
@@ -499,6 +499,10 @@ void BeginRecord(Rec type, uint32_t device, uint32_t fetchBlocks = ~0u) {
 #endif
     };
     nx::changedDrawRegisters(dev, w.shadow, storeBlock);
+    static_assert(kIndexBufferField + 4 <= nx::drawInputs &&
+                  kSurfaceFields + kSurfaceCount * 4 <= nx::drawInputs &&
+                  nx::drawInputs + 4 * kBlock == 0x31c0);
+    group(nx::drawInputs);
 #ifdef NG2_NX_SMOKE
     if (nx::CompareNative()) {
       // Check the actual consumers independently of the SIMD load extents.
@@ -510,11 +514,9 @@ void BeginRecord(Rec type, uint32_t device, uint32_t fetchBlocks = ~0u) {
       nx::Compared(inl ? "inline-state" : "draw-state", checks[inl],
                    same(0x2780, 32) && same(0x28cc, 21 * 4) && same(0x2934, 12 * 4) &&
                    same(0x2964 + 19 * 4, 4) && same(0x29b8, 3 * 4) && same(0x2a50, 4 * 4) &&
-                   same(kDeclarationField, 4) && same(11848, 4));
+                   same(11848, 4) && same(0x30e8, 96) && same(12668, 16) && same(0x318c, 8));
     }
 #endif
-    group(0x3080);
-    checkBlock(0x3180);
   } else
 #endif
   {
@@ -766,6 +768,13 @@ void PutDrawCopies(uint32_t device, bool indexed) {
         std::memcpy(w.ibShadow, header, kIndexBufferBytes);
       }
     }
+#ifdef NG2_NX_SMOKE
+    if (nx::CompareNative()) {
+      static thread_local uint64_t checks;
+      nx::Compared("index-snapshot", checks, bool(ibFlags & 1u) == bool(ib) &&
+                   (!ib || !std::memcmp(guest::Virtual(ib), w.ibShadow, kIndexBufferBytes)));
+    }
+#endif
     w.ibPresent = (ib != 0);
     w.ibValid = true;
     Put(ibFlags);
@@ -790,6 +799,13 @@ void PutDrawCopies(uint32_t device, bool indexed) {
   } else {
     w.declBytes = 0;
   }
+#ifdef NG2_NX_SMOKE
+  if (nx::CompareNative()) {
+    static thread_local uint64_t checks;
+    nx::Compared("declaration-snapshot", checks, bool(declFlags & 1u) == bool(declaration) &&
+                 w.declBytes == bytes && (!bytes || !std::memcmp(declPtr, w.declShadow, bytes)));
+  }
+#endif
   w.declValid = true;
   Put(declFlags);
   if (declFlags & 2u) {
@@ -939,9 +955,11 @@ uint32_t Stage(const uint8_t* data, uint32_t bytes) {
 }
 
 // A record replayed (the steps and the frame limit waiting for it may go).
-void MarkReplayed(uint64_t count = 1) {
+void MarkReplayed(uint64_t done) {
   auto& w = g_worker;
-  uint64_t done = w.done.fetch_add(count, std::memory_order_seq_cst) + count;
+  // Only DrawWorkerThread publishes this counter. Keep the total order
+  // with wakeAt and the second done check under the waiter's lock.
+  w.done.store(done, std::memory_order_seq_cst);
   if (done < w.wakeAt.load(std::memory_order_seq_cst)) {
     return;
   }
@@ -973,6 +991,13 @@ void ApplyDrawCopies(const uint8_t*& at, bool indexed) {
     } else {
       std::memset(m + kIndexBufferField, 0, 4);
     }
+#ifdef NG2_NX_SMOKE
+    if (nx::CompareNative()) {
+      static thread_local uint64_t checks;
+      nx::Compared("index-mirror", checks, guest::Load32(g_worker.mirror + kIndexBufferField) ==
+                   ((ibFlags & 1u) ? g_worker.mirror + kMirrorIndexBuffer : 0u));
+    }
+#endif
   }
   uint8_t declFlags = *at++;
   if (declFlags & 2u) {
@@ -990,6 +1015,13 @@ void ApplyDrawCopies(const uint8_t*& at, bool indexed) {
   } else {
     std::memset(m + kDeclarationField, 0, 4);
   }
+#ifdef NG2_NX_SMOKE
+  if (nx::CompareNative()) {
+    static thread_local uint64_t checks;
+    nx::Compared("declaration-mirror", checks, guest::Load32(g_worker.mirror + kDeclarationField) ==
+                 ((declFlags & 1u) ? g_worker.mirror + kMirrorDeclaration : 0u));
+  }
+#endif
 }
 
 void Replay(const uint8_t* p) {
@@ -1003,9 +1035,9 @@ void Replay(const uint8_t* p) {
   }
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
   if (h.type == Rec::kTextureChecks) {
-    uint64_t pass;
-    std::memcpy(&pass, p + sizeof(RecHeader), sizeof(pass));
-    nx::frameChecks.beginReplay(pass, g_logicFrameCount);
+    uint64_t args[2];
+    std::memcpy(args, p + sizeof(RecHeader), sizeof(args));
+    nx::frameChecks.beginReplay(args[0], g_logicFrameCount, args[1] != 0);
     return;
   }
 #endif
@@ -1241,6 +1273,7 @@ void DrawWorkerThread() {
   nx::replayBank = nx::NativeEnabled() ? &bank : nullptr;
 #endif
   RecordBuffer batch;
+  uint64_t through = w.done.load(std::memory_order_relaxed);
   for (;;) {
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
     int64_t waitedFrom = 0;
@@ -1281,21 +1314,22 @@ void DrawWorkerThread() {
       // inside Replay, so every pre-Swap record must be visible first.
       const bool draw = header.type == Rec::kDraw || header.type == Rec::kInline;
       if (!draw && completed) {
-        MarkReplayed(completed);
+        MarkReplayed(through);
         completed = 0;
       }
 #endif
       Replay(batch.data() + at);
+      ++through;
       at += header.bytes;
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
       ++completed;
-      if (completed == 16 || !draw || at == batch.size() ||
-          w.wakeAt.load(std::memory_order_relaxed) != ~uint64_t(0)) {
-        MarkReplayed(completed);
+      if (nx::publishDraws(through, completed, w.wakeAt.load(std::memory_order_relaxed),
+                           draw, at == batch.size())) {
+        MarkReplayed(through);
         completed = 0;
       }
 #else
-      MarkReplayed();
+      MarkReplayed(through);
 #endif
     }
     batch.clear();
@@ -1478,9 +1512,11 @@ void BeginTextureChecks() {
   if (!g_worker.producerActive) return;
   FlushInline();
   g_worker.recordStart = g_worker.localQueue.size();
-  nx::frameChecks.start(nx::checkIssuer);
+  const auto allow = nx::frameChecks.pressure.begin();
+  nx::frameChecks.start(nx::checkIssuer, allow);
   Put(RecHeader{Rec::kTextureChecks, 0});
   Put(nx::checkIssuer.pass);
+  Put(uint64_t(allow));
   SendRecord();
 }
 #endif
@@ -1527,6 +1563,7 @@ void OnSwap(uint32_t device, uint32_t frontBuffer, bool keepAlive) {
   if (!keepAlive) trace.Swap();
 #endif
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  const auto streamQueuedBytes = nx::checkIssuer.streamBytes;
   nx::checkIssuer = {};
 #endif
   const bool activeHighFps = ng2::high_fps::IsActive();
@@ -1586,11 +1623,15 @@ void OnSwap(uint32_t device, uint32_t frontBuffer, bool keepAlive) {
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
     if (nx::perfEnabled) {
       submitted = nx::CaptureSwap(SteadyNs(), true);
+      submitted.streamQueuedBytes = streamQueuedBytes;
+    }
+    if (nx::perfEnabled || (nx::NativeEnabled() && !keepAlive)) {
       const auto queued = g_worker.queued.load(std::memory_order_acquire);
       const auto done = g_worker.done.load(std::memory_order_acquire);
       pendingAtSwap = queued - std::min(queued, done) + g_worker.localCount;
-      Put(submitted);
+      if (!keepAlive) nx::frameChecks.pressure.submitted(pendingAtSwap);
     }
+    if (nx::perfEnabled) Put(submitted);
 #endif
     // Snapshot every Vertex Fetch Slot 94 range touched during this pass into
     // Rec::kSwap while still under producer lock, before the next sub-frame
@@ -1724,6 +1765,23 @@ void OnDraw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t 
   FlushInline();
   NoteBonePaletteFetch(device);
   BeginRecord(Rec::kDraw, device, fetchBlocks);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  auto& issuer = nx::checkIssuer;
+  if (indexed && issuer.streams) {
+    // The last fetch block is always synchronized by BeginRecord.
+    // Use the same snapshot as replay, once per run of materials.
+    uint64_t binding;
+    std::memcpy(&binding, g_worker.shadow + kWindowBegin + 95 * 8, sizeof(binding));
+    if (binding != issuer.lastBinding) {
+      issuer.lastBinding = binding;
+      const auto first = __builtin_bswap32(uint32_t(binding));
+      if ((first & 4095u) == uint32_t(xenos::FetchConstantType::kVertex)) {
+        const auto bytes = __builtin_bswap32(uint32_t(binding >> 32)) & 0x3fffffcu;
+        if (bytes >= (64u << 10)) nx::BindStream(first & 0x1ffffffcu, bytes);
+      }
+    }
+  }
+#endif
   PutSurfaces(device);
   Put(DrawArgs{primitive, startVertex, count, indexed ? 1u : 0u, startIndex});
   PutDrawCopies(device, indexed);

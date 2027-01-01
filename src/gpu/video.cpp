@@ -67,6 +67,8 @@ bool Base720p();  // base_resolution.cpp
 #include "packaging/switch/diagnostics.h"
 #include "packaging/switch/replay_trace.h"
 #include "packaging/switch/frame_checks.h"
+#include "packaging/switch/asset_pages.h"
+#include "packaging/switch/block_tiles.h"
 #include "packaging/switch/native.h"
 #include "packaging/switch/native_bank.h"
 #include "packaging/switch/frame_stats.h"
@@ -600,6 +602,8 @@ struct PipelineStats {
   uint32_t startMask = 0, resumeMask = 0;
   uint32_t prologueEarly = 0, prologueJoined = 0, prologueRestarts = 0, prologuePeak = 0;
   uint32_t plainSkins = 0, plainShadows = 0, plainMaterials = 0, plainIntact = 0;
+  uint32_t planarSkins = 0;
+  uint64_t planarInputs = 0;
   uint32_t badDirection = 0, badProjection = 0, badAttenuation = 0;
   uint32_t restCandidates = 0, restReady = 0, restLarge = 0, restLargeReady = 0;
   uint32_t fixedDepth = 0, fixedDepthCulled = 0;
@@ -640,6 +644,7 @@ struct PipelineStats {
   uint32_t materialDraws = 0, materialHits = 0;
   uint32_t particleTests = 0, particleGreater = 0, particleNoFog = 0;
   uint32_t rimTested = 0, rimCulled = 0, distortTested = 0, distortUsed = 0;
+  uint32_t distortGreater = 0, earlyPlain = 0;
   uint32_t discardQuads = 0, quadStable = 0, quadClipped = 0, pairedQuads = 0;
   uint32_t cutHits = 0, cutSaved = 0, cutDraws = 0;
   uint32_t rigidPacked = 0, rigidReused = 0;
@@ -684,6 +689,10 @@ struct PipelineStats {
   uint64_t assistHits = 0, assistBytes = 0, assistEligible = 0;
   uint32_t vertexReady = 0, vertexUsed = 0, vertexStale = 0, vertexPrepared = 0;
   uint64_t vertexChecked = 0, vertexSaved = 0;
+  uint64_t assetVertex = 0, assetTexture = 0, assetIndex = 0, assetVerify = 0, assetDirty = 0;
+  uint64_t streamEligible = 0, streamAssisted = 0, streamQueued = 0;
+  uint64_t blockUploadBytes = 0;
+  uint32_t blockLevels = 0;
   uint64_t hashBytes = 0, stableBlockBytes = 0, repeatStreamBytes = 0;
   uint32_t stableBlocks = 0, repeatStreams = 0;
   uint32_t samplerQueries = 0, samplerShared = 0;
@@ -712,14 +721,19 @@ struct PipelineStats {
   struct Activity {
     uint64_t attempt;
     nx::ReplaySpan span;
-    uint64_t vertex, indices, reused, texture, assisted;
+    uint64_t vertex, indices, reused, texture, assisted, streamEligible, streamAssisted;
+    uint32_t streamQueued;
+    uint64_t assetVertex, assetTexture, assetIndex;
   };
   std::array<Activity, 32> activity{};
 
   void report(uint64_t attempt) {
     if (!frames) first = attempt;
     activity[frames] = {attempt, nx::workerSwap.threaded ? nx::replaySpan : nx::ReplaySpan{},
-                        vertexChecked, indexProbed, indexReused, hashBytes, assistBytes};
+                        vertexChecked, indexProbed, indexReused, hashBytes, assistBytes,
+                        streamEligible, streamAssisted, nx::workerSwap.streamQueuedBytes,
+                        assetVertex, assetTexture, assetIndex};
+    streamQueued += nx::workerSwap.streamQueuedBytes;
     if (++frames < tails.size()) return;
     REXLOG_INFO("NG2 NX validation first={} last={} hash_bytes={} block_reuses={} "
                 "block_bytes={} stream_reuses={} stream_bytes={} first_upload={} update={} late={}",
@@ -728,6 +742,8 @@ struct PipelineStats {
     if (assistEligible)
       REXLOG_INFO("NG2 NX assist first={} last={} checks={} bytes={} eligible_bytes={}",
                   first, attempt, assistHits, assistBytes, assistEligible);
+    if (const auto bytes = nx::frameChecks.takeSkipped())
+      REXLOG_INFO("NG2 NX assist_expired through={} bytes={}", attempt, bytes);
     if (vertexPrepared || vertexUsed || vertexStale || vertexChecked || vertexSaved)
       REXLOG_INFO("NG2 NX streams first={} last={} prepared={} ready={} used={} stale={} checked={} saved={}",
                   first, attempt, vertexPrepared, vertexReady, vertexUsed, vertexStale, vertexChecked, vertexSaved);
@@ -768,6 +784,11 @@ struct PipelineStats {
     if (pyramidResumes || pyramidStarts)
       REXLOG_INFO("NG2 NX brightness first={} last={} resumes={} starts={} start_mask={} resume_mask={}",
                   first, attempt, pyramidResumes, pyramidStarts, startMask, resumeMask);
+    if (planarSkins)
+      REXLOG_INFO("NG2 NX planar first={} last={} draws={} inputs={}", first, attempt, planarSkins, planarInputs);
+    if (blockLevels)
+      REXLOG_INFO("NG2 NX block_upload first={} last={} levels={} bytes={}",
+                  first, attempt, blockLevels, blockUploadBytes);
     if (plainSkins || badDirection || badProjection || badAttenuation)
       REXLOG_INFO("NG2 NX lighting first={} last={} general={} shadow={} material={} intact={}"
                   " direction={} projection={} attenuation={}", first, attempt, plainSkins,
@@ -795,9 +816,10 @@ struct PipelineStats {
       REXLOG_INFO("NG2 NX debris first={} last={} stable={} outside={} paired={} cut_hits={} cut_draws={} saved_indices={}"
                   " cut_material={} narrowed={}",
                   first, attempt, quadStable, quadClipped, pairedQuads, cutHits, cutDraws, cutSaved, cutEarly, cutNarrow);
-    if (rimTested || distortTested)
-      REXLOG_INFO("NG2 NX footprint first={} last={} tested={} culled={} distortion={} masked={}",
-                  first, attempt, rimTested, rimCulled, distortTested, distortUsed);
+    if (rimTested || distortTested || earlyPlain)
+      REXLOG_INFO("NG2 NX footprint first={} last={} tested={} culled={} distortion={} masked={}"
+                  " greater={} early_plain={}",
+                  first, attempt, rimTested, rimCulled, distortTested, distortUsed, distortGreater, earlyPlain);
     if (discardQuads) REXLOG_INFO("NG2 NX fx discard first={} last={} quads={}", first, attempt, discardQuads);
     if (poseHits || staticDraws || staticVerts)
       REXLOG_INFO("NG2 NX rest first={} last={} poses={} draws={} culled={} baked_vertices={}",
@@ -922,6 +944,28 @@ struct PipelineStats {
         prev = row;
       }
       REXLOG_INFO("NG2 NX replay attempt_ns_bytes={}", batch);
+      if (assetVertex || assetTexture || assetIndex || assetVerify || assetDirty) {
+        batch.clear();
+        prev = {};
+        for (const auto& row : activity) {
+          fmt::format_to(std::back_inserter(batch), "{}{}/{}/{}/{}", batch.empty() ? "" : ",",
+                         row.attempt, row.assetVertex - prev.assetVertex, row.assetTexture - prev.assetTexture,
+                         row.assetIndex - prev.assetIndex);
+          prev = row;
+        }
+        REXLOG_INFO("NG2 NX assets verify_bytes={} dirty_bytes={} attempt_bytes={}", assetVerify, assetDirty, batch);
+      }
+      if (streamEligible || streamQueued) {
+        batch.clear();
+        prev = {};
+        for (const auto& row : activity) {
+          fmt::format_to(std::back_inserter(batch), "{}{}/{}/{}/{}", batch.empty() ? "" : ",",
+                         row.attempt, row.streamEligible - prev.streamEligible,
+                         row.streamAssisted - prev.streamAssisted, row.streamQueued);
+          prev = row;
+        }
+        REXLOG_INFO("NG2 NX stream_assist attempt_bytes={}", batch);
+      }
     }
     *this = {};
   }
@@ -1417,6 +1461,21 @@ uint64_t g_guestMemoryAddress = 0;
 // overwrite each other's uploads.
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
 SwitchShadow g_guestMemoryShadow;
+nx::AssetPages g_assetPages;
+
+nx::AssetPages::State AssetState(uint32_t load, uint32_t shape, uint32_t period,
+                                 const nx::AssetPages::Proof& proof, uint64_t content,
+                                 nx::AssetPages::Range main, nx::AssetPages::Range mip = {}) {
+  using State = nx::AssetPages::State;
+  if (!nx::StreamingTextures() || !nx::NativeEnabled()) return State::Untracked;
+  auto result = g_assetPages.check(guest::Virtual(0), load, shape, g_logicFrameCount, period, proof, main, mip, content);
+  if (nx::perfEnabled) {
+    if (result == State::Verify) g_pipelineStats.assetVerify += main.bytes + mip.bytes;
+    if (result == State::Dirty) g_pipelineStats.assetDirty += main.bytes + mip.bytes;
+  }
+  return result;
+}
+
 const uint8_t* ShadowRead(uint32_t address, uint32_t size) {
   return g_guestMemoryShadow.Read(address, size);
 }
@@ -1460,6 +1519,7 @@ bool ShadowMatches(uint32_t address, const uint8_t* data, uint32_t size) {
 struct GuestMemoryRange {
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
   nx::SteadyUse use;
+  nx::AssetPages::Proof asset;
   uint32_t preparedLoad = 0;
   uint64_t confirmedStamp = 0;
   uint64_t lateBaseline = 0;  // Previous complete, unaliased prologue upload of this exact range.
@@ -1821,7 +1881,8 @@ struct PipelineEntry {
   std::unique_ptr<RenderPipeline> base;
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
   std::unique_ptr<RenderPipeline> material, greater, exposure, largeFilter, zeroTail, zeroShadowTail, particles, stripNoFog;
-  std::unique_ptr<RenderPipeline> focusMirror;
+  std::unique_ptr<RenderPipeline> focusMirror, distortGreater;
+  bool earlyPlain = false;
   std::unique_ptr<RenderPipeline> unormParticle, unormBatch, pairedBatch, pairedRamp;
   std::unique_ptr<RenderPipeline> stripStream, stripPlainStream, stripLights;
   std::unique_ptr<RenderPipeline> rampQuad, rampBatch, rampStrip;
@@ -1837,6 +1898,7 @@ struct PipelineEntry {
   // path. Keep them out of the per-pipeline footprint for other materials.
   struct SkinPixels {
     LightPipelines shadow, shadowIntact, material, normalIntact;
+    std::unique_ptr<RenderPipeline> planar, planarIntact;
   };
   std::unique_ptr<SkinPixels> skinPixels;
   LightPipelines directional, directionalMaterials, shadows;
@@ -1894,8 +1956,8 @@ enum ParticleProgram : int {
   kRampColor, kRampTint, kRampBatchColor, kRampBatchTint,
   kRampStripFade, kRampStripTint, kRampStripLights, kParticleView, kPairedFade,
   kEarlyColor, kEarlyTint, kEarlyBatchColor, kEarlyBatchTint,
-  kEarlyStripFade, kEarlyStripTint, kEarlyModulate, kEarlyDistortion, kMaskedDistortion, kPairedTint,
-  kModulateBatch, kParticlePrograms
+  kEarlyStripFade, kEarlyStripTint, kEarlyModulate, kEarlyDistortion, kMaskedDistortion, kGreaterDistortion,
+  kPairedTint, kModulateBatch, kEarlyPlain, kParticlePrograms
 };
 std::array<std::unique_ptr<RenderShader>, kParticlePrograms> g_particles;
 std::array<std::unique_ptr<RenderShader>, nx::MaterialPixel::unormCount> g_unormPixels;
@@ -1918,6 +1980,7 @@ constexpr uint64_t kTextureRecheckFrames = 8;
 struct CachedTexture {
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
   nx::SteadyUse use;
+  nx::AssetPages::Proof asset;
   nx::TextureFootprint footprint;
   uint64_t key = 0;
 #endif
@@ -3254,6 +3317,7 @@ void WaitForFrame(uint32_t frame, bool noteWait = true) {
     if (!readbackOnly) g_queue->waitForCommandFence(g_commandFences[frame].get());
     const int64_t fenceWaitNs = std::max<int64_t>(0, SteadyNs() - fenceStart);
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+    if (!noteWait) nx::frameChecks.pressure.readback(fenceWaitNs);
     if (nx::perfEnabled) {
       g_frameStats.submitWaitNs += fenceStart - waitStart;
       g_frameStats.fenceNs += fenceWaitNs;
@@ -4988,6 +5052,65 @@ void SyncGuestMemory(uint32_t address, uint32_t size, bool always = false, bool 
   // Upload only the span between the first and last block that differ.
   uint32_t begin = 0, end = size;
   if (!first) {
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+    static_assert(kRangeRecheckFrames == nx::FrameChecks::streamInterval);
+    // Bind only TU3 pack allocations. Even a clean guest range cannot
+    // establish that a different stream hasn't replaced the GPU shadow.
+    if (primary && observed && stable && range.use.Ready() && !range.use.ReusedStorage() &&
+        !g_frameMemExport && !g_exportedGuestMemory && size >= nx::AssetPages::minBytes &&
+        !OverlapsLateCopy(address, size) && RangeHashValid(range, address, size, g_logicFrameCount)) {
+      const auto load = nx::TextureLoad();
+      const auto state = AssetState(load, size, kRangeRecheckFrames, range.asset, range.hash,
+                                    {address, size});
+      if (state == nx::AssetPages::State::Reuse && load == nx::TextureLoad()) {
+#ifdef NG2_NX_SMOKE
+        if (nx::CompareNative() || VerifyStaticReuse()) {
+          static uint64_t checks;
+          nx::Compared("resident-vertex", checks, ShadowMatches(address, source, size));
+        }
+#endif
+        if (nx::perfEnabled) {
+          g_pipelineStats.assetVertex += size;
+          g_pipelineStats.vertexChecked -= size;
+        }
+        return;
+      }
+      // Prove the match synchronously, after arming. A pre-existing
+      // handoff result might have been computed before a card was armed.
+      range.asset = {};
+      if (state == nx::AssetPages::State::Verify && (XXH3_64bits(source, size) | 1) == range.hash) {
+        range.asset = {load, g_logicFrameCount, {address, size}, {}, range.hash};
+        return;
+      }
+    } else {
+      range.asset = {};
+    }
+    // Only an existing static stream with a validated shadow can use
+    // a helper result. The final check in FinishGuestMemory stays live.
+    if (primary && observed && stable && nx::frameChecks.streamReplay() &&
+        range.use.Ready() && !range.use.ReusedStorage() &&
+        g_logicFrameCount - range.changedFrame > 60 && !g_frameMemExport && !g_exportedGuestMemory &&
+        nx::FrameChecks::streamRange(address, size) && !OverlapsLateCopy(address, size) &&
+        RangeHashValid(range, address, size, g_logicFrameCount) && nx::NativeEnabled()) {
+      const auto request = nx::FrameChecks::Texture::primary(address, size, range.hash, range.hashStamp);
+      const auto load = nx::TextureLoad();
+      const auto seq = g_textureUnlockSeq.load(std::memory_order_acquire);
+      if (nx::perfEnabled) g_pipelineStats.streamEligible += size;
+      const bool hit = nx::frameChecks.lookup(request, g_logicFrameCount, load, seq) &&
+                       nx::TextureLoad() == load && g_textureUnlockSeq.load(std::memory_order_acquire) == seq;
+#ifdef NG2_NX_SMOKE
+      if (hit && (nx::CompareNative() || VerifyStaticReuse())) {
+        static uint64_t checks;
+        nx::Compared("vertex-handoff", checks, ShadowMatches(address, source, size));
+      }
+#endif
+      if (hit || (XXH3_64bits(source, size) | 1) == range.hash) {
+        if (hit && nx::perfEnabled) g_pipelineStats.streamAssisted += size;
+        nx::frameChecks.remember(request, g_logicFrameCount, load);
+        return;
+      }
+    } else
+#endif
     // At the second binding, compare the actual shadow once. A digest
     // alone cannot qualify a stream for reuse by the other materials.
     if (
@@ -6209,6 +6332,34 @@ bool IsClearedShadow(const uint8_t* data, size_t bytes) {
 }
 #endif
 
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+// Only complete rows of block-compressed data can bypass the initial
+// clear. The entire final tile must fit in the original private snapshot.
+template<unsigned Bytes>
+bool UploadBlocks(const LevelLayout& level, std::span<const uint8_t> snapshot, uint8_t* dst) {
+  if (level.start >= snapshot.size()) return false;
+  const auto src = snapshot.subspan(level.start);
+  const auto width = (level.width + 3) / 4, height = (level.height + 3) / 4;
+  using Tiles = nx::BlockTiles<Bytes>;
+  if (!Tiles::copy(width, height, level.pitchBlocks, level.offsetX, level.offsetY,
+                   src.data(), src.size(), dst, TiledOffset2D)) return false;
+  const uint64_t bytes = uint64_t(width) * height * Bytes;
+  if (nx::perfEnabled) {
+    ++g_pipelineStats.blockLevels;
+    g_pipelineStats.blockUploadBytes += bytes;
+  }
+#ifdef NG2_NX_SMOKE
+  if (nx::CompareNative()) {
+    static thread_local uint64_t checks;
+    std::vector<uint8_t> ref(bytes);
+    CopyTiledRows<Bytes>(level, width, height, Tiles::logBytes, src.data(), src.size(), ref.data());
+    nx::Compared(Bytes == 8 ? "tile-8" : "tile-16", checks, !std::memcmp(ref.data(), dst, bytes));
+  }
+#endif
+  return true;
+}
+#endif
+
 // Uploads a guest texture and its mips: endian swap, untile.
 std::unique_ptr<HostTexture> CreateTexture(const xenos::xe_gpu_texture_fetch_t& fetch,
                                            const TextureFormatInfo& info,
@@ -6283,6 +6434,17 @@ std::unique_ptr<HostTexture> CreateTexture(const xenos::xe_gpu_texture_fetch_t& 
     uint64_t bytes = uint64_t((level.width + info.blockSize - 1) / info.blockSize) *
                      ((level.height + info.blockSize - 1) / info.blockSize) * info.bytesPerBlock;
     Upload upload = AllocateCopySource(bytes, 16);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+    if (fetch.tiled && info.blockSize == 4 && !blank && header.empty() && nx::NativeEnabled()) {
+      const auto plane = i ? mips : base;
+      if ((info.bytesPerBlock == 8 && UploadBlocks<8>(level, plane, upload.data)) ||
+          (info.bytesPerBlock == 16 && UploadBlocks<16>(level, plane, upload.data))) {
+        // BC levels cannot be a prompt atlas, a palette or a menu label.
+        uploads[i] = upload;
+        continue;
+      }
+    }
+#endif
     std::memset(upload.data, 0, bytes);
     if (blank) {
       // The level is fully populated by the clear above.
@@ -7324,10 +7486,20 @@ uint32_t LookUpTexture(const xenos::xe_gpu_texture_fetch_t& fetch, [[maybe_unuse
                            !g_frameMemExport && !g_exportedGuestMemory;
     const nx::FrameChecks::Texture request{key, cached.contentHash, base, uint32_t(guestSize),
                                            layout.mipAddress, uint32_t(layout.mipsSize)};
-    const bool eligible = unchanged && bc1Or3 && !oneD && !fetch.stacked && request.eligible() &&
-                          !OverlapsLateCopy(base, guestSize) &&
-                          (!layout.mipsSize || !OverlapsLateCopy(layout.mipAddress, layout.mipsSize));
-    const uint32_t load = eligible ? nx::TextureLoad() : 0;
+    const bool tracked = unchanged && bc1Or3 && !oneD && !fetch.stacked && request.textureRange() &&
+                         !OverlapsLateCopy(base, guestSize) &&
+                         (!layout.mipsSize || !OverlapsLateCopy(layout.mipAddress, layout.mipsSize));
+    const bool eligible = tracked && request.eligible();
+    const uint32_t load = tracked ? nx::TextureLoad() : 0;
+    using State = nx::AssetPages::State;
+    const auto asset = tracked ? AssetState(load, nx::AssetPages::blockShape(
+        uint32_t(fetch.format), fetch.size_2d.width, fetch.size_2d.height),
+        kTextureRecheckFrames, cached.asset, cached.contentHash,
+        {base, request.bytes}, {request.mip, request.mipBytes})
+        : State::Untracked;
+    const bool resident = asset == State::Reuse && nx::TextureLoad() == load &&
+                          g_textureUnlockSeq.load(std::memory_order_acquire) == unlockSeq;
+    if (!resident) cached.asset = {};
     auto read = [&] {
       if (eligible && nx::frameChecks.lookup(request, g_logicFrameCount, load, unlockSeq) &&
           g_textureUnlockSeq.load(std::memory_order_acquire) == unlockSeq && nx::TextureLoad() == load) {
@@ -7344,9 +7516,28 @@ uint32_t LookUpTexture(const xenos::xe_gpu_texture_fetch_t& fetch, [[maybe_unuse
         }
         return request.hash;
       }
+      if (eligible) nx::frameChecks.fallback(request, g_logicFrameCount);
       return TextureHash(data, guestSize, mipData, layout.mipsSize);
     };
-    if (singleLevel && unchanged) {
+    if (resident) {
+      hash = cached.contentHash;
+      if (nx::perfEnabled) {
+        g_pipelineStats.assetTexture += request.size();
+        g_pipelineStats.hashBytes -= request.size();
+      }
+#ifdef NG2_NX_SMOKE
+      if (nx::CompareNative() || VerifyStaticReuse()) {
+        static uint64_t checks;
+        nx::Compared("resident-texture", checks, TextureHash(data, guestSize, mipData, layout.mipsSize) == hash);
+      }
+#endif
+    } else if (asset == State::Verify) {
+      hash = TextureHash(data, guestSize, mipData, layout.mipsSize);
+      if (hash == cached.contentHash && nx::TextureLoad() == load &&
+          g_textureUnlockSeq.load(std::memory_order_acquire) == unlockSeq)
+        cached.asset = {load, g_logicFrameCount, {base, request.bytes},
+                        {request.mip, request.mipBytes}, hash};
+    } else if (singleLevel && unchanged) {
       bool reused;
       hash = g_textureChecks.check(g_logicFrameCount, unlockSeq,
           base, uint32_t(guestSize), reused, read);
@@ -7364,7 +7555,7 @@ uint32_t LookUpTexture(const xenos::xe_gpu_texture_fetch_t& fetch, [[maybe_unuse
     } else {
       hash = read();
     }
-    if (eligible) {
+    if (eligible && !cached.asset.load) {
       if (nx::perfEnabled) g_pipelineStats.assistEligible += request.size();
       if (hash == request.hash) nx::frameChecks.remember(request, g_logicFrameCount, load);
     }
@@ -7372,7 +7563,7 @@ uint32_t LookUpTexture(const xenos::xe_gpu_texture_fetch_t& fetch, [[maybe_unuse
     hash = TextureHash(data, guestSize, mipData, layout.mipsSize);
 #endif
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
-    if (nx::perfEnabled && singleLevel && !header && !promptTexture) {
+    if (nx::perfEnabled && !resident && singleLevel && !header && !promptTexture) {
       const auto id = unsigned(info.format == RenderFormat::BC3_UNORM);
       ++g_pipelineStats.blockHashes[id];
       g_pipelineStats.blockHashBytes[id] += guestSize;
@@ -8544,11 +8735,27 @@ RenderPipeline* SelectMaterial(const PipelineEntry& entry, const PipelineKey& ke
       // EQUAL and NOT_EQUAL. No resolution or mission assumptions.
       const bool masked = screen < g_postSource.size() && g_postSource[screen] == PostSource::Screen &&
                           sampler < g_screenSampler.size() && g_screenSampler[sampler];
+      // With unequal filters the screen lookup needs its original
+      // derivatives. Keep that lookup before the fixed GREATER test.
+      const bool fixed = !masked && use && entry.distortGreater;
       if (nx::perfEnabled) {
         ++g_pipelineStats.distortTested;
         g_pipelineStats.distortUsed += masked;
+        g_pipelineStats.distortGreater += fixed;
       }
-      return masked ? entry.greater.get() : entry.base.get();
+#ifdef NG2_NX_SMOKE
+      if (nx::CompareNative() && fixed) {
+        static uint64_t checks;
+        reg::RB_DEPTHCONTROL depth;
+        depth.value = key.depthControl;
+        nx::Compared("distort-greater", checks, shared.alphaFunc == 4 && key.alphaTest == 1 &&
+                     key.samples == 1 && !key.alphaToCoverage && depth.z_enable &&
+                     !depth.z_write_enable && !depth.stencil_enable &&
+                     key.depthFormat != uint32_t(RenderFormat::UNKNOWN));
+      }
+#endif
+      if (masked) return entry.greater.get();
+      return fixed ? entry.distortGreater.get() : entry.base.get();
     }
     // FogFlg changes without a pipeline key change. Decide from the
     // current draw's snapshot before the render thread takes ownership.
@@ -8557,6 +8764,7 @@ RenderPipeline* SelectMaterial(const PipelineEntry& entry, const PipelineKey& ke
       ++g_pipelineStats.particleTests;
       g_pipelineStats.particleGreater += use;
       g_pipelineStats.particleNoFog += strip;
+      g_pipelineStats.earlyPlain += strip && entry.earlyPlain;
       if (key.pixelShader == nx::AlphaGreater::modulation) {
         ++g_pipelineStats.modulationTests;
         g_pipelineStats.modulationGreater += use;
@@ -8569,6 +8777,14 @@ RenderPipeline* SelectMaterial(const PipelineEntry& entry, const PipelineKey& ke
                    key.alphaTest == 1 && key.samples == 1 && !key.alphaToCoverage &&
                    nx::AlphaGreater::supports(key.pixelShader) && use == (shared.alphaFunc == 4));
       if (entry.stripNoFog) {
+        if (strip && entry.earlyPlain) {
+          static uint64_t earlyChecks;
+          reg::RB_DEPTHCONTROL depth;
+          depth.value = key.depthControl;
+          nx::Compared("strip-early-plain", earlyChecks, key.depthFormat != uint32_t(RenderFormat::UNKNOWN) &&
+                       depth.z_enable && !depth.z_write_enable && !depth.stencil_enable &&
+                       !(shared.booleans[0] & 2u) && shared.alphaFunc == 4);
+        }
         static uint64_t checked[2]{};
         nx::Compared(strip ? "strip-fog-off" : "strip-fog-dynamic", checked[strip],
                      key.vertexShader == 0x192d3813b5783765ULL && key.pixelShader == 0x8c68b792aaddd9f8ULL &&
@@ -8786,6 +9002,9 @@ void PipelineWorker() {
       if (early && job.key.pixelShader == 0xc50a636d6a7246eaULL) {
         pipeline.greater = MakeOptionalPipeline(job.key, job.vertexShader, g_particles[kMaskedDistortion].get(),
                                                 false, 0);
+        if (pipeline.greater && g_particles[kGreaterDistortion])
+          pipeline.distortGreater = MakeOptionalPipeline(job.key, job.vertexShader,
+                                                         g_particles[kGreaterDistortion].get(), false, 0);
       } else if (nx::AlphaGreater::eligible(job.key.pixelShader, job.key.alphaTest,
                                      job.key.samples, job.key.alphaToCoverage)) {
         // These two fragment programs consume only fog opacity. The other
@@ -8855,9 +9074,22 @@ void PipelineWorker() {
             }
           }
         }
-        if (strip && pipeline.greater)
-          pipeline.stripNoFog = MakeOptionalPipeline(job.key, g_particles[kStripNoFogVertex].get(),
-                                                     g_particles[kStripNoFogPixel].get(), false, 0);
+        // Both the guest fetch and packed stream use the two-varying
+        // interface when fog is off. Early tests require read-only depth.
+        auto* plainPixel = g_particles[kStripNoFogPixel].get();
+        if (strip && pipeline.greater) {
+          auto plain = [&](RenderShader* pixel) {
+            return MakeOptionalPipeline(job.key, g_particles[kStripNoFogVertex].get(), pixel, false, 0);
+          };
+          if (early && g_particles[kEarlyPlain]) {
+            pipeline.stripNoFog = plain(g_particles[kEarlyPlain].get());
+            if (pipeline.stripNoFog) {
+              plainPixel = g_particles[kEarlyPlain].get();
+              pipeline.earlyPlain = true;
+            }
+          }
+          if (!pipeline.stripNoFog) pipeline.stripNoFog = plain(plainPixel);
+        }
         const bool litStrip = nx::AlphaGreater::litStrip(job.key.vertexShader, job.key.pixelShader);
         if (pipeline.greater && job.key.primitive == uint32_t(xenos::PrimitiveType::kTriangleStrip) &&
             (strip || litStrip || nx::AlphaGreater::stripTint(job.key.vertexShader, job.key.pixelShader))) {
@@ -8873,7 +9105,7 @@ void PipelineWorker() {
           }
           if (pipeline.stripNoFog)
             pipeline.stripPlainStream = MakeOptionalPipeline(job.key, g_particles[kStreamPlain].get(),
-                                                             g_particles[kStripNoFogPixel].get(), false, 20);
+                                                             plainPixel, false, 20);
         }
       } else {
         MakeMaterialPipeline(pipeline, job.key, job.vertexShader);
@@ -9001,6 +9233,14 @@ void PipelineWorker() {
               };
               if (shadow) pixels.shadow[j] = pair(false, shadow);
               if (intact && pixels.shadow[j]) pixels.shadowIntact[j] = pair(false, intact);
+              if (!j && pixels.shadow[0] && !profile.paired(job.key.pixelShader, false)) {
+                auto* plane = g_geometryVertices[i][nx::GeometryVertex::planarOffset].get();
+                if (plane) {
+                  pixels.planar = MakeOptionalPipeline(job.key, plane, shadow, false, profile.stride);
+                  if (pixels.planar && pixels.shadowIntact[0])
+                    pixels.planarIntact = MakeOptionalPipeline(job.key, plane, intact, false, profile.stride);
+                }
+              }
               // Full lighting: the detail material uses 16 GPRs, while
               // its optional UNORM replacement needs 19 on Maxwell.
               if (mapped && color && pipeline.geometryMaterials[j] && job.key.pixelShader != 0x3a55802bc9c3d94fULL &&
@@ -10668,14 +10908,38 @@ RenderPipeline* GetPipeline(const PipelineKey& key, RenderShader* vertexShader,
           if (nx::perfEnabled) ++g_pipelineStats.plainSkins;
           if (!use && p.shadow[variant] && UseShadowPixel(entry, key, shared, draw.pixel, draw.bank)) {
             if (nx::perfEnabled) ++g_pipelineStats.plainShadows;
+            // A zero Z direction makes the regular directional shader
+            // unsafe. The planar program only changes that product.
+            // Preserve all existing fragment and joint-deletion choices.
+            const auto projection = nx::ProjectionLight::profile(key.vertexShader);
+            const bool plane = !variant && !points && p.planar && !paired && !three &&
+                nx::DirectionalLight::eligible<true>(draw.registers, true, false, true) &&
+                projection.eligible(draw.registers, project);
+#ifdef NG2_NX_SMOKE
+            if (plane && nx::CompareNative()) {
+              static thread_local uint64_t checks;
+              uint32_t ref[79 * 4]{};
+              if (draw.uploaded) std::memcpy(ref, draw.uploaded, sizeof(ref));
+              nx::Compared("planar-skin", checks, draw.uploaded && entry.geometry->skinned &&
+                  entry.geometry->programs[nx::GeometryVertex::planarOffset].size &&
+                  projection.first == 29 && projection.scalar(ref, project) &&
+                  nx::DirectionalLight::scalar<true>(ref, true, false, true) &&
+                  !nx::DirectionalLight::scalar(ref, true, false, true));
+            }
+#endif
+            if (plane && nx::perfEnabled) {
+              ++g_pipelineStats.planarSkins;
+              g_pipelineStats.planarInputs += inputs;
+            }
             if (p.shadowIntact[variant] && UnormSource(shared, 0)) {
+              auto* intact = plane && p.planarIntact ? p.planarIntact.get() : p.shadowIntact[variant].get();
               if (nx::ShadowPixel::intact(draw.pixel.joints())) {
                 if (nx::perfEnabled) ++g_pipelineStats.plainIntact;
-                return p.shadowIntact[variant].get();
+                return intact;
               }
-              draw.ifUncut = p.shadowIntact[variant].get();
+              draw.ifUncut = intact;
             }
-            return p.shadow[variant].get();
+            return plane ? p.planar.get() : p.shadow[variant].get();
           }
           if (use && p.material[variant]) {
             using Path = PipelineEntry::ColorPath;
@@ -11707,7 +11971,8 @@ uint64_t ConvertedIndexBytes(uint32_t count, bool wide, bool quads) {
 // Only ordinary 16-bit index streams. The stored elements use the same
 // byte swap and draw offsets as the frame allocator. A busy or unavailable
 // cache always falls through to that allocator, without waiting for a fence.
-std::optional<RenderIndexBufferView> StaticIndexView(uint32_t address, const uint8_t* source,
+std::optional<RenderIndexBufferView> StaticIndexView(uint32_t buffer, uint32_t allocation, uint32_t first,
+                                                     const uint8_t* source,
                                                      uint32_t count, uint16_t& maximum, uint16_t& minimum, bool small) {
   using Cache = nx::IndexCache;
   auto& entry = g_staticIndices;
@@ -11726,16 +11991,43 @@ std::optional<RenderIndexBufferView> StaticIndexView(uint32_t address, const uin
   }
   if (!entry.mapped) return {};
   const auto size = count * 2;
-  const auto result = entry.cache.store(g_frame, address, source, size, entry.shadow.get(), entry.mapped, small);
+  const auto address = allocation + first * 2;
+  bool resident = false;
+  auto qualify = [&](const nx::AssetPages::IndexProof& proof, nx::AssetPages::IndexProof& next) {
+    using Pages = nx::AssetPages;
+    if ((allocation & (Pages::page - 1)) || g_frameMemExport || g_exportedGuestMemory ||
+        !nx::StreamingTextures() || guest::Load32(buffer) != Pages::indexType ||
+        uint64_t(allocation) + uint64_t(first) * 2 != address ||
+        OverlapsLateCopy(address, size)) return false;
+    const auto bytes = guest::Load32(buffer + 28);
+    const auto load = nx::TextureLoad();
+    const auto state = g_assetPages.checkIndices(guest::Virtual(0), load, {allocation, bytes},
+                                                {address, size}, g_logicFrameCount, proof);
+    if (state == Pages::State::Verify) {
+      next = {load, allocation, bytes, g_logicFrameCount};
+      if (nx::perfEnabled) g_pipelineStats.assetVerify += size;
+    } else if (state == Pages::State::Dirty && nx::perfEnabled) {
+      g_pipelineStats.assetDirty += size;
+    }
+    resident = state == Pages::State::Reuse && nx::TextureLoad() == load;
+    return resident;
+  };
+  const auto result = entry.cache.store(g_frame, address, source, size, entry.shadow.get(), entry.mapped,
+                                        small, qualify);
   maximum = result.maximum;
   minimum = result.minimum;
   if (nx::perfEnabled) {
     g_pipelineStats.indexProbed += size;
+    if (resident) g_pipelineStats.assetIndex += size;
     if (result.reused) g_pipelineStats.indexReused += size;
     else if (result.offset != Cache::miss) g_pipelineStats.indexAdded += size;
   }
   if (result.offset == Cache::miss) return {};
 #ifdef NG2_NX_SMOKE
+  if (resident && (nx::CompareNative() || VerifyStaticReuse())) {
+    static thread_local uint64_t checks;
+    nx::Compared("resident-index", checks, !std::memcmp(source, entry.shadow.get() + result.offset, size));
+  }
   if (nx::CompareNative()) {
     static thread_local uint64_t checks;
     static thread_local std::vector<uint16_t> original;
@@ -12964,7 +13256,7 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
       const bool small = geometry.indices && (nx::StaticBounds::rigid(key.vertexShader, key.pixelShader, shared.booleans[0]) ||
           (deferredPose && geometry.pixel.joints() && !nx::ShadowPixel::intact(geometry.pixel.joints())));
       if (count >= (small ? 32u : nx::IndexCache::minBytes / 2))
-        indexView = StaticIndexView(address + startIndex * indexSize, source, count,
+        indexView = StaticIndexView(indexBuffer, address, startIndex, source, count,
                                     geometry.maximum, geometry.minimum, small);
     }
 #endif
@@ -15177,6 +15469,9 @@ void Present(HostTexture* frontBuffer, bool isFirstPass, bool advanceLogicFrame,
           t_passPaceSleepNs += bypassTakenNs;
         }
       }
+#ifdef __SWITCH__
+      if (nx::perfEnabled && !keepAlive) nx::BeginPresentSample();
+#endif
       int64_t presentStart = SteadyNs();
       g_swapChainValid = g_swapChain->present(frameIndex, signals, 1);
       const int64_t presentEnd = SteadyNs();
@@ -16846,6 +17141,9 @@ void WriteResolveReadback(const ResolveReadbackItem& item, const uint8_t* data) 
   }
 #endif
   StoreResolvePixels(item, level, data, out, packed);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  nx::AssetPages::written(guest::Virtual(0), item.address + level.start, level.size);
+#endif
 #ifdef NG2_NX_SMOKE
   if (!reference.empty()) {
     static thread_local uint64_t checks;
@@ -17881,18 +18179,39 @@ void RunSwap(uint32_t device, uint32_t frontBuffer, bool isFirstPass, bool advan
 }  // namespace detail
 
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+void OnIndexWrite(uint32_t address) {
+  nx::AssetPages::written(guest::Virtual(0), PhysicalAddress(address), 1);
+}
+
+void OnIndexRelocated(uint32_t object, uint32_t load) {
+  if (!nx::NativeEnabled()) return;
+  const auto address = PhysicalAddress(guest::Load32(object + 24));
+  const auto bytes = guest::Load32(object + 28);
+  const auto shape = nx::AssetPages::indexShape(bytes);
+  if (load & 1u) g_assetPages.relocated(load, address, shape);
+  else g_assetPages.streamed(guest::Virtual(0), load, address, bytes, shape);
+}
+
 void OnVertexRelocated(uint32_t object, uint32_t allocation, uint32_t load) {
   const uint32_t raw = guest::Load32(object + 24);
   if ((raw & 3) != 3 || !nx::NativeEnabled()) return;
   const uint32_t size = guest::Load32(object + 28);
+  const auto address = PhysicalAddress(raw & ~3u);
+  const auto bytes = size & 0x03fffffcu;
+  const bool packed = (size & 0xfc000003u) == 0x10000002u;
+  if (!(load & 1u)) {
+    g_assetPages.streamed(guest::Virtual(0), load, address, bytes, packed ? bytes : 0);
+    return;
+  }
   std::lock_guard guard(g_loadMutex);
   if (nx::TextureLoad() != load) return;
+  if (packed) g_assetPages.relocated(load, address, bytes);
   if (g_vertexLoad != load) {
     g_vertexLoad = load;
     g_vertexPack = {};
     g_vertexHints.clear();
   }
-  g_vertexPack.add(object, allocation, PhysicalAddress(raw & ~3u), size, [](auto s) {
+  g_vertexPack.add(object, allocation, address, size, [](auto s) {
     if (g_vertexHints.size() < nx::VertexPack::capacity) g_vertexHints.push_back(s);
   });
 }
@@ -17928,6 +18247,16 @@ void OnTextureRelocated(uint32_t object) {
   // Save descriptor values only. A pack need not be in any chapter's
   // loading profile to benefit when the first HUD appears.
   const auto load = nx::TextureLoad();
+  const auto address = PhysicalAddress(uint32_t(fetch.base_address) << 12);
+  const auto shape = fetch.dimension == xenos::DataDimension::k2DOrStacked && !fetch.stacked
+      ? nx::AssetPages::blockShape(uint32_t(fetch.format), fetch.size_2d.width, fetch.size_2d.height) : 0;
+  if (!(load & 1u)) {
+    if (fetch.mip_address)
+      nx::AssetPages::written(guest::Virtual(0), PhysicalAddress(uint32_t(fetch.mip_address) << 12), 1);
+    g_assetPages.streamed(guest::Virtual(0), load, address, 1, shape);
+  } else if (shape) {
+    g_assetPages.relocated(load, address, shape);
+  }
   if ((load & 1u) && nx::NativeEnabled() && fetch.dimension == xenos::DataDimension::k2DOrStacked &&
       !fetch.stacked && nx::StreamBudget::candidate(uint32_t(fetch.format), fetch.size_2d.width+1,
                                                    fetch.size_2d.height+1)) {
@@ -17961,6 +18290,9 @@ void OnTextureUnlock(uint32_t address) {
   const uint32_t page = PhysicalAddress(address) >> 12;
   if (page < g_textureUnlockPage.size()) {
     g_textureUnlockPage[page].fetch_add(1, std::memory_order_release);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+    nx::AssetPages::written(guest::Virtual(0), page << 12, 1);
+#endif
     g_textureUnlockSeq.fetch_add(1, std::memory_order_release);
   }
 }
@@ -17984,9 +18316,13 @@ void BindCheck(uint32_t word) {
                    UnlockGeneration, NotifyChecks);
 }
 
+void BindStream(uint32_t address, uint32_t bytes) {
+  frameChecks.bindStream(checkIssuer, address, bytes, TextureLoad(), UnlockGeneration, NotifyChecks);
+}
+
 // No guest pointer outlives a page copy. Access is optional. If a mapping
 // is busy, the swap starts, or the bytes changed, replay reads them itself.
-bool HelpCheck() {
+static bool ServiceCheck(bool texturesOnly) {
   static std::array<uint8_t, FrameChecks::limit> scratch;
   return frameChecks.help([](const FrameChecks::Job& job, const auto& valid) {
     const auto& tex = job.hint.tex;
@@ -17994,26 +18330,44 @@ bool HelpCheck() {
     auto readHash = [&](uint32_t base, uint32_t bytes, uint64_t& hash) {
       const uint32_t size = bytes;
       uint32_t out = 0;
+      XXH3_state_t stream;
+      if (tex.stream) XXH3_64bits_reset(&stream);
       while (bytes) {
         if (!valid()) return false;
+        // A late texture can take the scratch buffer between stream
+        // blocks. Its own job never enters this branch. The partial
+        // digest is local and retains no pointer into the scratch area.
+        if (tex.stream && frameChecks.textureQueued()) {
+          ServiceCheck(true);
+          if (!valid()) return false;
+        }
         const auto n = std::min(bytes, 16384u);
+        // Backing is checked and copied in whole pages. A vertex fetch
+        // usually ends mid-page. Never include the padding in its hash.
+        const auto pages = (n + 4095u) & ~4095u;
 #ifdef __SWITCH__
-        if (!RexGmTryCopyPages(scratch.data() + out, guest::Physical(base), n)) return false;
+        if (!RexGmTryCopyPages(scratch.data() + out, guest::Physical(base), pages)) return false;
 #else
-        if (!CopyTexturePages(scratch.data() + out, base, n)) return false;
+        if (!CopyTexturePages(scratch.data() + out, base, pages)) return false;
 #endif
         bytes -= n;
-        out += n;
+        if (tex.stream) {
+          if (!valid()) return false;
+          XXH3_64bits_update(&stream, scratch.data(), n);
+        } else {
+          out += n;
+        }
         base += n;
       }
       if (!valid()) return false;
-      hash = XXH3_64bits(scratch.data(), size);
+      hash = tex.stream ? XXH3_64bits_digest(&stream) : XXH3_64bits(scratch.data(), size);
       return true;
     };
     return tex.matches(readHash) &&
            UnlockGeneration() == job.unlock && TextureLoad() == job.hint.load;
-  });
+  }, texturesOnly, perfEnabled);
 }
+bool HelpCheck() { return ServiceCheck(false); }
 }  // namespace ng2::nx
 #endif
 

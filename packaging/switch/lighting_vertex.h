@@ -107,7 +107,9 @@ struct DirectionalLight {
            vs != 0x776907c0bbff3a2cULL && vs != 0x9373e6b1b65c15fbULL;
   }
 
+  template<bool planar = false>
   static bool scalar(const uint32_t* regs, bool specular, bool instance, bool positive, bool three = false) {
+    if constexpr (planar) if (three || instance || !specular || !positive) return false;
     const auto normal = [](uint32_t x) {
       const auto e = (x >> 23) & 255;
       return e != 0 && e != 255;
@@ -123,21 +125,31 @@ struct DirectionalLight {
     for (int i = 71; i <= 78; ++i) {
       if (three && (i == 74 || i == 78)) continue;
       for (int j = 0; j < 3; ++j)
-        if (!normal(regs[i * 4 + j]) || (positive && i >= 75 && (regs[i * 4 + j] >> 31))) return false;
+        if (planar && i == 74 && j == 2) {
+          if (regs[i * 4 + j] & 0x7f800000u) return false;
+        } else if (!normal(regs[i * 4 + j]) || (positive && i >= 75 && (regs[i * 4 + j] >> 31))) return false;
       if (i < 75 && (regs[i * 4 + 3] & 0x7f800000u)) return false;
     }
     return true;
   }
 
+  template<bool planar = false>
   static bool eligible(const uint32_t* regs, bool specular, bool instance, bool positive, bool three = false) {
 #if defined(__aarch64__) && defined(__ARM_NEON)
+    if constexpr (planar) if (three || instance || !specular || !positive) return false;
     if (!regs || (instance && (regs[32 * 4 + 3] & 0x7f800000u) == 0x7f800000u)) return false;
     // Shift out the sign, then check min-normal <= abs(v) < infinity.
     const auto normal = [](uint32x4_t v) {
       const auto biased = vsubq_u32(vshlq_n_u32(v, 1), vdupq_n_u32(0x01000000u));
       return vcltq_u32(biased, vdupq_n_u32(0xfe000000u));
     };
-    const auto directions = vld4q_u32(regs + 71 * 4);
+    auto directions = vld4q_u32(regs + 71 * 4);
+    if constexpr (planar) {
+      // The dedicated shader retains the two additions, substituting
+      // +0 only for the product with c74.z. All other lanes still matter.
+      if (vgetq_lane_u32(directions.val[2], 3) & 0x7f800000u) return false;
+      directions.val[2] = vsetq_lane_u32(0x3f800000u, directions.val[2], 3);
+    }
     const auto colors = vld4q_u32(regs + 75 * 4);
     auto valid = vcltq_u32(vshlq_n_u32(directions.val[3], 1), vdupq_n_u32(0x01000000u));
     for (int j = 0; j < 3; ++j) {
@@ -155,7 +167,7 @@ struct DirectionalLight {
     // The specular exponent in lane 3 was checked separately above.
     return vminvq_u32(three ? vsetq_lane_u32(~0u, valid, 3) : valid) != 0;
 #else
-    return scalar(regs, specular, instance, positive, three);
+    return scalar<planar>(regs, specular, instance, positive, three);
 #endif
   }
 };
@@ -781,7 +793,8 @@ struct GeometryVertex {
   static constexpr uint32_t nativeOffset(uint32_t slot) {
     return slot + 16 * pairedOffset;
   }
-  static constexpr uint32_t variants = rigidOffset + 25 * pairedOffset;
+  static constexpr uint32_t planarOffset = rigidOffset + 25 * pairedOffset;
+  static constexpr uint32_t variants = planarOffset + pairedOffset;
   LightingVertex::Program programs[variants];
   bool skinned = false;
   uint8_t pairedMask = 0;

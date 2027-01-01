@@ -214,10 +214,157 @@ static void replay(bool cancel,unsigned mode) {
     assert(!q.lookup(t,11,1,gen));
   }
 }
+static void missedTextures() {
+  auto data=std::make_unique<Checks>();
+  auto& q=*data;
+  Checks::Producer p;
+  const auto a=sample(1), b=sample(2);
+  unsigned calls=0;
+  auto accept=[&](const auto&,auto valid){++calls;return valid();};
+  auto signal=[]{};
+  for(unsigned pass=1;pass<=33;++pass) {
+    q.start(p);
+    const auto logic=pass+100;
+    q.beginReplay(p.pass,logic);
+    if(pass>1 && pass%8==1) {
+      assert(q.bind(p,a.base,4,[]{return 7;},signal));
+      assert(q.bind(p,b.base,4,[]{return 7;},signal));
+      assert(!q.lookup(a,logic,4,7));
+      const bool missed=pass==9 || pass==25;
+      if(missed)q.fallback(a,logic);
+      if(pass==17)q.fallback(a,logic-1);
+      if(pass==33){auto alias=a;++alias.key;q.fallback(alias,logic);}
+      const unsigned before=calls;
+      assert(q.help(accept,true,pass!=25));
+      assert(q.help(accept,true,true));
+      assert(!q.help(accept));
+      assert(calls-before==2-unsigned(missed));
+      assert(q.lookup(a,logic,4,7)==!missed);
+      assert(q.lookup(b,logic,4,7));
+      assert(q.takeSkipped()==(pass==9?a.size():0));
+      assert(!q.takeSkipped());
+    }
+    if(pass%8==1) {q.remember(a,logic,4);q.remember(b,logic,4);}
+    q.endReplay();
+  }
+}
+static void pressure() {
+  ng2::nx::ReplayPressure history;
+  using C = ng2::nx::FrameChecks;
+  assert(!history.begin());
+  for (unsigned i=0; i<C::streamInterval; ++i) {
+    history.submitted(96);
+    assert(!history.begin());
+  }
+  history.submitted(97);
+  history.readback(250000);
+  assert(history.begin());
+  history.readback(250001);
+  for (unsigned i=0; i<C::streamInterval; ++i) {
+    history.submitted(500);
+    assert(!history.begin());
+  }
+  assert(history.begin());
+  for (unsigned i=0;i<C::streamInterval;++i) history.submitted(0);
+  assert(!history.begin());
+  auto owner=std::make_unique<C>();
+  auto& q=*owner;
+  C::Producer p;
+  auto s=T::primary(0x402000,676512,0x123455,42);
+  auto t=sample(1);
+  auto gen=[]{return 55;};
+  auto wake=[]{};
+  for (unsigned f=1;f<=9;f++) {
+    q.start(p,f!=9);
+    q.beginReplay(p.pass,100+f,f!=9);
+    assert(q.streamReplay()==(f!=9));
+    if (f==1) q.remember(t,101,7);
+    if (f==5) q.remember(s,105,7);
+    if (f!=9) q.endReplay();
+  }
+  assert(!q.bindStream(p,s.base,s.bytes,7,gen,wake));
+  assert(q.bind(p,t.base,7,gen,wake));
+  assert(q.textureQueued());
+  assert(q.help([&](auto j,auto valid){return valid() && j.hint.tex==t;},true));
+  assert(q.lookup(t,109,7,55));
+  assert(!q.queued());
+  q.endReplay();
+}
+
+static void streamChecks() {
+  const auto s=T::primary(0x402000,676512,0x123455,42);
+  assert(s.eligible());
+  for (auto n : {0u,65532u,65537u,Checks::streamLimit+4})
+    assert(!Checks::streamRange(s.base,n));
+  assert(!Checks::streamRange(s.base+4,s.bytes));
+  assert(!Checks::streamRange(0x1ffff000,s.bytes));
+  assert(Checks::streamRange((512u<<20)-65536,65536));
+  assert(s.matches([&](auto base,auto size,uint64_t& hash) {
+    assert(base==s.base && size==s.bytes);
+    hash=0x123454;
+    return true;
+  }));
+  assert(!s.matches([](auto,auto,uint64_t& hash){hash=0x123451;return true;}));
+  for(unsigned mode=0;mode<6;mode++) {
+    auto owner=std::make_unique<Checks>();
+    auto& q=*owner;
+    Checks::Producer p;
+    unsigned pulses=0;
+    auto gen=[]{return 55;};
+    auto wake=[&]{++pulses;};
+    auto bind=[&]{return q.bindStream(p,s.base,s.bytes,7,gen,wake);};
+    for(unsigned f=1;f<=5;f++) {
+      q.start(p);q.beginReplay(p.pass,f+100);
+      if(f==1) q.remember(s,101,7);
+      if(f!=5){assert(!bind());q.endReplay();}
+    }
+    assert(!q.bind(p,s.base,7,gen,wake));
+    assert(!q.bindStream(p,s.base,s.bytes+4,7,gen,wake));
+    assert(!q.bindStream(p,s.base,s.bytes,8,gen,wake));
+    if(mode==1) {
+      assert(!q.lookup(s,105,7,55));
+      assert(!bind());
+      continue;
+    }
+    assert(bind() && !bind() && pulses==1 && q.queued());
+    assert(!q.textureQueued() && !q.help([](auto,auto){return false;},true));
+    assert(q.help([&](const auto& job,auto valid) {
+      assert(valid() && job.hint.tex==s);
+      if(mode==2) assert(!q.lookup(s,105,7,55));
+      if(mode==3) q.endReplay();
+      assert(valid()==(mode!=2 && mode!=3));
+      return mode!=4;
+    }));
+    if(mode==5) q.resolve();
+    assert(!q.queued());
+    T changed=s;
+    ++changed.key;
+    assert(!q.lookup(changed,105,7,55));
+    assert(!q.lookup(s,105,7,56));
+    assert(!q.lookup(s,105,6,55));
+    assert(!q.lookup(s,106,7,55));
+    assert(q.lookup(s,105,7,55)==(mode==0));
+    q.endReplay();
+  }
+}
 int main(){
   assert(sizeof(Checks)<512*1024);
   auto t=sample(1);
   assert(t.eligible());
+  for (auto bytes : {262144u, 524288u}) {
+    auto big = t;
+    big.bytes = bytes;
+    assert(big.textureRange() && !big.eligible());
+    assert(!big.matches([](auto,auto,auto&) { assert(false); return false; }));
+    big.mipBytes = bytes;
+    assert(big.textureRange() && !big.eligible());
+    big.mip = 0x1ffff000;
+    assert(!big.textureRange());
+    big.mip = big.mipBytes = 0;
+    assert(big.textureRange() && !big.eligible());
+    big.base = 0x1ffff000;
+    assert(!big.textureRange());
+  }
   t.base=0x1ffff000;assert(!t.eligible());
   t=sample(1);t.bytes=0xfffff000;assert(!t.eligible());
   t=sample(1);t.mipBytes=0xfffff000;assert(!t.eligible());
@@ -229,6 +376,9 @@ int main(){
   queue();
   parts();
   indexReuse();
+  missedTextures();
+  pressure();
+  streamChecks();
   for(unsigned mode=0;mode<4;mode++)for(bool cancel:{false,true})replay(cancel,mode);
   std::printf("PASS checks, layout %zu bytes\n",sizeof(Checks));
 }

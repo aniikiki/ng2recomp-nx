@@ -8,6 +8,13 @@
 #include <vector>
 
 namespace ng2::nx {
+// A waiter on a future Swap cannot consume a partial draw batch.
+// Publish an earlier request exactly when its last draw completes.
+constexpr bool publishDraws(uint64_t through, unsigned pending, uint64_t wakeAt,
+                            bool draw, bool last) {
+  return pending >= 16 || !draw || last || through >= wakeAt;
+}
+
 // Append-only draw records. Buffers move between producer, queue and
 // replay under the existing locks. Keep their storage initialized to a
 // high water mark, independent of the number of valid bytes in a batch.

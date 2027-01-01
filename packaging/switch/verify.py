@@ -517,7 +517,7 @@ for program in GEOMETRY:
             assert 'gl_Position = param_var_oPos;' in text, name
         assert geometry_vertex(base.read_text(), program, three, mode) == path.with_suffix('.hlsl').read_text()
         native_count += 1
-assert native_count == 303 and b'NG2 NX stages attempt_ns=' in nro and b'NG2 NX geometry first=' in nro
+assert native_count == 307 and b'NG2 NX stages attempt_ns=' in nro and b'NG2 NX geometry first=' in nro
 print(f'{native_count} native geometry programs in NRO with original variants retained')
 internal = list((root/'src/gpu/shaders').glob('*.hlsl'))
 assert len(internal) == 13 and any(f.stem == 'copy_7e3_unorm_ps' for f in internal)

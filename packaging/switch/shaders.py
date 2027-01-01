@@ -2090,6 +2090,7 @@ class VertexMode(IntEnum):
     NATIVE_UV_ZERO_FULL = 36
     NATIVE_UV_CURVE = 37
     NATIVE_UV_CURVE_FULL = 38
+    PLANAR_LIGHT = 39
 
     @property
     def native_uv(self):
@@ -2196,7 +2197,9 @@ MODE_PREFIX = ('', 'paired_', 'directional_', 'directional_full_', 'fog_directio
                'middle_uv_zero_', 'middle_uv_zero_full_', 'middle_uv_curve_', 'middle_uv_curve_full_',
                'middle_color_', 'middle_color_full_',
                'gray_uv_zero_', 'gray_uv_zero_full_', 'gray_uv_curve_', 'gray_uv_curve_full_',
-               'native_uv_zero_', 'native_uv_zero_full_', 'native_uv_curve_', 'native_uv_curve_full_')
+               'native_uv_zero_', 'native_uv_zero_full_', 'native_uv_curve_', 'native_uv_curve_full_',
+               'planar_light_')
+PLANAR_SKIN = (0x7d7b9634653fdb27, 0xc0a01b9997dac5c8, 0xe70e22c9b3ad0486, 0xd03a50e8a124940e)
 DIFFUSE_ONLY = (0x50fbc464c050f4dc, 0x776907c0bbff3a2c)
 
 
@@ -3497,6 +3500,9 @@ def geometry_modes(program):
         for mode in (VertexMode.PAIRED, VertexMode.DIRECTIONAL):
             modes += ((False, mode), (True, mode))
     modes += ((False, VertexMode.DIRECTIONAL_FULL), (True, VertexMode.DIRECTIONAL_FULL))
+    if program[0] in PLANAR_SKIN:
+        assert program[3] and program[2] & 256
+        modes += ((False, VertexMode.PLANAR_LIGHT),)
     if any(m == VertexMode.DIRECTIONAL for _, m in modes):
         modes += ((False, VertexMode.FOG), (True, VertexMode.FOG))
     # The full shadow interface costs extra registers on these two
@@ -4071,8 +4077,29 @@ def middle_fog(src, dual, gray=False):
     return decl + 'void main(' + body
 
 
+def planar_light(src, vs):
+    # TU3 mulz returns positive zero when either factor is tiny, even
+    # for a non-finite other factor. Preserve the original reduction
+    # order. The tangent shaders use xyz for diffuse and zxy for specular.
+    assert vs in PLANAR_SKIN and src.count('DirLightVec(3)') == 2
+    for n in range(2):
+        p = f'nxProduct{n}_3'
+        tangent = not n and vs in (0x7d7b9634653fdb27, 0xc0a01b9997dac5c8)
+        order = 'xyz' if tangent else 'zxy'
+        line, = (s for s in src.splitlines() if f'precise float3 {p} =' in s)
+        assert f'* -DirLightVec(3).{order}' in line
+        old = f'{p}.x + {p}.y + {p}.z'
+        assert src.count(old) == 1 and src.count(p) == 4
+        lane = 'z' if tangent else 'x'
+        src = src.replace(old, old.replace(f'{p}.{lane}', '0.0'))
+    return src
+
+
 def geometry_vertex(src, program, three, mode=VertexMode.FULL, *, rigid=True):
     assert program in GEOMETRY and (three, mode) in geometry_modes(program)
+    if mode == VertexMode.PLANAR_LIGHT:
+        full = geometry_vertex(src, program, three, VertexMode.DIRECTIONAL_FULL, rigid=rigid)
+        return planar_light(full, program[0])
     if mode.middle_base is not None:
         original = geometry_vertex(src, program, three, mode.middle_base)
         result = middle_fog(original, program == DUAL_UV, mode.gray_ambient)
@@ -4238,6 +4265,7 @@ def geometry_table(lines, embed):
     lines.append('static_assert(ng2::nx::GeometryVertex::directionalFullOffset == 6);')
     lines.append('static_assert(ng2::nx::GeometryVertex::fogOffset == 8);')
     lines.append('static_assert(ng2::nx::GeometryVertex::fogFullOffset == 10);')
+    lines.append(f'static_assert(ng2::nx::GeometryVertex::planarOffset == {2 * VertexMode.PLANAR_LIGHT});')
     for mode in VertexMode:
         if mode.points is not None:
             args = f'{str(mode.paired).lower()}, {2 if mode.dark else mode.points}'
@@ -4305,7 +4333,8 @@ def check_geometry(text, program, mode=VertexMode.FULL, three=False):
         # A paired vertex shader may be attached only to its primary
         # non-shadow PS or to the material variants of this pair.
         assert 'out_var_TEXCOORD7' not in text
-        assert ((program in LIGHT_PROGRAMS and sum(not m.curve and m.points is None and m != VertexMode.RIGID
+        assert ((program in LIGHT_PROGRAMS and sum(not m.curve and m.points is None
+                                                  and m not in (VertexMode.RIGID, VertexMode.PLANAR_LIGHT)
                                                   and m.view_base is None and m.uv_base is None and m.middle_base is None
                                                   for _, m in geometry_modes(program)) in (10, 12)) or
                 (program in COLOR_STRIPS and len(geometry_modes(program)) == (8 if program == DUAL_UV else 2)))
@@ -4640,6 +4669,10 @@ PARTICLE_PROGRAMS.update({k: PARTICLE_UNORM[v] for k, v in EARLY_QUADS.items()})
 EARLY_EFFECTS = {'early_' + k: k for k in (*GREATER_NAMES[2:], DISTORT_PS)}
 MASKED_DISTORT = 'masked_' + DISTORT_PS
 EARLY_EFFECTS[MASKED_DISTORT] = DISTORT_PS
+# Mixed min/mag filters require the normal, derivative-dependent
+# screen lookup. Only specialize the comparison after that lookup.
+GREATER_DISTORT = 'greater_' + DISTORT_PS
+EARLY_EFFECTS[GREATER_DISTORT] = DISTORT_PS
 PARTICLE_PROGRAMS.update(EARLY_EFFECTS)
 PAIRED_TINT = 'paired_' + GREATER_NAMES[1]
 PARTICLE_PROGRAMS[PAIRED_TINT] = GREATER_NAMES[1]
@@ -4647,6 +4680,8 @@ PAIRED_PARTICLES = (PAIRED_FADE, PAIRED_TINT)
 MODULATE_BATCH = 'modulate_d22b46a919a1c50d_vs'
 PARTICLE_PROGRAMS[MODULATE_BATCH] = MODULATE_BATCH[9:]
 PARTICLE_INSTANCED += (VIEW_PARTICLE, MODULATE_BATCH)
+EARLY_PLAIN = 'early_plain_' + STRIP_NO_FOG[1]
+PARTICLE_PROGRAMS[EARLY_PLAIN] = STRIP_NO_FOG[1]
 
 
 # These four TU3 programs use the same three consecutive fog blocks.
@@ -4946,6 +4981,11 @@ def particle_ramp(shader, name):
 
 
 def particle_shader(src, name):
+    if name == EARLY_PLAIN:
+        # Identical inputs and signed-zero handling to the plain strip.
+        plain = particle_shader(src, STRIP_NO_FOG[1])
+        assert plain.count('void main(') == 1
+        return plain.replace('void main(', '[earlydepthstencil]\nvoid main(')
     if name == MODULATE_BATCH:
         # Retain the original fetch, endian, format, range and transform
         # operations. Only c21..24 and the raw fetch pair vary per quad.
@@ -4993,7 +5033,8 @@ def particle_shader(src, name):
                 sampler = 'g_SamplerDescriptorHeap[' + sampler + ']'
             body = body.replace(tap, f'{image}.SampleLevel({sampler}, r0.yx, 0.0)')
             return decl + '[earlydepthstencil]\nvoid main(' + body
-        test = 'alphaTestPasses(oC0.w)' if source == DISTORT_PS else '(oC0.w > g_AlphaThreshold)'
+        dynamic = source == DISTORT_PS and name != GREATER_DISTORT
+        test = 'alphaTestPasses(oC0.w)' if dynamic else '(oC0.w > g_AlphaThreshold)'
         return decl + '[earlydepthstencil]\nvoid main(' + body[:a] + 'if (!' + test + ') discard;\n\t' + body[b:]
     if name in EARLY_QUADS:
         code = particle_unorm(src, EARLY_QUADS[name])
@@ -5132,8 +5173,8 @@ def particle_shader(src, name):
 
 
 def particle_table(lines, symbols):
-    assert len(symbols) == len(PARTICLE_PROGRAMS) == 41
-    assert tuple(PARTICLE_PROGRAMS)[30:] == tuple(EARLY_QUADS) + tuple(EARLY_EFFECTS) + (PAIRED_TINT, MODULATE_BATCH)
+    assert len(symbols) == len(PARTICLE_PROGRAMS) == 43
+    assert tuple(PARTICLE_PROGRAMS)[30:] == tuple(EARLY_QUADS) + tuple(EARLY_EFFECTS) + (PAIRED_TINT, MODULATE_BATCH, EARLY_PLAIN)
     assert tuple(PARTICLE_PROGRAMS)[3:8] == STRIP_NO_FOG + (FADE_QUAD, FADE_BATCH, FADE_STRIP)
     assert tuple(PARTICLE_PROGRAMS.values())[8:12] == tuple(PARTICLE_KEYS)[1:3] * 2
     assert tuple(PARTICLE_PROGRAMS)[12:16] == (QUAD_COLOR, QUAD_TINT, QUAD_BATCH_COLOR, QUAD_BATCH_TINT)
@@ -5159,6 +5200,8 @@ def check_particle_blob(name, raw):
     assert name in PARTICLE_PROGRAMS
     program = name
     name = EARLY_QUADS.get(name, RAMP_PARTICLES.get(name, name))
+    if program == EARLY_PLAIN:
+        name = STRIP_NO_FOG[1]
     vs = name.endswith('_vs')
     strip = name in STRIP_NO_FOG or name == STRIP_PLAIN
     stream = name in STRIP_STREAMS
@@ -5196,10 +5239,18 @@ def check_particle_blob(name, raw):
         assert text.count('discard;') == 1 and 'Shared.sc[42].y' in text
         inputs = r'^layout\(location = \d+\) in vec4 .+;$'
         assert re.findall(inputs, text, re.M) == re.findall(inputs, original, re.M)
-        assert ('Shared.sc[108].z' in text) == (base == DISTORT_PS)
+        assert ('Shared.sc[108].z' in text) == (base == DISTORT_PS and program != GREATER_DISTORT)
+        if program == GREATER_DISTORT:
+            assert text.rindex('texture(') < text.index('discard;')
+            assert 'textureLod(' not in text and 'textureGrad(' not in text
+            assert '> uintBitsToFloat(Shared.sc[42].y)' in text
         return
-    if program in EARLY_QUADS:
+    if program in EARLY_QUADS or program == EARLY_PLAIN:
         assert 'layout(early_fragment_tests) in;' in text
+    if program == EARLY_PLAIN:
+        plain = (OUT/'nx'/('particle_' + STRIP_NO_FOG[1] + '.glsl')).read_text()
+        assert text.split('void main()')[1] == plain.split('void main()')[1]
+        assert 'gl_FragDepth' not in text and 'imageStore' not in text
     slot = 6 if name in PARTICLE_SINGLE else 4
     expected = 'ubo=5 ssbo=8000 tex=0 texb=' if vs else f'ubo={slot} ssbo=0 tex=1 texb=0:0:512'
     if name in PAIRED_PARTICLES:
@@ -5270,6 +5321,8 @@ def alpha_source(text, greater=False):
     return text.replace('\n', '\n' + defines, 1)
 
 def check_inputs(text, name):
+    if name == 'particle_' + EARLY_PLAIN:
+        name = 'particle_' + STRIP_NO_FOG[1]
     if name.startswith('particle_') and name[9:] in EARLY_EFFECTS:
         name = EARLY_EFFECTS[name[9:]]
     if name.startswith('particle_') and name[9:] in EARLY_QUADS:

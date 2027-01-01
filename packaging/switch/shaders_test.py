@@ -15,7 +15,7 @@ from shaders import STRIP_NO_FOG, FADE_VERTICES, FADE_BATCH, FADE_STRIP
 from shaders import PARTICLE_UNORM, PARTICLE_BATCH, QUAD_VERTICES, STRIP_VERTICES
 from shaders import LIT_STRIP, LIT_STRIP_VS, BOUNDED_STRIP
 from shaders import PARTICLE_PROGRAMS, RAMP_PARTICLES, particle_ramp, PAIRED_FADE, PAIRED_TINT, EARLY_QUADS
-from shaders import improves_game, game_cost, EARLY_EFFECTS
+from shaders import improves_game, game_cost, EARLY_EFFECTS, EARLY_PLAIN, GREATER_DISTORT, DISTORT_PS, STRIP_NO_FOG
 from shaders import DETAIL_PRODUCTS, unorm_source
 from shaders import early_opaque, CUTOUT_DETAIL, UNORM_INPUTS, UNORM_SHADOWS, UNORM_NORMALS, UNORM_JOINTS, UNORM_INTACT, JOINT_MATERIAL, unorm_pixel, check_unorm_blob
 from shaders import instance_name, InstanceFog, instance_scene, geometry_modes, paired_vertex, directional_vertex, VertexMode
@@ -202,7 +202,7 @@ def check_point_ftz():
             assert light == reg + '.' + zxy or (dot[1] == 'dotz' and light == reg + '.' + lanes)
         check_fmul_ftz(path.with_suffix('.dksh').read_bytes(), path.name)
     assert programs == 144, programs
-    assert vectors == 89, vectors
+    assert vectors == 93, vectors
 
 
 check_point_ftz()
@@ -291,9 +291,15 @@ for name in TONE_INPUTS:
         assert 's2_Texture' not in body and 's3_Texture' not in body
 print('Exposure samples and c15.x moved together, scene and bloom still evaluated per pixel')
 
-for name in EARLY_EFFECTS:
+for name in [*EARLY_EFFECTS, EARLY_PLAIN]:
     check_particle_blob(name, (OUT/'nx'/('particle_' + name + '.blob')).read_bytes())
     assert game_cost((OUT/'nx'/('particle_' + name + '.dksh')).read_bytes())[0] > 0
+for fast, old in ((GREATER_DISTORT, 'early_' + DISTORT_PS), (EARLY_PLAIN, STRIP_NO_FOG[1])):
+    def particle_cost(name):
+        return game_cost((OUT/'nx'/('particle_' + name + '.dksh')).read_bytes())
+    costs = particle_cost(fast), particle_cost(old)
+    assert all(x <= y for x, y in zip(*costs)), (fast, costs)
+    print(f'Particle {fast} registers, scratch and code {costs[1]} -> {costs[0]}')
 baseline_cost = [(32, 0, 4096), (32, 0, 4096)]
 assert improves_game([(31, 0, 4096), (32, 0, 4096)], baseline_cost)
 assert not improves_game([(31, 0, 4096), (33, 0, 4096)], baseline_cost)
@@ -2176,6 +2182,20 @@ for program in GEOMETRY:
                     except (AssertionError, ValueError):
                         continue
                     raise AssertionError("accepted changed dual UV fog input")
+        elif mode == VertexMode.PLANAR_LIGHT:
+            assert program[3] and not three and not mode.paired
+            ref = geometry_vertex(base, program, False, VertexMode.DIRECTIONAL_FULL)
+            expected = ref
+            for n in range(2):
+                p = f'nxProduct{n}_3'
+                tangent = not n and program[0] in (0x7d7b9634653fdb27, 0xc0a01b9997dac5c8)
+                rhs = f'{p}.x + {p}.y + 0.0' if tangent else f'0.0 + {p}.y + {p}.z'
+                expected = expected.replace(f'{p}.x + {p}.y + {p}.z', rhs)
+            assert expected != ref and path.with_suffix('.hlsl').read_text() == expected
+            reference = OUT/'nx'/geometry_name(program, False, VertexMode.FULL)
+            before = game_cost(reference.with_suffix('.dksh').read_bytes())
+            after = game_cost(path.with_suffix('.dksh').read_bytes())
+            assert after[0] <= before[0] and after[1] == before[1] == 0 and after[2] < before[2]
         elif mode in (VertexMode.DIRECTIONAL, VertexMode.DIRECTIONAL_FULL) or mode.fog:
             # Both fog variants must start at the original TU3 block.
             with patch('shaders.fog_selection', lambda source, vs: source), \
@@ -2302,7 +2322,7 @@ for program in GEOMETRY:
             continue
         raise AssertionError("accepted changed vertex stream")
 geometry_count = sum(len(geometry_modes(p)) for p in GEOMETRY)
-assert geometry_count == 303
+assert geometry_count == 307
 print(f"{geometry_count} geometry programs verified with guarded byte indices and integer vertex inputs")
 
 assert bounded_gates == 24, bounded_gates

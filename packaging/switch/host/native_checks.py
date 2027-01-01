@@ -16,6 +16,9 @@ def check_native(log, full_scan=False, mission09=False):
     if mission09:
         if not full_scan:
             required.update(("register-blocks", "inline-blocks", "draw-state", "inline-state"))
+            required.update(("resident-vertex", "resident-texture", "resident-index"))
+            required.update(("strip-early-plain", "distort-greater"))
+            required.update(("index-snapshot", "index-mirror", "declaration-snapshot", "declaration-mirror"))
         required.update(("skin-input", "geometry-material", "geometry-original", "strip-material",
                          "paired-instance", "paired-geometry", "full-geometry",
                          "directional-instance", "directional-geometry", "light-paired", "light-full",

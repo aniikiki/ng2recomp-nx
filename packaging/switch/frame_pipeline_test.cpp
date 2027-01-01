@@ -2,6 +2,7 @@
 #include "register_blocks.h"
 #include "draw_batch.h"
 #include "frame_bindings.h"
+#include "block_tiles.h"
 #include "pipeline_hints.h"
 #include "instance_vertex.h"
 #include "lighting_vertex.h"
@@ -37,6 +38,26 @@ static void CheckShadowFade() {
 }
 
 static void CheckDrawBatches() {
+  // Exercise a producer parked on Swap and intervening shorter drains.
+  for (uint64_t base : {0ull, 0x1ffffffffull}) {
+    for (unsigned request = 1; request <= 97; ++request) {
+      uint64_t published = base;
+      unsigned updates = 0;
+      for (unsigned i = 1; i <= 97; ++i) {
+        const uint64_t through = base + i;
+        const uint64_t target = i <= request ? base + request : UINT64_MAX;
+        const bool draw = i != 97;
+        if (!draw && published < through - 1) published = through - 1;
+        if (ng2::nx::publishDraws(through, through - published, target, draw, i == 97)) {
+          published = through;
+          ++updates;
+        }
+        if (i >= request) assert(published >= base + request);
+        assert(published <= through && through - published < 16);
+      }
+      assert(published == base + 97 && updates <= 8);
+    }
+  }
   std::mt19937 random(0x90c43);
   DrawBatch local, queued, worker, inl;
   {
@@ -243,6 +264,31 @@ static void CheckMeshLights() {
     r[67*4+3] = 0x40000000;
   }
   auto word = [](float v){return std::bit_cast<uint32_t>(v);};
+  // The planar shader omits only the product with the fourth Z lane.
+  // Every other direction, color, power and W is still validated.
+  for (int i : {74, 78}) std::fill_n(r + 4*i, 3, word(1.f));
+  for (auto z : {0u, 0x80000000u, 1u, 0x807fffffu, 0x00800000u, 0x80000001u,
+                 0x7f800000u, 0x7fc00000u, 0x3f000000u}) {
+    r[74*4+2] = z;
+    const bool tiny = !(z & 0x7f800000u);
+    assert(L::eligible<true>(r, true, false, true) == tiny);
+    assert(L::scalar<true>(r, true, false, true) == tiny);
+    assert(!L::eligible<true>(r, true, false, true, true));
+    assert(!L::scalar<true>(r, true, false, true, true));
+    assert(!L::eligible<true>(r, true, true, true));
+    assert(!L::eligible<true>(r, false, false, true));
+    if (!tiny) continue;
+    assert(!L::eligible(r, true, false, true));
+    for (int i : {67,71,72,73,74,75,76,77,78}) for (int j=0;j<4;++j) {
+      if (i>=75 && j==3) continue;
+      auto& lane = r[i*4+j];
+      const auto original = lane;
+      lane = 0x7fc00001u;
+      assert(!L::eligible<true>(r, true, false, true));
+      assert(!L::scalar<true>(r, true, false, true));
+      lane = original;
+    }
+  }
   for (unsigned i = 0; i < 4; ++i) {
     auto* a = r + (104+i)*4;
     std::fill_n(r + (96+i)*4, 4, word(1.f));
@@ -839,7 +885,7 @@ static void CheckRegisters() {
   // Flip every byte, including unaligned devices and the unused gaps
   // between register ranges. Replaying a block must cover every live bit.
   for (unsigned shift = 0; shift < 16; ++shift) {
-    std::array<uint8_t, 0x2e90> current{}, previous{};
+    std::array<uint8_t, 0x320f> current{}, previous{};
     auto* dev = current.data() + shift;
     auto* shadow = previous.data() + shift;
     unsigned changes = 0;
@@ -852,16 +898,30 @@ static void CheckRegisters() {
       auto inside = [i](unsigned off, unsigned size) { return i - off < size; };
       const bool live = inside(0x2780, 32) || inside(0x28cc, 84) || inside(0x2934, 48) ||
                         inside(0x29b0, 4) || inside(0x29b8, 12) || inside(0x2a50, 16) ||
-                        inside(0x2e24, 4) || inside(11848, 4);
+                        inside(11848, 4);
       dev[i] = uint8_t(1u << (i & 7));
       changes = 0;
       changedDrawRegisters(dev, shadow, copy);
       assert(changes <= 1 && (!live || shadow[i] == dev[i]));
-      if (i < 0x28c0 && i >= 0x2880) assert(!changes);
+      if ((i < 0x28c0 && i >= 0x2880) || inside(0x2e24, 4)) assert(!changes);
       changes = 0;
       changedDrawRegisters(dev, shadow, copy);
       assert(!changes);
       dev[i] = shadow[i] = 0;
+    }
+    // The last group includes both halves of the cross-block scissor.
+    // Each omitted pointer is carried by a draw snapshot. The next
+    // full scan must still detect any change to its original block.
+    for (unsigned i = 0x3080; i < 0x31c0; ++i) {
+      dev[i] = 1;
+      auto delta = changedRegisters(dev + drawInputs, shadow + drawInputs);
+      if (i < 0x30c0) {
+        assert(delta == 0);
+        assert(std::memcmp(dev + 0x3080, shadow + 0x3080, 64));
+      } else {
+        assert(delta == (1u << ((i - 0x30c0) / 64)));
+      }
+      dev[i] = 0;
     }
   }
   std::array<uint8_t, 272> a{}, b{};
@@ -2927,7 +2987,43 @@ static void CheckPipelineHints() {
   assert(!hints.get(k, unavailable));
 }
 
+template<unsigned Bytes> static void CheckBlockTiles() {
+  using Tiles = ng2::nx::BlockTiles<Bytes>;
+  auto address = [](unsigned x, unsigned y, unsigned pitch, unsigned log) {
+    const uint32_t macro = ((x >> 5) + (y >> 5) * (pitch >> 5)) << (log + 7);
+    const uint32_t micro = ((x & 7) + ((y & 14) << 2)) << log;
+    const uint32_t offset = macro + ((micro & ~15u) << 1) + (micro & 15) + ((y & 1) << 4);
+    return ((offset & ~511u) << 3) + ((y & 16) << 7) + ((offset & 448) << 2) +
+           (((((y & 8) >> 2) + (x >> 3)) & 3) << 6) + (offset & 63);
+  };
+  std::vector<uint8_t> src(24 * Tiles::tileSize + 1), out(src.size(), 0xa5);
+  uint32_t state = 17;
+  for (auto& byte : src) {
+    state = state * 1664525u + 1013904223u;
+    byte = state >> 24;
+  }
+  for (unsigned w : {32, 64, 96, 128}) for (unsigned pitch : {w, w + 64})
+    for (unsigned h : {1, 8, 9, 16, 17, 31, 32, 33, 63, 96}) {
+      const auto size = (((h - 1) / 32) * pitch + w) * 32 * Bytes;
+      std::fill(out.begin(), out.end(), 0xa5);
+      auto copy = [&](unsigned width, unsigned x, unsigned y, uint64_t n) {
+        return Tiles::copy(width, h, pitch, x, y, src.data()+1, n, out.data()+3, address);
+      };
+      assert(!copy(w,0,0,size-1) && !copy(w,1,0,size) && !copy(w,0,1,size));
+      assert(!copy(w-1,0,0,size) && !copy(0,0,0,size) && !copy(pitch+32,0,0,src.size()-1));
+      assert(std::all_of(out.begin(),out.end(),[](auto v){return v==0xa5;}));
+      assert(copy(w,0,0,size));
+      for (unsigned y=0;y<h;++y) for (unsigned x=0;x<w;++x) {
+        const auto at = address(x,y,pitch,Tiles::logBytes);
+        assert(at+Bytes<=size && !std::memcmp(src.data()+1+at,out.data()+3+(y*w+x)*Bytes,Bytes));
+      }
+      assert(out[2]==0xa5 && out[3+w*h*Bytes]==0xa5);
+    }
+}
+
 int main() {
+  CheckBlockTiles<8>();
+  CheckBlockTiles<16>();
   CheckPipelineHints();
   CheckDepthSnapshot();
   static_assert(PresentSource{960, 540}.singleTap(1280, 720));

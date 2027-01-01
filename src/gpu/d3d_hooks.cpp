@@ -49,6 +49,7 @@
 #include "packaging/switch/frame_checks.h"
 #include "packaging/switch/native.h"
 #include "packaging/switch/native_draw.h"
+#include "packaging/switch/asset_pages.h"
 
 // TU3 XGOffsetResourceAddress also fixes up packed vertex fetches.
 // The descriptor is valid on this thread after relocation.
@@ -57,8 +58,12 @@ REX_HOOK_RAW(sub_838828E0) {
   const uint32_t object = ctx.r3.u32, allocation = ctx.r4.u32;
   __imp__sub_838828E0(ctx, base);
   const auto load = ng2::nx::TextureLoad();
-  if ((load & 1u) && object && allocation && ng2::guest::Load32(object) == 1u)
-    ng2::video::OnVertexRelocated(object, allocation, load);
+  if (object && allocation) {
+    const auto type = ng2::guest::Load32(object);
+    if (type == 1u) ng2::video::OnVertexRelocated(object, allocation, load);
+    else if (type == ng2::nx::AssetPages::indexType)
+      ng2::video::OnIndexRelocated(object, load);
+  }
 }
 
 // TU3 XGOffsetBaseTextureAddress. Keep the guest's relocation intact and
@@ -224,6 +229,7 @@ REX_HOOK_RAW(sub_83760980) {
   }
 #endif
   std::memcpy(Virtual(dst), Virtual(src), size);
+  ng2::nx::AssetPages::guestWrite(base, dst, size);
   Store64(dev, mask);
 }
 
@@ -235,21 +241,48 @@ template <bool Indexed, typename Original>
 uint32_t SubmitDraw(PPCContext& ctx, uint8_t* base, Original original, uint32_t dev,
                     uint32_t primitive, uint32_t start, uint32_t count, uint32_t first) {
   using namespace ng2::guest;
-  uint32_t cursor = Load32(dev + 48);
+  // The five dirty masks and all of the TU3 device fields referenced
+  // here are in the same virtual segment. Resolve its host address once.
+  // The shader binder and ring rollover can still change the fields.
+  constexpr uint32_t last = 13168 + sizeof(uint32_t) - 1;
+  if (dev > 0xffffffffu - last || (dev < 0xe0000000u && dev + last >= 0xe0000000u) ||
+      (dev < 0xffd00000u && dev + last >= 0xffd00000u)) {
+    original(ctx, base);
+    return ~0u;
+  }
+  auto* device = Virtual(dev);
+  const auto word32 = [device](uint32_t offset) {
+    uint32_t value;
+    std::memcpy(&value, device + offset, sizeof(value));
+    return rex::byte_swap(value);
+  };
+  const auto word64 = [device](uint32_t offset) {
+    uint64_t value;
+    std::memcpy(&value, device + offset, sizeof(value));
+    return rex::byte_swap(value);
+  };
+  const auto clearMask = [device](uint32_t offset) {
+    std::memset(device + offset, 0, sizeof(uint64_t));
+  };
+  const auto setCursor = [device](uint32_t cursor) {
+    auto value = rex::byte_swap(cursor);
+    std::memcpy(device + 48, &value, sizeof(value));
+  };
+  uint32_t cursor = word32(48);
   if (!ng2::nx::NativeEnabled() || !ng2::video::IsNativeRenderer() ||
-      !ng2::nx::SimpleDraw(count, cursor, Load32(dev + 56), Virtual(dev)[10940]) ||
-      (Indexed && !Load32(dev + 12428))) {
+      !ng2::nx::SimpleDraw(count, cursor, word32(56), device[10940]) ||
+      (Indexed && !word32(12428))) {
     original(ctx, base);
     return ~0u;
   }
   // Snapshot all five masks together, as in both TU3 draw entry points.
-  const uint64_t fetch = Load64(dev + 24);
+  const uint64_t fetch = word64(24);
   const uint32_t blocks = ng2::nx::FetchBlocks(uint32_t(fetch));
   auto make = [&] {
-    const uint32_t ib = Indexed ? Load32(dev + 12428) : 0;
-    const uint8_t mode = Virtual(dev)[12179];
+    const uint32_t ib = Indexed ? word32(12428) : 0;
+    const uint8_t mode = device[12179];
     return ng2::nx::MakePacket(Indexed, primitive, start, count, first,
-        Indexed ? Load32(ib) : 0, Indexed ? Load32(ib + 24) : 0, mode, Virtual(dev)[12114 + mode]);
+        Indexed ? Load32(ib) : 0, Indexed ? Load32(ib + 24) : 0, mode, device[12114 + mode]);
   };
 #ifdef NG2_NX_SMOKE
   if (ng2::nx::CompareNative()) {
@@ -259,15 +292,15 @@ uint32_t SubmitDraw(PPCContext& ctx, uint8_t* base, Original original, uint32_t 
     const auto packet = make();
     const auto at = ctx.r3.u32;
     ng2::nx::Compared(Indexed ? "indexed" : "vertices", checked,
-        Load32(dev + 48) == at + packet.bytes - 4 &&
+        word32(48) == at + packet.bytes - 4 &&
         std::memcmp(Virtual(at), packet.data, packet.bytes) == 0);
     return blocks;
   }
 #endif
-  const auto vs = Load64(dev), ps = Load64(dev + 8), misc = Load64(dev + 32);
-  auto state = Load64(dev + 16);
-  if (vs) { ng2::video::OnDirtyFloatConstants(dev, vs, dev + 0x780); Store64(dev, 0); }
-  if (ps) { ng2::video::OnDirtyFloatConstants(dev, ps, dev + 0x1780); Store64(dev + 8, 0); }
+  const auto vs = word64(0), ps = word64(8), misc = word64(32);
+  auto state = word64(16);
+  if (vs) { ng2::video::OnDirtyFloatConstants(dev, vs, dev + 0x780); clearMask(0); }
+  if (ps) { ng2::video::OnDirtyFloatConstants(dev, ps, dev + 0x1780); clearMask(8); }
   // Preserve shader binding, resource references and ring rollover. Only
   // bypass the dirty-register packet writers the native renderer ignores.
   if (state) {
@@ -276,35 +309,40 @@ uint32_t SubmitDraw(PPCContext& ctx, uint8_t* base, Original original, uint32_t 
       sub_837687A8(ctx, base);
       state = ctx.r3.u64;
     }
-    const auto enabled = Load64(dev + 40);
+    const auto enabled = word64(40);
     if (state & enabled) {
       using Writer = ng2::nx::DrawStatePacket;
-      const auto head = Load32(dev + 48), end = Load32(dev + 56);
+      const auto head = word32(48), end = word32(56);
       if (head && !(head & 3) && head <= end && end - head >= Writer::maxBytes &&
-          (!(state & 0x100) || !(Virtual(dev)[10943] & 0x20))) {
+          (!(state & 0x100) || !(device[10943] & 0x20))) {
         const auto bytes = Writer::write(Virtual(head + 4), state, enabled,
-                                        [dev](unsigned off) { return Load32(dev + off); });
-        if (bytes) Store32(dev + 48, head + bytes);
+                                        word32);
+        if (bytes) {
+          ng2::nx::AssetPages::guestWrite(base, head + 4, bytes);
+          setCursor(head + bytes);
+        }
       } else {
         ctx.r3.u64 = dev;
         ctx.r4.u64 = state;
-        ctx.r5.u64 = Load32(dev + 10560);
+        ctx.r5.u64 = word32(10560);
         sub_837672D8(ctx, base);
       }
     }
-    Store64(dev + 16, 0);
+    clearMask(16);
   }
-  if (fetch) Store64(dev + 24, 0);
-  if (misc) Store64(dev + 32, 0);
-  cursor = Load32(dev + 48);
-  if (cursor > Load32(dev + 56)) {
+  if (fetch) clearMask(24);
+  if (misc) clearMask(32);
+  cursor = word32(48);
+  if (cursor > word32(56)) {
     ctx.r3.u64 = dev;
     sub_8375FB58(ctx, base);
     cursor = ctx.r3.u32;
   }
   const auto packet = make();
   std::memcpy(Virtual(cursor + 4), packet.data, packet.bytes);
-  Store32(dev + 48, cursor + packet.bytes);
+  ng2::nx::AssetPages::guestWrite(base, cursor + 4, packet.bytes);
+  setCursor(cursor + packet.bytes);
+  ng2::nx::AssetPages::guestWrite(base, dev, 52);
   ctx.r3.u64 = cursor + 4;
   return blocks;
 }
@@ -478,7 +516,13 @@ REX_HOOK_RAW(sub_83763FD0) {
       texBase = ctx.r4.u32;
     }
   }
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  const uint32_t indexBase = (preCommon & 0xfu) == 2u ? ctx.r4.u32 : 0;
+#endif
   __imp__sub_83763FD0(ctx, base);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  if (indexBase) ng2::video::OnIndexWrite(indexBase);
+#endif
   // Lock count (bits 8-11) transitioned to 0 (checked post-call too in case two unlocks raced).
   if (texBase && ((preCommon & 0xF00u) == 0x100u || (ng2::guest::Load32(resource) & 0xF00u) == 0u)) {
     ng2::video::OnTextureUnlock(texBase);
