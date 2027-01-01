@@ -81,6 +81,9 @@ static inline __attribute__((always_inline)) bool integrate_effect(
     const auto change = load(src + 48), value = load(src + 32);
     store(dst + 32, bounds_add(value, change));
     store(dst + 48, change);
+    // The scalar fields at +80 and above can be on the next page.
+    // One mark covers the four vector stores, including a page crossing.
+    ng2::nx::MarkGuestStore(base, dst);
     const uint32_t age = REX_LOAD_U32(src + 84) + tick;
     const uint32_t end = REX_LOAD_U32(src + 88);
     REX_STORE_U32(dst + 84, age);

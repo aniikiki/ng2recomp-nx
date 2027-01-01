@@ -2,6 +2,7 @@
 import re
 import sys
 from pathlib import Path
+from native_stores import native_stores
 from native_vmx import (LOCAL_MOTION, REGISTER_CALLS, REGISTER_GROUPS, REGISTER_LEAVES, lower, matrix_inputs, motion, normalize_planes, ortho_planes, visibility_slots,
                         visibility_splats, visibility_vectors)
 from tu3_jobs import READY_SITES, frame_publisher, job_counters
@@ -232,4 +233,4 @@ output.append(effect_updates(parts[effect_start:state_start]))
 output.append(state_chain(parts[state_start:material_start]))
 output.append(material(parts[material_start:-6]))
 output.append(point_stream([parts[-6], *parts[-2:], parts[0], parts[2]]))
-dest.write_text("\n".join(output))
+dest.write_text(native_stores("\n".join(output)))

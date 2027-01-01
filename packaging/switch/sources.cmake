@@ -36,6 +36,7 @@ set(probe_inputs "${io_pc}" "${io_script}" ${NG2_FILES} ${probe_headers} ${probe
     "${NG2}/packaging/switch/platform.cpp" "${NG2}/packaging/switch/CMakeLists.txt"
     "${NG2}/packaging/switch/host/smoke.cmake" "${NG2}/packaging/switch/host/instance_shaders.py"
     "${NG2}/packaging/switch/host/indirect.cpp"
+    "${NG2}/packaging/switch/ppc_cards.py" "${NG2}/packaging/switch/native_stores.py"
     "${NG2}/packaging/switch/visibility.py" "${NG2}/packaging/switch/tu3_jobs.py"
     "${NG2}/packaging/switch/tu3_render.py" "${NG2}/packaging/switch/tu3_instances.py"
     "${NG2}/packaging/switch/tu3_lighting.py" "${NG2}/packaging/switch/tu3_bounds.py"
@@ -101,7 +102,8 @@ if(EXISTS "${partition_map}")
     set(visibility "${CMAKE_CURRENT_BINARY_DIR}/visibility.cpp")
     add_custom_command(OUTPUT "${visibility}"
         COMMAND python3 "${CMAKE_CURRENT_LIST_DIR}/visibility.py" "${visibility}" ${visibility_parts} --motion ${motion_funcs} --render ${render_funcs}
-        DEPENDS "${CMAKE_CURRENT_LIST_DIR}/visibility.py" "${CMAKE_CURRENT_LIST_DIR}/native_vmx.py"
+        DEPENDS "${CMAKE_CURRENT_LIST_DIR}/ppc_cards.py" "${CMAKE_CURRENT_LIST_DIR}/native_stores.py"
+                "${CMAKE_CURRENT_LIST_DIR}/visibility.py" "${CMAKE_CURRENT_LIST_DIR}/native_vmx.py"
                 "${CMAKE_CURRENT_LIST_DIR}/tu3_render.py" "${CMAKE_CURRENT_LIST_DIR}/tu3_jobs.py"
                 "${CMAKE_CURRENT_LIST_DIR}/tu3_instances.py" "${CMAKE_CURRENT_LIST_DIR}/tu3_material.py"
                 "${CMAKE_CURRENT_LIST_DIR}/tu3_lighting.py"
@@ -126,7 +128,7 @@ if(EXISTS "${partition_map}")
     set(hot_sources)
     foreach(entry IN LISTS hot_entries)
         string(REGEX REPLACE ".*: *([0-9]+).*" "\\1" partition "${entry}")
-        list(APPEND hot_sources "${GUEST}/ng2_recomp.${partition}.cpp")
+        list(APPEND hot_sources "${card_dir}/ng2_recomp.${partition}.cpp")
     endforeach()
     if(hot_sources)
         list(REMOVE_DUPLICATES hot_sources)

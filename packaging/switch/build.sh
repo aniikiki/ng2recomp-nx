@@ -45,6 +45,9 @@ run_ng2_build switch bash -ec '
     g++ -std=c++20 -O2 -ffp-contract=off packaging/switch/frame_pipeline_test.cpp -o out/nx/frame_pipeline_test
     out/nx/frame_pipeline_test
     python3 packaging/switch/frame_checks_test.py
+    python3 -B packaging/switch/ppc_cards_test.py
+    g++ -std=c++20 -O2 -pthread packaging/switch/asset_pages_test.cpp -o out/nx/asset_pages_test
+    out/nx/asset_pages_test
     g++ -std=c++20 -O2 -ffp-contract=off packaging/switch/rest_mesh_test.cpp -o out/nx/rest_mesh_test
     out/nx/rest_mesh_test
     g++ -std=c++20 -O2 -ffp-contract=off packaging/switch/tu3_kernels_test.cpp -o out/nx/tu3_kernels_test

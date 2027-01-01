@@ -1,5 +1,6 @@
 set(GUEST "${NG2}/generated/default")
 include("${GUEST}/sources.cmake")
+include("${NG2}/packaging/switch/guest_cards.cmake")
 # Clang on AArch64 takes several minutes on the generated 48k-call
 # straight-line block. Keep every registration in order in a static array.
 set(registration "${GUEST}/ng2_register.cpp")
@@ -17,6 +18,10 @@ target_compile_options(ng2_test_ppc PRIVATE -g0 -ffp-contract=off -fno-strict-al
 rexglue_apply_target_settings(ng2_test_ppc)
 
 file(STRINGS "${CMAKE_CURRENT_LIST_DIR}/../VERSION" NG2_NX_VERSION LIMIT_COUNT 1)
+# A pre-package comparison must hash the same pending version as the NRO.
+if(DEFINED ENV{NG2_NX_PENDING_VERSION})
+    set(NG2_NX_VERSION "$ENV{NG2_NX_PENDING_VERSION}")
+endif()
 include("${CMAKE_CURRENT_LIST_DIR}/../sources.cmake")
 set(PLUME_VULKAN_HEADERS "${NG2}/thirdparty/rexglue-sdk/thirdparty/vulkan-headers/include")
 add_subdirectory("${NG2}/thirdparty/plume" plume EXCLUDE_FROM_ALL)

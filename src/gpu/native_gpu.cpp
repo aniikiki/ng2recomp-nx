@@ -38,6 +38,9 @@
 
 #include "win_display.h"
 #include "native_gpu.h"
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+#include "packaging/switch/asset_pages.h"
+#endif
 #include "video.h"
 #include "../high_fps/high_fps.h"
 
@@ -251,6 +254,9 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
     }
     if (uint32_t writeback = rptr_writeback_.load(std::memory_order_acquire)) {
       rex::memory::store_and_swap<uint32_t>(memory_->TranslatePhysical(writeback), value);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+      ng2::nx::AssetPages::written(memory_->virtual_membase(), writeback & 0x1fffffff, 4);
+#endif
     }
   }
 
@@ -263,6 +269,9 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
   void Write32(uint32_t address, uint32_t value) {
     if (auto* p = memory_->TranslateVirtual<uint8_t*>(address)) {
       rex::memory::store_and_swap<uint32_t>(p, value);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+      ng2::nx::AssetPages::guestWrite(memory_->virtual_membase(), address, 4);
+#endif
     }
   }
 

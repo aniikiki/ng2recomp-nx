@@ -6,6 +6,9 @@
 #pragma once
 
 #include <cstdint>
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+#include "packaging/switch/asset_pages.h"
+#endif
 
 #include <rex/runtime.h>
 #include <rex/system/xmemory.h>
@@ -62,6 +65,9 @@ inline float LoadFloat(uint32_t address) {
 
 inline void Store32(uint32_t address, uint32_t value) {
   *reinterpret_cast<uint32_t*>(Virtual(address)) = rex::byte_swap(value);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  ng2::nx::AssetPages::guestWrite(GetBases().virtualBase, address, 4);
+#endif
 }
 
 inline uint64_t Load64(uint32_t address) {
@@ -70,6 +76,9 @@ inline uint64_t Load64(uint32_t address) {
 
 inline void Store64(uint32_t address, uint64_t value) {
   *reinterpret_cast<uint64_t*>(Virtual(address)) = rex::byte_swap(value);
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+  ng2::nx::AssetPages::guestWrite(GetBases().virtualBase, address, 8);
+#endif
 }
 
 // D3D device fields (docs/d3d-map-*.md).

@@ -59,6 +59,7 @@ def upload_rows(body):
             slot = (REX_LOAD_U32(uint32_t(cursor)) + {first}u) << 4;
             value = vld1q_u8(REX_RAW_ADDR((r30.u32 + slot) & ~15u));
             vst1q_u8(REX_RAW_ADDR(uint32_t(address) & ~15u), value);
+            ng2::nx::MarkGuestStore(base, uint32_t(address) & ~15u);
             cursor += 4;
             address += 16;
         }} while (--count);

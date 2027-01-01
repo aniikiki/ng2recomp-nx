@@ -5,6 +5,7 @@
 #include "gpu/guest.h"
 #include "native.h"
 #include "tu3_kernels.h"
+#include "asset_pages.h"
 
 using ng2::guest::Virtual;
 using namespace ng2::nx;
@@ -54,6 +55,7 @@ REX_HOOK_RAW(sub_83979FF8) {
 #endif
   CopyWords(ctx, [&](uint32_t i) { return REX_RAW_ADDR(dst + i); },
             [&](uint32_t i) { return REX_RAW_ADDR(src + i); });
+  AssetPages::guestWrite(base, dst, bytes);
 }
 
 REX_EXTERN(__imp__sub_8397A0A0);
@@ -221,6 +223,7 @@ REX_HOOK_RAW(sub_8380D048) {
   }
 #endif
   advance(particle);
+  AssetPages::guestWrite(base, state, ParticleStep::bytes);
   ctx.f1.f64 = double(step.opacity);
 }
 

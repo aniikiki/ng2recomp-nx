@@ -23,6 +23,7 @@ target_link_libraries(ng2_deko PRIVATE uamlib deko3d nx)
 set(GUEST "${NG2}/generated/default")
 if(EXISTS "${GUEST}/sources.cmake")
     include("${GUEST}/sources.cmake")
+    include("${NG2}/packaging/switch/guest_cards.cmake")
     add_library(ng2_ppc OBJECT ${GENERATED_SOURCES})
     target_precompile_headers(ng2_ppc PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/ppc.h")
     target_compile_options(ng2_ppc PRIVATE -O1 -g0 -ffp-contract=off -fno-strict-aliasing
