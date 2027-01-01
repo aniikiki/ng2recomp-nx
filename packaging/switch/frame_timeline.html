@@ -159,6 +159,13 @@ function showFrame(r) {
   const a=box(root,"应用呈现间隔",r.gap_ns);
   note(a,"上次有效呈现返回 → 本次有效呈现返回。");
   parts(a,r,"delivery_",delivery);
+  if(r.present_status==="single_pair"){
+    group(a,"其中，呈现调用",r.delivery_present_ns);
+    parts(a,r,"present_",{kickoff:"驱动提交命令",window:"提交系统窗口",other:"调用内其余时间"});
+    note(a,"这三项已计入上面的呈现调用。驱动和窗口调用均包含等待。");
+  }else if(r.present_status){
+    note(a,"呈现调用的计数或时间不完整，保留总耗时。");
+  }
   group(a,"超出 60 FPS 预算",Math.max(0,r.gap_ns-budget));
   note(a,"这段时间已包含在呈现间隔内。分项只计算落在该间隔内的部分。");
   const b=box(root,"GPU 间隔中确认在提交前的部分",r.gap_before_submit_ns);

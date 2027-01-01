@@ -68,6 +68,39 @@ def replay_batch(data, target, ids):
             target[attempt] = sample
 
 
+def stream_batch(data, target, ids):
+    columns = ("attempt", "stream_eligible_bytes", "stream_assist_bytes")
+    if data.partition(",")[0].count("/") == 3:
+        columns += ("stream_queued_bytes",)
+    batch = {}
+    table(data, columns, batch, None)
+    if len(batch) != 32 or list(batch) != list(range(min(batch), min(batch) + 32)):
+        raise ValueError("noncontiguous primary stream batch")
+    for index, s in batch.items():
+        if (not 0 <= s["stream_assist_bytes"] <= s["stream_eligible_bytes"] or
+                not 0 <= s.get("stream_queued_bytes", 0) <= (3 << 20)):
+            raise ValueError(f"inconsistent primary stream counters at {index}")
+        if index in ids:
+            if index in target:
+                raise ValueError(f"duplicate primary stream record {index}")
+            target[index] = s
+
+
+def asset_batch(data, target, ids):
+    batch = {}
+    columns = ("attempt", "resident_vertex_bytes", "resident_texture_bytes")
+    if data.partition(",")[0].count("/") == 3:
+        columns += ("resident_index_bytes",)
+    table(data, columns, batch, None)
+    if len(batch) != 32 or list(batch) != list(range(min(batch), min(batch) + 32)):
+        raise ValueError("noncontiguous asset batch")
+    for index, sample in batch.items():
+        if min(sample.values()) < 0 or index in target:
+            raise ValueError(f"invalid asset counters at {index}")
+        if index in ids:
+            target[index] = sample
+
+
 def replay_summary(rows):
     """Keep the number of unobserved samples visible in either cadence."""
     for slot in (0, 1):
@@ -98,7 +131,7 @@ def print_replay(rows):
 def timeline(path, rows):
     ids = {r["attempt"] for r in rows}
     pictures, kicks, decisions, costs, waits, batches = {}, {}, {}, {}, {}, {}
-    ready, replay = {}, {}
+    ready, replay, streams, assets = {}, {}, {}, {}
     with path.open(errors="replace") as log:
         for line in log:
             _, marker, payload = line.partition("NG2 NX ")
@@ -113,6 +146,10 @@ def timeline(path, rows):
                 table(fields(data)["attempt_ns"], DECISION, decisions, ids)
             elif kind == "replay":
                 replay_batch(fields(data)["attempt_ns_bytes"], replay, ids)
+            elif kind == "assets":
+                asset_batch(fields(data)["attempt_bytes"], assets, ids)
+            elif kind == "stream_assist":
+                stream_batch(fields(data)["attempt_bytes"], streams, ids)
             elif kind == "ready":
                 b = fields(data)
                 first, last = int(b["first"]), int(b["last"])
@@ -159,6 +196,13 @@ def timeline(path, rows):
     if batches:
         raise ValueError("missing handoff totals")
     for index, sample in replay.items():
+        if index in assets:
+            sample.update(assets[index])
+        if index in streams:
+            s = streams[index]
+            if not 0 <= s["stream_assist_bytes"] <= s["stream_eligible_bytes"] <= sample["vertex_checked_bytes"]:
+                raise ValueError(f"inconsistent primary stream assist at {index}")
+            sample.update(s)
         costs.setdefault(index, {}).update(sample)
     return pictures, kicks, decisions, costs, waits, ready
 

@@ -4,7 +4,8 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from frame_timeline import (
-    DISPATCH, missing, read_events, split_cpu, split_gap, split_main, split_overlap, split_present
+    DISPATCH, interval_floor, missing, read_events, split_cpu, split_gap, split_main, split_overlap,
+    split_present, worst_run, write_html
 )
 
 
@@ -25,6 +26,35 @@ def sample(**changes):
 
 
 class TestTimeline(unittest.TestCase):
+    def test_worst_run(self):
+        # Select by summed excess. Count neither missing observations nor
+        # the shorter gap immediately following a delayed presentation.
+        rows = [dict(attempt=i, gpu_main_ns=ns) for i, ns in enumerate(
+            [19_000_000, 19_000_000, 18_181_818, 21_000_000, None,
+             20_000_000, 20_000_000, 7_000_000], 1)]
+        self.assertEqual(worst_run(rows, "gpu_main_ns", 55), (6, 7, 200_000_000))
+        self.assertIsNone(worst_run(rows, "gap_ns", 55))
+        self.assertIsNone(worst_run(rows, "gpu_main_ns", 45))
+        self.assertEqual(worst_run([dict(attempt=1, gap_ns=18_181_819)], "gap_ns", 55),
+                         (1, 1, 45))
+
+    def test_interval_floor(self):
+        rows = [dict(attempt=a, gap_ns=18_181_818, contiguous=1) for a in range(41, 44)]
+        self.assertEqual(interval_floor(rows, "switch", 41, 43, 55), (18_181_818, 0))
+        rows[0]["gap_ns"] += 1
+        rows[1]["gap_ns"] = 1_000_000
+        self.assertEqual(interval_floor(rows, "switch", 41, 43, 55), (18_181_819, 1))
+        self.assertEqual(interval_floor(rows[:1], "switch", 41, 41, 55), (18_181_819, 1))
+        for invalid in [rows[1:], rows[::2], rows[::-1], [rows[0]] * 3,
+                        [dict(rows[0], contiguous=0), *rows[1:]],
+                        [*rows[:-1], dict(rows[-1], gap_ns=0)]]:
+            with self.assertRaises(ValueError):
+                interval_floor(invalid, "switch", 41, 43, 55)
+        for args in [("docker", 41, 43, 55), ("switch", 41, 43, 0),
+                     ("switch", None, 43, 55), ("switch", 41, None, 55)]:
+            with self.assertRaises(ValueError):
+                interval_floor(rows, *args)
+
     def test_bounded_clock(self):
         r = sample()
         split_gap(r)
@@ -115,6 +145,33 @@ class TestTimeline(unittest.TestCase):
             split_cpu(r, dict(cpu_submit_ns=1061))
         with self.assertRaises(ValueError):
             split_main(r, dict(ui=80, end=66))
+
+    def test_present_queue_counters(self):
+        with TemporaryDirectory() as d:
+            log = Path(d) / "ng2.log"
+            log.write_text("NG2 NX delivery attempt_ns=8/1070/1080/5/1/2/1/7,9/1082/1094/0\n")
+            _, delivery, _ = read_events(log)
+            self.assertNotIn("kickoff_calls", delivery[9])
+            row = sample(**delivery[8])
+            split_present(row)
+            self.assertEqual(row["present_status"], "single_pair")
+            self.assertEqual(row["present_kickoff_ns"], 2)
+            self.assertEqual(row["present_window_ns"], 7)
+            self.assertEqual(row["present_other_ns"], 1)
+            self.assertEqual(row["delivery_present_ns"], 10)
+            html = log.with_suffix(".html")
+            write_html(html, [row], "switch", "mock")
+            self.assertIn('"present_status"', html.read_text().split("keys=")[1].split(",data=")[0])
+            for changes in [dict(kickoff_calls=2), dict(window_calls=0),
+                            dict(window_ns=0), dict(window_ns=10)]:
+                row = sample(**(delivery[8] | changes))
+                split_present(row)
+                self.assertNotEqual(row["present_status"], "single_pair")
+                self.assertNotIn("present_other_ns", row)
+                self.assertEqual(row["delivery_present_ns"], 10)
+            log.write_text("NG2 NX delivery attempt_ns=8/1070/1080/5/1/2/1\n")
+            with self.assertRaises(ValueError):
+                read_events(log)
 
     def test_wire_format(self):
         r = sample()

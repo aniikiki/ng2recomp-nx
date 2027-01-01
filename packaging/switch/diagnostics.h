@@ -20,6 +20,7 @@ struct SwapSample {
   uint64_t attempt, tick;
   uint32_t sceneEvent, scenario, pressed, threaded;
   Tu3Scene tu3Scene;
+  uint32_t streamQueuedBytes{};
 };
 enum class CpuRole { Logic, Producer, Worker, Render };
 int64_t SampleCpu(CpuRole role);
@@ -75,6 +76,9 @@ const uint8_t* ResolveSampleAlias(uint8_t* source, uint32_t size);
 void ObserveSampledResolve(uint32_t aliasBytes);
 const uint8_t* LateReadAlias(uint8_t* source, uint32_t size);
 void ObserveFrame(bool hud, bool menu, bool cutscene, uint16_t event, uint32_t pressed);
+#ifdef __SWITCH__
+void BeginPresentSample();
+#endif
 void ObservePresent(int64_t nowNs, bool success, bool keepAlive,
                     int64_t acquireNs, int64_t presentNs, const FrameDetails& details);
 }

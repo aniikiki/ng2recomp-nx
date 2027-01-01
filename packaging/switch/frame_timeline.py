@@ -19,6 +19,7 @@ DISPATCH = ("attempt has_transfer acquire_begin_ns acquire_end_ns probe_begin_ns
             "device_clock_ns first_submit_ns submit_return_ns queue_top_ns "
             "transfer_begin_ns transfer_end_ns main_top_ns render_queued_ns render_dequeued_ns").split()
 DELIVERY = "attempt present_begin_ns present_end_ns pacing_ns".split()
+QUEUE_DELIVERY = DELIVERY + "kickoff_calls kickoff_ns window_calls window_ns".split()
 
 
 def read_events(path):
@@ -38,10 +39,11 @@ def parse_events(lines):
                 continue
             for item in text[len(name):].strip().split(","):
                 values = list(map(int, item.split("/")))
-                if (len(values) != len(keys) or values[0] in table or values[0] <= 0 or
+                fields = QUEUE_DELIVERY if keys is DELIVERY and len(values) == len(QUEUE_DELIVERY) else keys
+                if (len(values) != len(fields) or values[0] in table or values[0] <= 0 or
                         min(values) < 0 or (keys is DISPATCH and values[1] not in (0, 1))):
                     raise ValueError(f"invalid or repeated {name} row {values[0]}")
-                table[values[0]] = dict(zip(keys[1:], values[1:]))
+                table[values[0]] = dict(zip(fields[1:], values[1:]))
         if text.startswith("route tick_stage_xyz="):
             for item in text.split("=", 1)[1].strip().split(","):
                 tick, stage, x, y, z = item.split("/")
@@ -220,6 +222,18 @@ def split_present(row):
     present = row["present_begin_ns"]
     if not 0 < present <= end:
         raise ValueError(f"invalid present boundary at {row['attempt']}")
+    if "kickoff_calls" in row:
+        # Process-wide counters. Never assign another submission or a
+        # missing driver call to a frame, or clip the original interval.
+        kick, window = row["kickoff_ns"], row["window_ns"]
+        if row["kickoff_calls"] != 1 or row["window_calls"] != 1:
+            row["present_status"] = "ambiguous_counts"
+        elif not kick or not window or kick + window > end - present or present < start:
+            row["present_status"] = "unresolved"
+        else:
+            row["present_status"] = "single_pair"
+            account(row, "present", dict(kickoff=kick, window=window, other=end-present-kick-window),
+                    end - present)
     if not row.get("cpu_submit_ns") or not row.get("submit_return_ns"):
         account(row, "delivery", dict(unknown=max(0, present-start),
                                       present=end-max(start, present)), end-start)
@@ -373,7 +387,7 @@ def write_html(path, rows, source, build):
                               if (k.endswith(("_ns", "_us")) and "offset" not in k)
                               or k in ("frame", "attempt", "tick", "scenario", "scene", "stage",
                                        "x", "y", "z", "gap_status", "has_transfer", "draws",
-                                       "vertices", "pass_index", "kick_tick", "gpu_marks")))
+                                       "vertices", "pass_index", "kick_tick", "gpu_marks", "present_status")))
     with path.open("w", encoding="utf-8") as f:
         head, tail = template.split("/*FRAME_DATA*/")
         f.write(head)
@@ -411,6 +425,63 @@ def summarize(rows, source):
     return len(missing_rows)
 
 
+def interval_floor(rows, source, first, last, fps):
+    """Require one complete sequence of Switch present intervals, including the first gap."""
+    if source != "switch":
+        raise ValueError("minimum FPS requires Switch capture timings")
+    if fps <= 0 or first is None or last is None or first < 1 or last < first:
+        raise ValueError("minimum FPS requires a positive target and an explicit --first/--last range")
+    if len(rows) != last - first + 1:
+        raise ValueError("missing or filtered intervals in requested FPS range")
+    peak = 0
+    misses = 0
+    for attempt, row in enumerate(rows, first):
+        ns = row["gap_ns"]
+        if row["attempt"] != attempt or not row["contiguous"] or ns <= 0:
+            raise ValueError(f"incomplete present interval at attempt {attempt}")
+        misses += ns * fps > 1_000_000_000
+        peak = max(peak, ns)
+    return peak, misses
+
+
+def worst_run(rows, field, fps):
+    """Largest summed excess within a consecutive run of over-budget samples.
+
+    Keep the numerator integral, even at rates with a fractional ns period.
+    A missing observation breaks the run. An on-time frame never cancels
+    an earlier miss. Call after validating the contiguous attempt range.
+    """
+    first = None
+    excess = 0
+    best = None
+    for row in rows:
+        ns = row.get(field)
+        delta = ns * fps - 1_000_000_000 if ns is not None else 0
+        if delta <= 0:
+            first = None
+            excess = 0
+            continue
+        if first is None:
+            first = row["attempt"]
+        excess += delta
+        if best is None or excess > best[2]:
+            best = (first, row["attempt"], excess)
+    return best
+
+
+def report_runs(rows, fps):
+    for label, field in (("present intervals", "gap_ns"), ("CPU submission cycles", "cpu_cycle_ns"),
+                         ("GPU main lists", "gpu_main_ns")):
+        n = sum(row.get(field) is not None for row in rows)
+        burst = worst_run(rows, field, fps)
+        if not burst:
+            print(f"{label}  measured {n}/{len(rows)}  no measured overruns")
+            continue
+        first, last, excess = burst
+        print(f"{label}  measured {n}/{len(rows)}  largest consecutive excess "
+              f"#{first}..{last}  {last-first+1} frames  {excess / fps / 1e6:.3f} ms")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("log", type=Path, nargs="+", help="one launch, oldest rotated file first")
@@ -421,6 +492,8 @@ def main():
     ap.add_argument("--csv", type=Path)
     ap.add_argument("--html", type=Path)
     ap.add_argument("--check", action="store_true", help="require all selected frames to have complete timings")
+    ap.add_argument("--minimum-fps", type=int, help="fail if any Switch present interval in --first..--last "
+                    "misses this rate or is absent, including filtered frames")
     args = ap.parse_args()
     paths = [p.resolve() for p in (*args.log, args.csv, args.html) if p]
     if len(set(paths)) != len(paths):
@@ -440,6 +513,14 @@ def main():
             write_csv(args.csv, rows)
         if args.html:
             write_html(args.html, rows, source, capture.meta["build"])
+        if args.minimum_fps is not None:
+            fps = args.minimum_fps
+            peak, misses = interval_floor(rows, source, args.first, args.last, fps)
+            print(f"minimum {1e9 / peak:.5f} FPS  peak {peak} ns  "
+                  f"over {1_000_000_000 // fps} ns: {misses}/{len(rows)}")
+            report_runs(rows, fps)
+            if misses:
+                return 1
         if args.check:
             if ((args.first is not None and args.first < capture.frames[0]["attempt"]) or
                     (args.last is not None and args.last > capture.frames[-1]["attempt"])):

@@ -11,6 +11,9 @@ plume_commands="$root/ref/Lazarus/app/thirdparty/plume/plume_deko3d_commands.cpp
 if ! grep -qF 'ng2::nx::DrawWords::handle(' "$plume_commands"; then
     git -C "$root/ref/Lazarus" apply "$PWD/packaging/switch/draw_words.patch"
 fi
+if ! grep -qF 'RexSwitchPerfReadQueue(' "$root/ref/Lazarus/sdk/src/ui/switch_perf.cpp"; then
+    git -C "$root/ref/Lazarus" apply "$PWD/packaging/switch/present_times.patch"
+fi
 unset NG2_NX_PENDING_VERSION
 if (($# == 0)); then set -- ng2-startup; fi
 for target in "$@"; do

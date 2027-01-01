@@ -27,6 +27,7 @@
 #include <plume_deko3d.h>
 extern "C" void* RexGmShadowFor(uint64_t window_address);
 extern "C" void RexSwitchPerfCount(unsigned id);
+extern "C" void RexSwitchPerfReadQueue(u64* values);
 extern "C" void RexSwitchPerfResolution(unsigned width, unsigned height);
 #endif
 
@@ -392,15 +393,34 @@ void ng2::nx::NoteDisplayedFrame() {
 #endif
 }
 
+#ifdef __SWITCH__
+static thread_local u64 beforePresent[4];
+
+void ng2::nx::BeginPresentSample() {
+  RexSwitchPerfReadQueue(beforePresent);
+}
+#endif
+
 void ng2::nx::ObservePresent(int64_t nowNs, bool success, bool keepAlive,
                              int64_t acquireNs, int64_t presentNs, const FrameDetails& details) {
   static FrameStats stats;
   if (success && !keepAlive && details.source.attempt) {
+#ifdef __SWITCH__
+    u64 after[4];
+    RexSwitchPerfReadQueue(after);
+#endif
     static std::string deliveries;
     static unsigned count;
     if (count) deliveries += ',';
     fmt::format_to(std::back_inserter(deliveries), "{}/{}/{}/{}", details.source.attempt,
                    nowNs - presentNs, nowNs, details.paceNs);
+#ifdef __SWITCH__
+    // Counter deltas are process-wide. Preserve both call counts so the
+    // reader can reject overlaps instead of assigning them to this frame.
+    fmt::format_to(std::back_inserter(deliveries), "/{}/{}/{}/{}",
+                   after[0] - beforePresent[0], armTicksToNs(after[1] - beforePresent[1]),
+                   after[2] - beforePresent[2], armTicksToNs(after[3] - beforePresent[3]));
+#endif
     if (++count == 16) {
       REXLOG_INFO("NG2 NX delivery attempt_ns={}", deliveries);
       deliveries.clear();

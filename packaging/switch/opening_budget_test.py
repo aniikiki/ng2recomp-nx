@@ -1,7 +1,7 @@
 import io
 import unittest
 
-from opening_trace import ready_spans, replay_batch, replay_summary
+from opening_trace import ready_spans, replay_batch, replay_summary, stream_batch, asset_batch
 from opening_budget import (Capacity, deadlines, envelope, first_pass_limits, fixed_work, improvement_checks,
                             measured_swap_intervals, paired_changes, pass_differences, reference_changes,
                             regression_history, replay_timeline)
@@ -16,6 +16,39 @@ def frame(i, update, slot, gap, queued, gpu=13):
 class Opening(unittest.TestCase):
     def setUp(self):
         self.rows = [frame(1, 1, 0, 25, 4), frame(2, 1, 1, 16, 0), frame(3, 2, 0, 27, 4)]
+
+    def test_asset_batches(self):
+        batch = ",".join(f"{i}/8192/65536" for i in range(1, 33))
+        items = {}
+        asset_batch(batch, items, {1})
+        self.assertEqual(items, {1: dict(attempt=1, resident_vertex_bytes=8192, resident_texture_bytes=65536)})
+        recent = ",".join(f"{i}/8192/65536/1234" for i in range(1, 33))
+        new = {}
+        asset_batch(recent, new, {2})
+        self.assertEqual(new[2]["resident_index_bytes"], 1234)
+        for malformed in (recent[:-5], recent.replace("/1234", "/-1", 1)):
+            with self.assertRaises(ValueError):
+                asset_batch(malformed, {}, {1})
+        for malformed in (batch.split(",", 1)[1], batch.replace("32/8192", "32/-1"),
+                          batch.replace("32/8192", "29/8192")):
+            with self.assertRaises(ValueError):
+                asset_batch(malformed, {}, {1})
+        with self.assertRaises(ValueError):
+            asset_batch(batch, items, {1})
+
+    def test_primary_stream_batches(self):
+        def batch(counts):
+            return ",".join(f"{i}/{counts}" for i in range(1, 33))
+        new, old = {}, {}
+        stream_batch(batch("8192/2048/4096"), new, {1})
+        stream_batch(batch("8192/2048"), old, {1})
+        self.assertEqual(new[1].pop("stream_queued_bytes"), 4096)
+        self.assertEqual(new, old)
+        for bad in ("8192/-1", "2048/8192", "8192/0/3145729"):
+            with self.assertRaises(ValueError):
+                stream_batch(batch(bad), {}, {2})
+        with self.assertRaises(ValueError):
+            stream_batch(batch("0/0/0"), old, {1})
 
     def test_replay_rows_validate_every_attempt_before_selection(self):
         def batch(first=1, sample="900/2/40/9000/1500/6000/70/80/50/100/25"):

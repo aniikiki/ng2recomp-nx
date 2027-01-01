@@ -1,0 +1,18 @@
+--- a/sdk/src/ui/switch_perf.cpp
++++ b/sdk/src/ui/switch_perf.cpp
+@@ -1278,6 +1278,15 @@
+ 
+ extern "C" {
+ 
++// Read existing process-wide libnx counters on demand. This adds no
++// timers, allocation or callbacks to either wrapped driver call.
++void RexSwitchPerfReadQueue(u64* values) {
++  values[0] = g_calls[kKickoff].n.load(std::memory_order_relaxed);
++  values[1] = g_calls[kKickoff].ticks.load(std::memory_order_relaxed);
++  values[2] = g_calls[kQueueBuffer].n.load(std::memory_order_relaxed);
++  values[3] = g_calls[kQueueBuffer].ticks.load(std::memory_order_relaxed);
++}
++
+ Result __wrap_threadCreate(Thread* t, ThreadFunc entry, void* arg, void* stack_mem,
+                            size_t stack_sz, int prio, int cpuid) {
+   const Result rc = __real_threadCreate(t, entry, arg, stack_mem, stack_sz, prio, cpuid);
