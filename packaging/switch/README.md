@@ -1034,8 +1034,11 @@ the generated substitutions and checks the original code byte for byte.
   a 24-byte descriptor's affected 64-byte blocks and always checks the two
   dynamic stream blocks. A device change resends the entire window.
   Inline draws with data written after BeginVertices rescan all 12
-  fetch blocks and use the same 16 live register blocks as an ordinary
-  draw. The producer builds each pending record in a private buffer
+  fetch blocks and use the same register ranges as an ordinary draw.
+  Both use snapshots for index headers, declarations and surfaces.
+  Replay installs the snapshot pointers before drawing, so the recorder
+  can omit the two blocks containing the original guest pointers.
+  The producer builds each pending record in a private buffer
   until the vertices are ready. Clears, resolves and swaps retain the
   full register scan.
 - The replay worker converts changed blocks to host order once, uploads
@@ -1298,7 +1301,44 @@ work. No extra GPU fences are inserted. The SDK also writes
 `logs/rex/rex_profile.log` after warm-up. An old report may remain on disk
 after a normal launch.
 
+### Inspect resource reuse
+
+With `perf.flag`, `NG2 NX assets` reports batches of 32 attempts with
+resource activity. Each `attempt_bytes` entry gives the attempt number,
+then vertex, texture and index bytes that skipped a repeated content check.
+Older logs omit the final field. The new `resident_index_bytes` counter is
+already included in both `index_probe_bytes` and `index_reused_bytes`.
+Subtract it from the latter to count verified index hits that reread the data.
+`verify_bytes` and `dirty_bytes` cover the entire batch. The first counts
+ranges selected for a full comparison. The second counts ranges that
+lost their reuse proof. Each range can be counted more than once.
+These counters measure CPU read traffic. Use the submission and present
+timelines below to check whether a reduction affects frame time.
+
+Page tracking remains active with logging disabled. The Switch build
+and the Docker smoke build instrument copies of the generated partitions.
+Only tagged, stable resources with a matching content check qualify.
+A write through any physical memory view invalidates the affected pages.
+The Docker mission test with `NG2_NX_VERIFY_STATIC=1` compares reused
+vertices and 16-bit indices with their upload shadows and rechecks texture
+contents. Index hits require the same allocation, draw slice, load and upload
+generation. The first matching draw compares every byte. A write forces
+comparison again, and the worker renews a clean proof after 16 logic frames.
+
 ### Inspect one frame
+
+To check the slowest present interval in a recorded fight, use the actual
+first and last attempt numbers from that Switch launch. For example,
+`python3 packaging/switch/frame_timeline.py ng2_001.log --first 38048 --last 40793 --minimum-fps 55`
+requires every interval in that range to be at most 18,181,818 ns. The first
+interval counts too. Missing, filtered or discontinuous attempts invalidate
+the check. Add `--check` to require complete CPU and GPU breakdowns as well.
+For each timeline, the command also reports the uninterrupted run with the
+largest total time over budget. Short intervals and missing samples end a
+run. Only the present intervals determine the FPS result. CPU submission
+cycles and GPU main lists overlap and cannot be added together.
+Present intervals measure the game's calls returning from presentation.
+They do not identify individual panel refreshes.
 
 From 0.1.221 the same `perf.flag` enables a per-frame timeline in the game
 log. No other flag is needed. Start recording before the slow area and
@@ -1326,6 +1366,14 @@ those presentation intervals and marks uncovered time explicitly.
 - `gap_ns` measures the time between two successful application present
   returns. The `delivery_` fields partition that interval. Panel scanout
   is unavailable.
+- Starting with 0.1.229, Switch `delivery` rows append the kickoff count
+  and duration, then the window queue count and duration in nanoseconds.
+  With `perf.flag`, the renderer reads the SDK's existing process counters
+  around present. A single matching pair yields `present_kickoff_ns`,
+  `present_window_ns` and `present_other_ns` inside `delivery_present_ns`.
+  These are elapsed call times including waits. They cannot distinguish
+  driver execution from preemption or prove GPU saturation. Ambiguous
+  counts or overlapping durations leave that subdivision blank.
 - `cpu_cycle_ns` spans successive main submissions. Its `cycle_` fields
   include waiting and are clipped to that cycle. Thread CPU samples and
   nested timers use their own boundaries and can overlap.
