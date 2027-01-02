@@ -73,7 +73,7 @@ const uint8_t* AtlasPage(uint32_t offset);
 #endif
 const uint8_t* ResolveReadAlias(uint8_t* source, uint32_t size);
 const uint8_t* ResolveSampleAlias(uint8_t* source, uint32_t size);
-void ObserveSampledResolve(uint32_t aliasBytes);
+void ObserveSampledResolve(uint32_t aliasBytes, bool batched);
 const uint8_t* LateReadAlias(uint8_t* source, uint32_t size);
 void ObserveFrame(bool hud, bool menu, bool cutscene, uint16_t event, uint32_t pressed);
 #ifdef __SWITCH__

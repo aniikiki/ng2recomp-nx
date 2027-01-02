@@ -11,6 +11,32 @@ namespace ng2::nx {
 
 enum class Scene { Other, Menu, Cutscene, Gameplay, Mixed };
 
+// The TU3 charge counter is authoritative even if essence supplies a
+// level immediately. A clear can also be an interrupt or a cancellation.
+struct ChargeEvents {
+  uint64_t tick = 0;
+  uint16_t area = 0, level = 0, count = 0;
+  uint8_t slot = 0;
+
+  const char* observe(uint64_t now, uint16_t stage, uint8_t index,
+                      uint16_t current, uint16_t held, uint16_t first, uint16_t second) {
+    if (index >= 4 || current > 2 || !first || second <= first || second == 0xffff) {
+      *this = {};
+      return nullptr;
+    }
+    const bool continuous = tick && now >= tick && now - tick <= 1 && stage == area && index == slot;
+    const char* edge = nullptr;
+    if (held) {
+      if (!continuous || !count) edge = "charge_begin";
+      else if (current != level) edge = "charge_level";
+    } else if (continuous && count) {
+      edge = "charge_end";
+    }
+    *this = {now, stage, current, held, index};
+    return edge;
+  }
+};
+
 // TU3's pad edges are post-rebind. A sequence is evidence of intent
 // only. Observe the landing separately, relative to the launch height.
 struct CombatEvents {

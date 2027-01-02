@@ -186,14 +186,34 @@ def distortion_pixel(src):
     assert 'c255 = asfloat(uint4(0xC0490FDB, 0xBF800000, 0x3F000000, 0x3DCCCCCD))' in src
     # The constants in these two products are normal. A subnormal input
     # cannot change the following +0.5 or -pi. Squaring abs(x) rounds
-    # any subnormal to positive zero. The cubic term is bounded by one
-    # and a subnormal product disappears in the following +1. Retain
+    # any subnormal to positive zero. A subnormal cubic term
+    # disappears in the following +1. Retain
     # the separate rounding steps, including the subtraction from one.
     block = block.replace('r0.x = mulz(r1.w, c254.z) + c255.z;',
                           'precise float nxPhase = r1.w * c254.z;\n\tr0.x = nxPhase + c255.z;')
     block = block.replace('vectorResult.x = mulz(r0.x, c254.x);',
                           'precise float nxAngle = r0.x * c254.x;\n\tvectorResult.x = nxAngle;')
     block = block.replace('ps = max(r3.w, r3.w);', 'ps = r3.w;')
+    # For abs(x) < 1 keep the same separately rounded square, cube
+    # and subtraction. Otherwise the old clamped edge was exactly +0.
+    # Check the input magnitudes with integer comparisons so infinity
+    # and NaNs also yield +0. The largest float below 1 has a normal
+    # positive edge, so this replaces the old edge's zero test exactly.
+    clamp = 'vectorResult.yw = min(abs(r0.yw), c254.yy);'
+    assert block.count(clamp) == 1
+    block = block.replace(clamp,
+                          'vectorResult.yw = abs(r0.yw);\n\tuint2 nxEdgeBits = asuint(vectorResult.wy);')
+    for axis, factor, x, y in [('x', 'r0.z', 'r0.z', 'r0.x'), ('y', 'r1.z', 'r0.y', 'r1.z')]:
+        old = f'r0.{axis} = mulz({x}, {y});'
+        assert block.count(old) == 1
+        block = block.replace(old, f'precise float nxOffset{axis.upper()} = {x} * {y};\n\t'
+                              f'r0.{axis} = any(bool2(nxEdgeBits.{axis} >= 0x3f800000u, '
+                              f'abs({factor}) < asfloat(0x00800000))) ? 0.0 : nxOffset{axis.upper()};')
+    # The next mulz still tests this product before using it. Scaling a
+    # tiny sine by 0.1 cannot make it normal, even without FMUL.FTZ.
+    assert block.count('r0.z = mulz(r0.x, r3.w);') == 1
+    block = block.replace('ps = mulz(c255.w, r0.x);',
+                          'precise float nxWave = c255.w * r0.x;\n\tps = nxWave;')
     block = block.replace('vectorResult.xy = mulz(abs(r0.yw), abs(r0.yw));',
                           'precise float2 nxSquare = abs(r0.yw) * abs(r0.yw);\n\tvectorResult.xy = nxSquare;')
     block = block.replace('r0.xy = mulz(-r4.yx, abs(r0.wy)) + c254.yy;',
@@ -445,6 +465,28 @@ def reflection_dot(body, ps):
     return body.replace(dot, f'{vec}.w + mulz({vec}.w, 1.0)')
 
 
+def normal_products(body, ps):
+    # Only the normalized vector from the checked UNORM normal map is
+    # known finite. The other vector can be arbitrary. FMUL.FTZ flushes
+    # its tiny inputs to signed zero. Both consumers (the nxTwice mask
+    # and the ordered diffuse test) canonicalize a zero sum to +0.
+    # Keep the normal's mask for 0 * NaN/Inf. Leave both masks on the
+    # two later specular dots, which use the reflected, unbounded vector.
+    detail = ps == 0x5e3a666b748e4ab2
+    unit = 'r5' if detail else 'r1'
+    pairs = [('r5.w', '-r4', unit), ('r0.z', unit, 'r3'), ('r0.w', unit, 'r2')] if detail else [
+        ('r1.w', 'r4', unit)]
+    for i, (reg, lhs, rhs) in enumerate(pairs):
+        old = f'{reg} = dotz({lhs}.zxy, {rhs}.zxy);'
+        assert body.count(old) == 1
+        p = f'nxBumpDot{i}'
+        code = (f'precise float3 {p} = select(abs({unit}.zxy) < asfloat(0x00800000), '
+                f'(float3)0.0, {lhs}.zxy * {rhs}.zxy);\n\t'
+                f'{reg} = ({p}.x + {p}.y) + {p}.z;')
+        body = body.replace(old, code)
+    return body
+
+
 def shadow_normal(prefix, body, ps):
     # Both TU3 bodies are fingerprinted before this step. Each draw
     # checks the bound image and sampler in slot 2.
@@ -556,6 +598,8 @@ def shadow_normal(prefix, body, ps):
         assert region.count(expr) == 1
         region = region.replace(expr, f'log2(abs(nxBase.{"xy"[i]}))')
     body = body[:-len(tail)] + region + ' * BumpFactor.ww;' + suffix
+    if 'cbuffer Registers {' in prefix:
+        body = normal_products(body, ps)
     # The decoded vector has length <= sqrt(3), so every nonzero
     # normalized component is normal. For the detail profile the original
     # comparison shares a predicate with the two diffuse dots on Maxwell.
@@ -915,6 +959,9 @@ def check_shadow_blob(ps, blob, intact=False):
     assert text == path.with_suffix('.glsl').read_text()
     src = (OUT/'hlsl'/f'{ps:016x}_ps.hlsl').read_text()
     assert path.with_suffix('.hlsl').read_text() == shadow_pixel(lower_game(src, 'ps'), ps, intact)
+    if ps in BUMP_SHADOW:
+        products = 86 if ps == 0x5e3a666b748e4ab2 else 62
+        assert check_fmul_ftz(blob[16+size:], name, separate=True) == products
     check_shadow_layout(ps, text, base.with_suffix('.glsl').read_text(), intact)
     if not intact:
         check_shared_reads(text, name, fetch=False)
@@ -1054,7 +1101,38 @@ def tone_limit(text):
     bloom = '    vec4 _143 = texture(SPIRV_Cross_CombinednxTexture1nxSampler1, _124.xy);\n'
     assert 'vec4 _124 = _79;\n    _124.w = _24;' in segment
     assert text.count(scene) == text.count(bloom) == 1 and 'discard;' not in segment
-    return text.replace(bloom, '').replace(scene, scene + bloom.replace('_124.xy', '_79.xy'))
+    text = text.replace(bloom, '').replace(scene, scene + bloom.replace('_124.xy', '_79.xy'))
+    return tone_bloom(text)
+
+
+def tone_bloom(text):
+    # MaterialPixel::bloomProduct requires a normal finite c15.y and a
+    # zero swap word. FTZ converts tiny samples to signed zero and the
+    # +0.0 addend makes either sign positive. Keep the scene addition
+    # separate so that rounding the bloom product still precedes it.
+    first = text.index('    bvec4 _148 = ')
+    end = text.index('    SPIRV_CROSS_BRANCH', first)
+    assert source_key(text[first:end]) == 0x4eeee432fc8107aa
+    assert 'Shared.sc[42].x' not in text
+    return text[:first] + '''    precise vec4 _27 = fma(_143, Registers.regs[15].yyyy, vec4(uintBitsToFloat(Shared.sc[42].x)));
+    precise vec4 _158 = _27 + vec4(_138.xyz, _85.w);
+''' + text[end:]
+
+
+def check_tone_bloom(blob):
+    ops = dksh_instructions(blob)
+    indices = [i for i, word in enumerate(ops) if is_ffma(word >> 48)]
+    assert len(indices) == 4
+    i = indices[0]
+    assert i > 0 and indices == list(range(i, i + 4))
+    # c[4][672] -> R0, then four FMAs with c[3][244] and four
+    # separately rounded adds. R0 remains live across all four FMAs.
+    assert ops[i - 1] == 0x4c9807900a870000
+    for lane in range(4):
+        op, add = ops[i + lane], ops[i + lane + 4]
+        assert op >> 48 == 0x49a0 and (op >> 39) & 255 == 0 and op & 255
+        assert (op >> 34) & 31 == 3 and (op >> 20) & 0x3fff == 61
+        assert add >> 44 == 0x5c581 and (add >> 8) & 255 == op & 255
 
 
 UNORM_SHADOWS = (0xf7bec68d4b861b81, 0x855d739ccff31104, 0x6a0b41f22f54ebfd,
@@ -1073,11 +1151,12 @@ SHARED_DETAIL = {
     'uv_shadow_ps': DETAIL_SHADOW,
     'uv_material_ps': DETAIL_SHADOW,
 }
-UNORM_SOURCES = {**UNORM_INTACT, **SHARED_DETAIL}
+STRIP_SPEC = 'strip_spec_ps'
+UNORM_SOURCES = {**UNORM_INTACT, **SHARED_DETAIL, STRIP_SPEC: '483048e829ed8aed_ps'}
 CUTOUT_DETAIL = 'eebd67da77be6625_ps'
 UNORM_INPUTS = (('45fbd24ec456f394_ps', 'f4ed35005ad35885_ps') +
                 tuple(f'{ps:016x}_ps' for ps in UNORM_SHADOWS) + UNORM_NORMALS + UNORM_JOINTS +
-                tuple(UNORM_INTACT) + (CITY_DETAIL,) + tuple(SHARED_DETAIL) + (CUTOUT_DETAIL,))
+                tuple(UNORM_INTACT) + (CITY_DETAIL,) + tuple(SHARED_DETAIL) + (CUTOUT_DETAIL, STRIP_SPEC))
 
 
 def joint_color(prefix, body, ps, shadow=True):
@@ -1374,9 +1453,41 @@ DETAIL_PRODUCTS = {
 }
 
 
+# Shadow receivers with base and detail textures. Verify the entire
+# specialized TU3 body and the number of separately rounded FMULs.
+LAYERED_RGB = {
+    DETAIL_SHADOW: (0xc2d646e9a7e52be1, 20),
+    '855d739ccff31104_ps': (0x12fe584cc3e3dddb, 28),
+    '6a0b41f22f54ebfd_ps': (0xb4556c307656bef4, 19),
+    'shared_shadow_ps': (0xbb679c38f593942c, 20),
+    'uv_shadow_ps': (0x744f477032e5c4c0, 20),
+}
+
+
+def layered_rgb(shader, name):
+    # Both UNORM inputs are finite. A tiny detail factor is flushed by
+    # FMUL.FTZ, so the existing product test already covers it. The
+    # resulting [0,2] value also makes a tiny light factor redundant when
+    # a second product test follows. A non-finite light or shadow can
+    # still meet a zero product. Keep both product tests and the last
+    # factor test to preserve Xenos mulz, including positive zero.
+    if name == '6a0b41f22f54ebfd_ps':
+        first = 'bool3 nxDark = abs(r0.zyx) < asfloat(0x00800000);'
+        old = 'or(abs(r3.xyz) < asfloat(0x00800000), nxDark)'
+        assert shader.count(first) == shader.count(old) == 1
+        return shader.replace(first, '').replace(old, 'abs(r3.xyz) < asfloat(0x00800000)')
+    sample, product, color, count = (('r5.yzw', 'r5.yzw', 'r2.xyz', 2) if name.startswith('855d') else
+                                      ('r7.xyz', 'r1.xyz', 'r4.xyz', 1))
+    first = f'bool3 nxDark = abs({sample}) < asfloat(0x00800000);'
+    mask = (f'nxDark = or(abs({color}) < asfloat(0x00800000), '
+            f'or(nxDark, abs({product}) < asfloat(0x00800000)));')
+    assert shader.count(first) == shader.count(mask) == count
+    return shader.replace(first, '').replace(mask, f'bool3 nxDark = abs({product}) < asfloat(0x00800000);')
+
+
 def unorm_pixel(src, name):
     shader = unorm_source(src, name)
-    if name not in DETAIL_PRODUCTS or 'cbuffer Registers {' not in shader:
+    if (name not in DETAIL_PRODUCTS and name not in LAYERED_RGB) or 'cbuffer Registers {' not in shader:
         return shader
     # The draw worker checks both slots on every draw. The doubled
     # UNORM base is finite. Maxwell FMUL.FTZ therefore maps a tiny
@@ -1388,6 +1499,9 @@ def unorm_pixel(src, name):
         for kind, value in (('Texture2D', 'nxTexture'), ('Sampler', 'nxSampler')):
             assert shader.count(f'#define {sampler}_{kind}DescriptorIndex {value}{index}\n') == 1
     code = shader.split('CubeMapData cubeMapData = (CubeMapData)0;')[1]
+    if name in LAYERED_RGB:
+        assert source_key(code) == LAYERED_RGB[name][0]
+        return layered_rgb(shader, name)
     assert source_key(code.split('precise float', 1)[0]) == DETAIL_PRODUCTS[name]
     if name in (UNORM_INPUTS[1], CUTOUT_DETAIL):
         detail = 'r0' if name == CUTOUT_DETAIL else 'r1'
@@ -1403,12 +1517,54 @@ def unorm_pixel(src, name):
     return shader
 
 
+def strip_specular(src):
+    # The draw checks the live shadow, clip and detail bits and verifies
+    # the bound images and samplers in slots 0..2. The specular and VSM
+    # samples remain unrestricted. Keep both masks on the light vectors.
+    prefix, body = scene_pixel(src).split('void main(')
+    assert sha256(body.encode()).hexdigest()[:16] == '5a47b1b131ca28e7'
+    for slot, tex in ((0, 'TextureSampler'), (1, 'TextureSampler2'), (2, 'NormalSampler'),
+                      (3, 'SpecMapSampler'), (14, 'ShadowMapSamp')):
+        for kind, label, base, pack in (('Texture2D', 'nxTexture', 0, 0), ('Sampler', 'nxSampler', 512, 16)):
+            name = f'{tex}_{kind}DescriptorIndex'
+            raw = f'vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + {base + 4 * slot})'
+            value = f'{label}{slot}' if 'cbuffer Registers {' in prefix else raw
+            assert prefix.count(f'#define {name} {value}\n') == 1
+            reg = f'c{pack + slot // 4}.{"xyzw"[slot % 4]}'
+            assert prefix.count(f'uint {name} : packoffset({reg});') == 1
+
+    # The four-lane dot has the previous ZXY prefix and a final w * 1.
+    # Preserve its final zero mask, association and ordered comparisons.
+    assert 'r10.xyzw = select(c255.xxxy == 0.0, -r4.zxyy, c255.yyyy);' in body
+    assert 'r5.w = dotz(-r4.zxy, r5.zxy);' in body
+    body = body.replace('dotz(r5.zxyw, r10.xyzw)', 'r5.w + mulz(r5.w, 1.0)')
+    body = body.replace('mulz(r0.z, r1.x)', '(r0.z * r1.x)')  # 0/1 predicates
+
+    # Each component of 2 * UNORM - 1 is zero or at least 2^-24 in
+    # magnitude. Adding the smallest normal leaves every nonzero squared
+    # length unchanged and gives a finite scale for the zero vector.
+    body = body.replace('ps = clamp(rsqrt(abs(r0.x)), FLT_MIN, FLT_MAX);',
+                        'ps = rsqrt(r0.x + asfloat(0x00800000));')
+    body = body.replace('r5.xyz = mulz(r9.xyz, r0.xxx);',
+                        'precise float3 nxUnit = r9.xyz * r0.xxx;\n\tr5.xyz = nxUnit;')
+    for flag in (1, 2, 512, 1024):
+        key = f'g_Booleans(4) & {flag}u'
+        assert body.count(key) == 1 + (flag == 1024)
+        body = body.replace(key, f'{1 & flag}u')
+    if 'cbuffer Registers {' in prefix:
+        # Both factors are finite. The device backend checks FMUL.FTZ.
+        body = body.replace('r8.xzw = mulz(r8.xzw, r0.zyx);', 'r8.xzw = r8.xzw * r0.zyx;')
+    return early_opaque(prefix + 'void main(' + body)
+
+
 def unorm_source(src, name):
     # A UNORM sample t in [0,1] cannot turn a tiny operand into a
     # normal product. Keep the check on t itself (the other input can
     # be Inf), then test the product before the next Xenos multiply.
     # Both selects still produce +0 for either sign of a tiny input.
     assert name in UNORM_INPUTS
+    if name == STRIP_SPEC:
+        return strip_specular(src)
     if name in SHARED_DETAIL:
         return shared_detail(src, name)
     if name in UNORM_JOINTS:
@@ -1494,9 +1650,12 @@ def detail_product(src, *, cutout):
 
 
 def unorm_table(lines, symbols):
-    assert len(symbols) == len(UNORM_INPUTS) == 23
+    assert len(symbols) == len(UNORM_INPUTS) == 24
     lines.append(f'static_assert(ng2::nx::MaterialPixel::unormCount == {len(symbols)});')
     for i, name in enumerate(UNORM_INPUTS):
+        if name == STRIP_SPEC:
+            lines.append(f'static_assert(ng2::nx::MaterialPixel::stripSpec == {i});')
+            continue
         if name in SHARED_DETAIL:
             ps = int(SHARED_DETAIL[name][:16], 16)
             material = str(name.endswith('_material_ps')).lower()
@@ -1527,6 +1686,20 @@ def check_unorm_blob(name, raw):
     source = UNORM_SOURCES.get(name, name)
     src = (OUT/'hlsl'/(source + '.hlsl')).read_text()
     assert path.with_suffix('.hlsl').read_text() == unorm_pixel(lower_game(src, 'ps'), name)
+    if name == STRIP_SPEC:
+        check_fmul_ftz(raw[16+size:], name, separate=True)
+        assert 'layout(early_fragment_tests) in;' in text
+        assert not any(v in text for v in ('discard;', 'imageStore(', 'gl_FragDepth', 'atomic', 'gl_SampleMask'))
+        original = (OUT/'nx'/(source + '.glsl')).read_text()
+        assert original.count('texture(') == text.count('texture(') == 5
+        for i in (0, 1, 2, 3, 14):
+            binding = f'texture(SPIRV_Cross_CombinednxTexture{i}nxSampler{i},'
+            assert text.count(binding) == original.count(binding) == 1
+        previous = game_cost((OUT/'nx'/(source + '.dksh')).read_bytes())
+        assert all(a <= b for a, b in zip(game_cost(raw[16+size:]), previous))
+        return
+    if name in LAYERED_RGB:
+        assert check_fmul_ftz(raw[16+size:], name, separate=True) == LAYERED_RGB[name][1]
     if name in DETAIL_PRODUCTS:
         check_fmul_ftz(raw[16+size:], name, separate=True)
     if name in SHARED_DETAIL:
@@ -1563,6 +1736,8 @@ def check_unorm_blob(name, raw):
         assert inputs(text) == inputs(base) - {'layout(location = 6) in vec4 in_var_TEXCOORD6;'}
         return
     if source in UNORM_NORMALS:
+        products = 75 if source.startswith('5e3a') else 54
+        assert check_fmul_ftz(raw[16+size:], name, separate=True) == products
         program, = (m for m in GEOMETRY_PIXELS if m[1] == int(name[:16], 16))
         check_material_layout(program, text, (OUT/'nx'/(source+'.glsl')).read_text(), opaque=name in UNORM_INTACT)
         assert 'nxTexture2nxSampler2' in text
@@ -1644,6 +1819,8 @@ def check_tone_blob(name, raw):
         assert text.count('texture(') == 2 and text.count(' in vec4 ') == 2
         assert text.count('min(_135, _86)') == 1 and 'isnan(' not in text
         assert text.count('if (_121 > _103)') == 1
+        assert text.count('vec4(uintBitsToFloat(Shared.sc[42].x))') == 1
+        check_tone_bloom(raw[16+size:])
         check_inputs(text, path.name)
 
 
@@ -2024,11 +2201,12 @@ SKIN_STRIDES = {
 
 
 STRIP_LAYOUT = (0x192d3813b5783765, 0, 0, False)
+DISTORT_LAYOUT = (0x3bf9d286de828385, 0xc50a636d6a7246ea, 0, False)
 LIT_STRIP_LAYOUT = (0x683d2523aedf6e8e, 0xc7f64b7edffa560e, 0x1ee2, False)
 
 
 def geometry_stride(program):
-    if program in (STRIP_LAYOUT, LIT_STRIP_LAYOUT):
+    if program in (STRIP_LAYOUT, LIT_STRIP_LAYOUT, DISTORT_LAYOUT):
         return 20
     if program in COLOR_STRIPS:
         return 20 if program == COLOR_STRIPS[0] else 24
@@ -2953,7 +3131,7 @@ INSTANCE_POINT_RGB = ('select(or(abs(r0.wzy) < asfloat(0x00800000), '
 def bounded_points(body, vs, curve):
     # DirectionalLight::points checks every enabled radius, coefficient
     # and RGB lane. For d below the radius, positive constant attenuation
-    # bounds the denominator below by 2^-16 for b >= 0. Static meshes
+    # bounds the denominator below by 2^-16 for b >= 0. Meshes and lit strips
     # also admit b^2 <= 2ac for negative b, with a lower bound above
     # 2^-18 including rounding and the TU3 epsilon. The terms sum to less
     # than 2^51, so the reciprocal is finite and normal. A +0 color gives
@@ -3138,6 +3316,46 @@ def mesh_specular(body, vs):
 
     assert 'nxBase' not in body
     return re.sub(expr, fold, body).replace('{', '{\n\tprecise float nxBase = 0.0;', 1)
+
+
+def group_skin_lights(body, vs):
+    # Only group directionals whose comparisons see the same r0.w.
+    # Initializing a flag in r0.w itself clears it before its comparison.
+    flags = {
+        0xc0a01b9997dac5c8: ('r4.x', 'r2.w', 'r0.w'),
+        0xd03a50e8a124940e: ('r3.x', 'r2.w', 'r1.w'),
+    }.get(vs)
+    if not flags:
+        return body
+    init = ''.join(
+        f'\tps = 0.0;\n\t{reg} = ps;\n\tif ((({bit}u) != 0) == true)\n\t{{\n'
+        f'\t\tps = abs(r0.w) >= 0.0;\n\t\t{reg} = ps;\n\t}}\n'
+        for bit, reg in zip((64, 128, 256), flags))
+    assert body.count(init) == 1 and 'r0.w' not in flags[:2]
+    start = body.index(init) + len(init)
+    gate = re.compile(r'^\tp0 = (r\d+\.[xyzw]) != 0\.0;\n\tps = p0 \? 0\.0 : 1\.0;\n'
+                      r'\tif \(p0\)\n\t\{\n(.*?)^\t\}\n', re.M | re.S)
+    blocks = list(gate.finditer(body, start))
+    assert tuple(b[1] for b in blocks) == flags * 2
+    # The diffuse and specular groups can be separated by point lights.
+    # Neither group nor the intervening code may change a saved flag.
+    for reg in flags:
+        base, lane = reg.split('.')
+        assert not re.search(rf'\b{base}(?:\.[xyzw]*{lane}[xyzw]*)?\s*[-+*/]?=(?!=)',
+                             body[start:blocks[-1].end()])
+    for i in (3, 0):
+        group = blocks[i:i+3]
+        assert group[0].end() == group[1].start() and group[1].end() == group[2].start()
+        for block in group:
+            # ps is reset at each gate. The first use inside the body
+            # must overwrite it, and no inner branch may read p0.
+            assert not re.search(r'\b(?:p0|if|else)\b', block[2])
+            first = re.search(r'\bps\b[^\n]*', block[2])
+            assert not first or re.fullmatch(r'ps = log2\(abs\(nxBase\)\);', first[0])
+        if flags[-1] == 'r0.w':
+            group = group[:2]
+        body = body[:group[0].start(2)] + ''.join(b[2] for b in group) + body[group[-1].end(2):]
+    return body
 
 
 def directional_vertex(src, vs, fog=False, curve=False, points=None):
@@ -3331,6 +3549,7 @@ def directional_vertex(src, vs, fog=False, curve=False, points=None):
             if bounded:
                 helpers += MESH_DOT
             body = mesh_normal_products(body, vs, hemi, bounded)
+    body = group_skin_lights(body, vs)
     return decl + helpers + 'void main(' + body
 
 
@@ -3664,12 +3883,13 @@ def geometry_stream(decl, main, program):
         fields = [(0, '57, false, true', 'xyz', position)]
     if program in STATIC_DEPTH:
         normals, uvs = (), ()
-    elif program == STRIP_LAYOUT:
+    elif program in (STRIP_LAYOUT, DISTORT_LAYOUT):
         # The half pair needs the opposite order after swapping each half.
         normals, uvs = (), ()
         fields.append((3, '6, false, false', 'zyxw', strip_color('packed0.w')))
         w = f'{swap}(packed1.x, 1u)'
-        fields.append((4, '31, false, true', 'xy', f'f16tof32(uint2({w}, {w} >> 16)).yx'))
+        swizzle = 'yx' if program == DISTORT_LAYOUT else 'xy'
+        fields.append((4, '31, false, true', swizzle, f'f16tof32(uint2({w}, {w} >> 16)).{swizzle[::-1]}'))
     elif program == DUAL_UV:
         assert n == 6
         normals, uvs = (), (4, 5)
@@ -3957,6 +4177,32 @@ def check_joint_output(shader, program):
     assert 'nointerpolation' not in src and 'noperspective' not in src
 
 
+def cached_skin_words(text, program):
+    # Slot 95 is range-checked including baseVertex. A cached mesh fits
+    # one SkinStream page and starts in the bound RestMesh pool. Thus
+    # byte arithmetic cannot wrap on a valid vertex. Use one word index
+    # for all of its Load3 operations. Keep the moving-pose branch intact.
+    if not program[3] or program == SKIN_DEPTH:
+        return text
+    width = 3 * len(SKIN_BLOCKS[program[0]][2])
+    assert width in (6, 9)
+    gate = 'if (Palette.boneMeta.w != 0u)'
+    head, tail = text.split(gate)
+    body, rest = tail.split('    }', 1)
+    first, = re.finditer(
+        r'uint (_\d+) = Palette\.boneMeta\.w \+ \(uint\(gl_VertexID\) \* (\d+)u\);\n'
+        r'        uint (_\d+) = \1 >> 2u;', body)
+    address, stride, base = first.groups()
+    assert int(stride) == width * 4 and body.count('Guest._m0[') == width
+    body = body.replace(first.group(), f'uint {base} = (Palette.boneMeta.w >> 2u) + uint(gl_VertexID) * {width}u;')
+    for offset in range(3, width, 3):
+        old = f'({address} + {4 * offset}u) >> 2u'
+        assert body.count(old) == 1
+        body = body.replace(old, f'{base} + {offset}u')
+    assert not re.search(rf'\b{address}\b', body)
+    return head + gate + body + '    }' + rest
+
+
 def cached_skin(src, program):
     # Slot 95 is already validated against every index of this draw.
     # Zero selects the exact legacy transform for a changing pose, including
@@ -4236,12 +4482,88 @@ def geometry_vertex(src, program, three, mode=VertexMode.FULL, *, rigid=True):
     return cached_skin(result, program) if program[3] else result
 
 
+def check_byte_palette(src, joint, stride, lanes='xyzw'):
+    """Prove that all slot-94 rows can only address the first 256 matrices."""
+    assert lanes in ('xyzw', 'xy', 'yz')
+    body = src.split('void main(', 1)[1]
+    source = 'xyzw'[:len(lanes)]
+    load = (f'{joint}.{lanes} = vfetchRaw(vfetchIndex, 95, {stride}, 3, 6, '
+            f'false, true, 0, false).{source};')
+    count = 3 * len(lanes)
+    assert body.count(load) == 1 and body.count('vfetchRaw(vfetchIndex, 94,') == count
+    assert body.count('vfetchRaw(') == body.count('vfetchRaw(vfetchIndex, 95,') + count
+    # No branches or other instructions may redefine the joint register
+    # between the unsigned byte fetch and the last matrix row.
+    rows = set()
+    component = None
+    for line in body.split(load, 1)[1].strip().splitlines():
+        line = line.strip()
+        if line.startswith('vfetchIndex = '):
+            component = line.removeprefix('vfetchIndex = ').removesuffix(';')
+            continue
+        assert not line.startswith(joint + '.')
+        if re.fullmatch(r'r\d+\.[xyzw]+ = (?:[01]\.0|vfetchRaw\(vfetchIndex, 95, [\w, ]+\)\.[xyzw]+);', line):
+            continue
+        row = re.fullmatch(r'r\d+\.xyzw = vfetchRaw\(vfetchIndex, 94, 12, ([048]), '
+                           r'38, false, true, 0, false\)\.xyzw;', line)
+        assert row and component in {f'{joint}.{c}' for c in lanes}, line
+        rows.add((component, row[1]))
+        if len(rows) == count:
+            return
+    raise AssertionError('incomplete byte-indexed palette')
+
+
+# stride in dwords, joint register, dot count, rows per group, exact TU3 block
+PALETTE_ROWS = {
+    'afdeef7a3efc0620_vs': (8, 'r2', 24, 1, 0xb3912c54863bff45),
+    'd703ead1be6fb8ea_vs': (11, 'r1', 36, 6, 0x15df51a27931bd04),
+}
+
+
+def palette_rows(src, name):
+    """Use each group of matrix rows before fetching the next one."""
+    stride, joint, count, group, expected = PALETTE_ROWS[name]
+    check_byte_palette(src, joint, stride)
+    header, main = src.split('void main(', 1)
+    lines = main.splitlines(True)
+    loads = [i for i, line in enumerate(lines) if 'vfetchRaw(vfetchIndex, 94,' in line]
+    start, end = loads[0] - 1, loads[-1] + 1
+    assert source_key(''.join(lines[start:end + count])) == expected, name
+    rows = [lines[i].strip().split('.', 1)[0] for i in loads]
+    assert len(set(rows)) == 12 and 'nxDot' not in src
+    # A destination can alias a matrix row. Keep all writes at the original
+    # boundary and require each dot to read the same inputs as before.
+    writes, pending = [], {}
+    for k, line in enumerate(lines[end:end + count]):
+        dot = re.fullmatch(r'\t(r\d+\.[xyzw]) = (dotz\((r\d+)\.wzxy, (r\d+)\.wzxy\));\n', line)
+        assert dot and dot[3] not in rows and dot[4] in rows
+        assert not any(w.split('.', 1)[0] in (dot[3], dot[4]) for w in writes)
+        writes.append(dot[1])
+        limit = rows.index(dot[4]) // group * group + group - 1
+        pending.setdefault(loads[limit], []).append(f'\tprecise float nxDot{k} = {dot[2]};\n')
+    for i, values in pending.items():
+        lines[i] += ''.join(values)
+    lines[end:end + count] = [f'\t{dest} = nxDot{k};\n' for k, dest in enumerate(writes)]
+    return header + 'void main(' + ''.join(lines)
+
+
 def geometry_table(lines, embed):
     # RunCreateShader stores one skin profile per vertex shader. The
     # primary and alternate fragment IDs are checked on each draw.
     skins = [vs for vs, ps, flags, skinned in GEOMETRY if skinned]
     assert len(skins) == len(set(skins))
     lines.append('#include "packaging/switch/lighting_vertex.h"')
+    for name, (stride, joint, *_) in PALETTE_ROWS.items():
+        raw = (OUT / 'hlsl' / f'{name}.hlsl').read_text()
+        check_byte_palette(raw, joint, stride)
+        lowered = palette_rows(lower_game(raw, 'vs'), name)
+        assert (OUT / 'nx' / f'{name}.hlsl').read_text() == lowered
+        lines.append(f'static_assert(ng2::nx::GeometryVertex::bytePalette(0x{name[:-3]}ULL));')
+    for vs, joint, stride, lanes in [(0x731438f38b9c283a, 'r1', 9, 'xy'),
+                                    (0xd03a50e8a124940e, 'r0', 8, 'yz')]:
+        for path in ('hlsl', 'nx'):
+            check_byte_palette((OUT / path / f'{vs:016x}_vs.hlsl').read_text(), joint, stride, lanes)
+        lines.append(f'static_assert(ng2::nx::GeometryVertex::bytePalette({vs:#x}ULL));')
     for program in LIGHT_PROGRAMS:
         vs = program[0]
         expected = str(vs in DIFFUSE_ONLY).lower()
@@ -4681,7 +5003,30 @@ MODULATE_BATCH = 'modulate_d22b46a919a1c50d_vs'
 PARTICLE_PROGRAMS[MODULATE_BATCH] = MODULATE_BATCH[9:]
 PARTICLE_INSTANCED += (VIEW_PARTICLE, MODULATE_BATCH)
 EARLY_PLAIN = 'early_plain_' + STRIP_NO_FOG[1]
+EARLY_STRIP_FADE = 'early_' + STRIP_NO_FOG[1]
+EARLY_STRIP_TINT = 'early_c7f64b7edffa560e_ps'
 PARTICLE_PROGRAMS[EARLY_PLAIN] = STRIP_NO_FOG[1]
+DISTORT_STREAM = f'stream_{DISTORT_LAYOUT[0]:016x}_vs'
+PARTICLE_PROGRAMS[DISTORT_STREAM] = DISTORT_STREAM[7:]
+STRIP_STREAMS += (DISTORT_STREAM,)
+UNORM_PLAIN = 'unorm_' + EARLY_PLAIN
+PARTICLE_PROGRAMS[UNORM_PLAIN] = STRIP_NO_FOG[1]
+COLORED_RAMPS = {'colored_' + key: key for key in (QUAD_TINT, QUAD_BATCH_TINT, STRIP_TINT, BOUNDED_STRIP)}
+PARTICLE_PROGRAMS.update({key: PARTICLE_PROGRAMS[base] for key, base in COLORED_RAMPS.items()})
+ALL_PARTICLE_RAMPS = RAMP_PARTICLES | COLORED_RAMPS
+UNORM_STRIP_TINT = 'unorm_' + EARLY_STRIP_TINT
+PARTICLE_PROGRAMS[UNORM_STRIP_TINT] = EARLY_EFFECTS[EARLY_STRIP_TINT]
+BLACK_DISTORT = 'black_' + GREATER_DISTORT
+PARTICLE_PROGRAMS[BLACK_DISTORT] = DISTORT_PS
+POSITIVE_PLAIN = 'positive_' + EARLY_PLAIN
+POSITIVE_TINT = 'positive_' + EARLY_STRIP_TINT
+PARTICLE_PROGRAMS[POSITIVE_PLAIN] = PARTICLE_PROGRAMS[UNORM_PLAIN]
+PARTICLE_PROGRAMS[POSITIVE_TINT] = PARTICLE_PROGRAMS[UNORM_STRIP_TINT]
+# Only the distance-ramp vertex variants use these. The generic programs
+# retain their uniform exit when the draw has fog disabled.
+FOG_TINTS = {'fog_' + prefix + GREATER_NAMES[1]: prefix + GREATER_NAMES[1]
+             for prefix in ('unorm_', 'unorm_batch_', 'early_unorm_', 'early_unorm_batch_', 'paired_')}
+PARTICLE_PROGRAMS.update({k: PARTICLE_PROGRAMS[v] for k, v in FOG_TINTS.items()})
 
 
 # These four TU3 programs use the same three consecutive fog blocks.
@@ -4784,9 +5129,9 @@ def particle_unorm(src, name):
         assert 'case 4: return alpha > reference;' in decl and 'float reference = g_AlphaThreshold;' in decl
         code = decl + 'void main(' + particle_alpha_first(body, fixed=True)
         color = 'ColorParam'
-    # c20 is checked on the producer. RGB is normal or +0. The sampler
-    # returns nonnegative, finite colors, so a +0 factor still gives +0.
-    # Keep the Xenos zero guard for tiny texture samples.
+    # ColorRegister::normalized and UnormSource guarantee finite inputs
+    # in [0,1]. FMUL.FTZ handles tiny samples. Canonicalize a possible
+    # negative zero just as mulz does. Batched colors are flat inputs.
     fade = ps == GREATER_NAMES[0]
     rgb = 'r0.yzw' if fade else 'r0.xyz'
     product = f'mulz({rgb}, {color}.xyz)'
@@ -4794,23 +5139,21 @@ def particle_unorm(src, name):
     old = f'{lhs} = {product};'
     assert code.count(old) == 1
     code = code.replace(old, f'precise float3 nxTint = {rgb} * {color}.xyz;\n\t'
-                        f'{lhs} = select(abs({rgb}) < asfloat(0x00800000), (float3)0.0, nxTint);')
+                        f'{lhs} = abs(nxTint);')
     # 0 < c20.w <= 1, with a positive normal GREATER reference. A tiny
-    # input alpha stays tiny. The fade's second mulz still returns +0 in
-    # that case, so neither path can pass the comparison.
+    # input alpha stays tiny. A zero opacity times infinite fog may
+    # produce NaN instead of +0. Both fail the comparison.
     a, b = (color + '.w', 'r0.x') if fade else ('r0.w', color + '.w')
     dst = 'ps' if fade else 'oC0.w'
     old = f'{dst} = mulz({a}, {b});'
     assert code.count(old) == 1
     if fade:
-        # c20.w and the texture alpha are both nonnegative. Test the
-        # magnitude of the fog input first so Maxwell can combine both
-        # comparisons into predicates without an intermediate integer.
-        # Keep the negative product and subsequent addition separate.
+        # A tiny fog factor multiplies a finite opacity. Its flushed
+        # signed zero leaves every passing alpha unchanged. Keep the
+        # negative product and subsequent addition separate.
         fog = 'oC0.w = mulz(-r0.x, r1.w) + r0.x;'
         assert code.count(fog) == 1 and old + '\n\tr0.x = ps;\n\t' + fog in code
-        code = code.replace(fog, 'precise float nxFalloff = select(or(abs(r1.w) < asfloat(0x00800000), '
-                            'r0.x < asfloat(0x00800000)), 0.0, -r0.x * r1.w);\n\t'
+        code = code.replace(fog, 'precise float nxFalloff = -r0.x * r1.w;\n\t'
                             'oC0.w = nxFalloff + r0.x;')
     else:
         # At zero fog the original mulz forces all three lanes to +0.
@@ -4958,7 +5301,7 @@ def quad_transform(decl, body, batch):
     return body
 
 
-def particle_ramp(shader, name):
+def particle_ramp(shader, name, colored=False):
     # Keep the original distance and the dynamic enable/scroll bits. Lit
     # strips have already folded the flag in all three fog blocks.
     decl, body = shader.split('void main(')
@@ -4967,7 +5310,14 @@ def particle_ramp(shader, name):
     end, = re.finditer(r'r0\.xyz = mulz\(r[23]\.xyz, r0\.xxx\) \+ r[12]\.xyz;', body[start.start():])
     lo, hi = start.start(), start.start() + end.end()
     assert source_key(body[lo:hi]) == PARTICLE_RAMPS[name], name
-    body = body[:lo] + fog_ramps('r0.x', 'r0') + body[hi:]
+    assert not colored or name in COLORED_RAMPS.values()
+    if name in (QUAD_COLOR, QUAD_BATCH_COLOR, STRIP_FADE):
+        # GeometryDraw::particleFog allows arbitrary RGB endpoints only
+        # here. The disabled strip clears r0. Its sole read exports W.
+        tail = body[hi:].replace('r0.xyzw = 0.0;', '')
+        fade = 'oColor1.w = max(r0.w, r0.w);'
+        assert tail.count(fade) == 1 and not re.search(r'\br0\b', tail.replace(fade, ''))
+    body = body[:lo] + fog_ramps('r0.x', 'r0', colored=colored) + body[hi:]
     if name in QUAD_VERTICES:
         body = quad_transform(decl, body, name in PARTICLE_INSTANCED)
         # GeometryDraw::particleFog requires bit 1 on every member of
@@ -4980,8 +5330,44 @@ def particle_ramp(shader, name):
     return decl + 'void main(' + body
 
 
+def strip_color_product(shader, distortion=False):
+    # AlphaGreater::stripColor checks this exact constant at draw time.
+    # Before interpolation each UNORM8 lane is +0 or >= 1/255. Either
+    # zero operand gives +0, so neither mulz guard changes this product.
+    param, reg = ('VColParam', 200) if distortion else ('ColorParam', 201)
+    decl, body = shader.split('void main(')
+    assert f'float4 {param} : packoffset(c{reg});' in decl
+    load = (f'regs[{reg}]' if 'cbuffer Registers {' in decl else
+            f'vk::RawBufferLoad<float4>(g_PushConstants.VertexShaderConstants + {reg * 16}, 0x10)')
+    assert f'#define {param} {load}\n' in decl
+    fetch = ('r1.xyzw = (vfetchNormalize(uint4(packed0.w >> 8, packed0.w >> 16, packed0.w >> 24, '
+             'packed0.w) & 0xFF, 8, false, false) * exp2(float(0)));')
+    mul = f'mulz(r1.xyzw, {param}.xyzw)'
+    assert body.count(fetch) == body.count(mul) == 1 and body.index(fetch) < body.index(mul)
+    assert 'r1.' not in body.split(fetch)[1].split(mul)[0]
+    return shader.replace(mul, f'r1.xyzw * {param}.xyzw')
+
+
 def particle_shader(src, name):
-    if name == EARLY_PLAIN:
+    name = FOG_TINTS.get(name, name)
+    if name == BLACK_DISTORT:
+        name = GREATER_DISTORT
+    if name in (UNORM_STRIP_TINT, POSITIVE_TINT):
+        name = EARLY_STRIP_TINT
+    if name == DISTORT_STREAM:
+        # World position, BGRA8 and two halves from a verified 20-byte
+        # stream. Preserve projection, phase, Scroll0 and all varyings.
+        decl, body = src.split('void main(')
+        assert source_key(body) == 0x90362ca6eacb8fd7
+        check_raw_fetch(src, name, 0x80000000)
+        # Decode the half pair immediately before its first use. Only
+        # r0.z changes in between. Avoid two live floats across projection.
+        pair = 'r0.xy = vfetchRaw(vfetchIndex, 95, 5, 4, 31, false, true, 0, false).yx;'
+        branch = 'if (((g_Booleans(0) & 4u) != 0) == true)'
+        assert body.count(pair) == body.count(branch) == 1
+        body = body.replace(pair + '\n\t', '').replace(branch, pair + '\n\t' + branch)
+        return strip_color_product(decl + 'void main(' + geometry_stream(decl, body, DISTORT_LAYOUT), True)
+    if name in (EARLY_PLAIN, UNORM_PLAIN, POSITIVE_PLAIN):
         # Identical inputs and signed-zero handling to the plain strip.
         plain = particle_shader(src, STRIP_NO_FOG[1])
         assert plain.count('void main(') == 1
@@ -5012,8 +5398,7 @@ def particle_shader(src, name):
         decl, body = (distortion_pixel(src) if source == DISTORT_PS else src).split('void main(')
         if source != DISTORT_PS:
             body = particle_alpha_first(body)
-        # Distortion retains its dynamic test. Do not move discard across
-        # the second, derivative-dependent texture read.
+        # Distortion needs the second implicit-LOD read before discard.
         a = body.index('[branch] if (g_SpecConstants() & SPEC_CONSTANT_ALPHA_TEST)')
         b = body.index('}', a) + 1
         assert body[a:b].split() == '[branch] if (g_SpecConstants() & SPEC_CONSTANT_ALPHA_TEST) { if (!alphaTestPasses(oC0.w)) discard; }'.split()
@@ -5035,6 +5420,15 @@ def particle_shader(src, name):
             return decl + '[earlydepthstencil]\nvoid main(' + body
         dynamic = source == DISTORT_PS and name != GREATER_DISTORT
         test = 'alphaTestPasses(oC0.w)' if dynamic else '(oC0.w > g_AlphaThreshold)'
+        if source == DISTORT_PS:
+            # The screen lookup needs the whole quad. After it, reject
+            # using the unchanged alpha before the independent RGB work.
+            rgb = 'r3.xyz = mulz(r3.xyz, r2.xyz) + r0.xyz;'
+            i = body.index(rgb)
+            assert body[:i].count('tfetch2D(') == 2 and body.rindex('tfetch2D(') < i
+            assert body[i:a].split() == (rgb + ' oC0.xyzw = r3.xyzw;').split()
+            reject = 'if (!' + test.replace('oC0.w', 'r3.w') + ') discard;\n\t'
+            return decl + '[earlydepthstencil]\nvoid main(' + body[:i] + reject + body[i:a] + body[b:]
         return decl + '[earlydepthstencil]\nvoid main(' + body[:a] + 'if (!' + test + ') discard;\n\t' + body[b:]
     if name in EARLY_QUADS:
         code = particle_unorm(src, EARLY_QUADS[name])
@@ -5084,9 +5478,9 @@ def particle_shader(src, name):
         body = body.replace('oColor0 = 0.0;', 'oColor0 = ' + particle_row(decl, 6) + ';')
         assert body.count('iInstanceId') == 6 and 'ViewProj(' not in body and 'nointerpolation out' in body
         return decl + 'void main(' + body
-    if name in RAMP_PARTICLES:
-        parent = RAMP_PARTICLES[name]
-        return particle_ramp(particle_shader(src, parent), parent)
+    if name in ALL_PARTICLE_RAMPS:
+        parent = ALL_PARTICLE_RAMPS[name]
+        return particle_ramp(particle_shader(src, parent), parent, name in COLORED_RAMPS)
     if name in (LIT_STRIP, BOUNDED_STRIP):
         return particle_lit_strip(src, name == BOUNDED_STRIP)
     if name in STRIP_VERTICES:
@@ -5108,7 +5502,7 @@ def particle_shader(src, name):
         pos = main.index('\toPos.xyzw = max(r5.xyzw')
         main = main[:pos] + color + tint + uv + scroll + main[pos:]
         shader = decl + 'void main(' + geometry_stream(decl, main, STRIP_LAYOUT)
-        return fog_selection(shader, STRIP_LAYOUT[0]) if name == STRIP_TINT else shader
+        return strip_color_product(fog_selection(shader, STRIP_LAYOUT[0]) if name == STRIP_TINT else shader)
     if name in QUAD_VERTICES:
         shader = particle_quad(src, name)
         return fog_selection(shader, int(PARTICLE_VS[:16], 16)) if name in (QUAD_TINT, QUAD_BATCH_TINT) else shader
@@ -5172,9 +5566,47 @@ def particle_shader(src, name):
     return decl + 'void main(' + body
 
 
+def select_distortion_coordinates(text):
+    # A boolean mix selects the original product or positive zero. Both
+    # neighboring pixels and rejected fragments still contribute their
+    # coordinates to the implicit derivatives of the second texture read.
+    tiny = '1.1754943508222875079687365372222e-38'
+    for lane, value, product in (('x', '_107', '_26'), ('y', 'in_var_TEXCOORD1.z', '_27')):
+        test = f'any(bvec2(_97.{lane} >= 1065353216u, abs({value}) < {tiny}))'
+        old = f'_119.{lane} = {test} ? 0.0 : {product};'
+        assert text.count(old) == 1
+        text = text.replace(old, f'_119.{lane} = mix({product}, 0.0, {test});')
+    return text
+
+
+def black_distortion(text):
+    # On the verified BC3 source every RGB component is zero, so the
+    # guest's zero-select wins even for exceptional vertex values. Keep
+    # the addition to the screen sample and its original rounding. The
+    # selector for unswapped texture coordinates supplies a dynamic +0.
+    assert text.count('vec4 _78 = texture(SPIRV_Cross_CombinednxTexture0nxSampler0, in_var_TEXCOORD0.xy);') == 1
+    assert text.count('vec4 _93 = _78;') == text.count('_93.w = _92;') == 1
+    assert text.count('vec4 _137 = texture(SPIRV_Cross_CombinednxTexture1nxSampler1,') == 1
+    assert text.count('texture(') == 2 and text.count('discard;') == 1
+    assert text.index('vec4 _137 = texture(') < text.index('discard;') < text.index('bvec3 _148')
+    assert 'if (!(_92 > uintBitsToFloat(Shared.sc[42].y)))' in text
+    assert re.findall(r'\b_93\b([^;\n]*)', text) == [
+        ' = _78', '.w = _92', '.xyz), vec3(1.1754943508222875079687365372222e-38))',
+        '.xyz * in_var_COLOR0.xyz', '.w)']
+    assert 'bvec3 _148 = lessThan(abs(_93.xyz), vec3(1.1754943508222875079687365372222e-38));' in text
+    original = 'mix(_30, vec3(0.0), bvec3(_148.x || _150.x, _148.y || _150.y, _148.z || _150.z)) + _137.xyz;'
+    assert text.count(original) == 1
+    return text.replace(original, 'vec3(uintBitsToFloat(Shared.sc[42].x)) + _137.xyz;')
+
+
 def particle_table(lines, symbols):
-    assert len(symbols) == len(PARTICLE_PROGRAMS) == 43
-    assert tuple(PARTICLE_PROGRAMS)[30:] == tuple(EARLY_QUADS) + tuple(EARLY_EFFECTS) + (PAIRED_TINT, MODULATE_BATCH, EARLY_PLAIN)
+    assert len(symbols) == len(PARTICLE_PROGRAMS) == 58
+    assert tuple(PARTICLE_PROGRAMS)[30:45] == tuple(EARLY_QUADS) + tuple(EARLY_EFFECTS) + (PAIRED_TINT, MODULATE_BATCH, EARLY_PLAIN, DISTORT_STREAM, UNORM_PLAIN)
+    assert tuple(PARTICLE_PROGRAMS)[45:53] == tuple(COLORED_RAMPS) + (
+        UNORM_STRIP_TINT, BLACK_DISTORT, POSITIVE_PLAIN, POSITIVE_TINT)
+    assert tuple(PARTICLE_PROGRAMS)[53:] == tuple(FOG_TINTS)
+    assert tuple(FOG_TINTS.values()) == tuple(PARTICLE_PROGRAMS)[9:12:2] + tuple(EARLY_QUADS)[1::2] + (PAIRED_TINT,)
+    assert tuple(COLORED_RAMPS.values()) == (QUAD_TINT, QUAD_BATCH_TINT, STRIP_TINT, BOUNDED_STRIP)
     assert tuple(PARTICLE_PROGRAMS)[3:8] == STRIP_NO_FOG + (FADE_QUAD, FADE_BATCH, FADE_STRIP)
     assert tuple(PARTICLE_PROGRAMS.values())[8:12] == tuple(PARTICLE_KEYS)[1:3] * 2
     assert tuple(PARTICLE_PROGRAMS)[12:16] == (QUAD_COLOR, QUAD_TINT, QUAD_BATCH_COLOR, QUAD_BATCH_TINT)
@@ -5185,6 +5617,8 @@ def particle_table(lines, symbols):
     for field, name in zip(('world', 'color', 'tint'), PARTICLE_KEYS):
         lines.append(f'static_assert(ng2::nx::ColorRegister::{field} == 0x{name[:16]}ULL);')
     lines.append('#include "packaging/switch/material_pixel.h"')
+    vs, ps, _, _ = DISTORT_LAYOUT
+    lines.append(f'static_assert(ng2::nx::AlphaGreater::distortion(0x{vs:016x}ULL, 0x{ps:016x}ULL));')
     vs, ps, flags, _ = LIT_STRIP_LAYOUT
     lines.append(f'static_assert(ng2::nx::AlphaGreater::litStrip(0x{vs:016x}ULL, 0x{ps:016x}ULL));')
     lines.append(f'static_assert(ng2::nx::AlphaGreater::litFlags(0x{flags:x}u));')
@@ -5196,11 +5630,216 @@ def particle_table(lines, symbols):
     lines.append('};')
 
 
+def fog_zero_mask(tiny):
+    # Keep the shared opacity predicate first. UAM can use it directly
+    # on all three comparisons instead of combining it once per lane.
+    return 'bvec3(' + ', '.join(f'nxZero || {tiny}.{c}' for c in 'xyz') + ')'
+
+
+_FOG_OPACITY = re.compile(
+    r'    bvec3 (_\d+) = lessThan\(abs\(in_var_COLOR1\.www\), vec3\((1\.1754943508222875079687365372222e-38)\)\);\n'
+    r'    precise vec3 (_\d+) = _\d+\.xyz \* in_var_COLOR1\.www;\n'
+    r'    vec3 _\d+ = mix\(\3, vec3\(0\.0\), '
+    r'(bvec3\((_\d+)\.x \|\| \1\.x, \5\.y \|\| \1\.y, \5\.z \|\| \1\.z\))\) \+ _\d+\.xyz;')
+
+
+def fold_fog_opacity(text):
+    # Only the scalar opacity is common to all lanes. Keep the three
+    # difference tests, product, zero selection and sum in place. A
+    # reused vector mask or an unrelated swizzle stays on its old path.
+    match = _FOG_OPACITY.search(text)
+    if not match or 'nxZero' in text or len(re.findall(rf'\b{match[1]}\b', text)) != 4:
+        return text
+    start = text.index('\n', match.start())
+    scalar = f'    bool nxZero = abs(in_var_COLOR1.w) < {match[2]};'
+    return text[:match.start()] + scalar + text[start:match.start(4)] + fog_zero_mask(match[5]) + text[match.end(4):]
+
+
+def quad_fog_rgb(text, program):
+    # With tiny opacity the original replaces the entire term with +0.
+    # Multiplying by zero alone cannot preserve this for inf/NaN inputs.
+    # Keep both input tests, the precise product and the separate add.
+    base = FOG_TINTS[program]
+    name = EARLY_QUADS.get(base, base)
+    key, sample, color, result = {
+        'unorm_' + GREATER_NAMES[1]: (0x3aba322f4f308ab7, '_62', 'Registers.regs[20]', '_94'),
+        'unorm_batch_' + GREATER_NAMES[1]: (0x95d97900489d5bf3, '_55', 'in_var_COLOR0', '_84'),
+        PAIRED_TINT: (0x23bb02a33e4d5004, '_76', 'in_var_COLOR0', '_101'),
+    }[name]
+    assert source_key(text.split('void main()')[1]) == key
+    tiny = '1.1754943508222875079687365372222e-38'
+    start = text.index('    precise vec3 ', text.rindex('discard;'))
+    end = text.index('    out_var_SV_Target0 =', start)
+    assert f' = {sample}.xyz * {color}.xyz;' in text[start:end]
+    # Finish red before green and blue so the first product, delta and
+    # mask do not stay live across the other two channels on Maxwell.
+    block = f'''    bool nxZero = abs(in_var_COLOR1.w) < {tiny};
+    vec3 {result};
+    precise float vx = {sample}.x * {color}.x;
+    float rx = abs(vx);
+    precise float dx = (-rx) + in_var_COLOR1.x;
+    precise float mx = dx * in_var_COLOR1.w;
+    bool tx = abs(dx) < {tiny};
+    {result}.x = mix(mx, 0.0, nxZero || tx) + rx;
+    precise vec2 vyz = {sample}.yz * {color}.yz;
+    vec2 ryz = abs(vyz);
+    precise vec2 dyz = (-ryz) + in_var_COLOR1.yz;
+    precise vec2 myz = dyz * in_var_COLOR1.ww;
+    bvec2 tyz = lessThan(abs(dyz), vec2({tiny}));
+    {result}.yz = mix(myz, vec2(0.0), bvec2(nxZero || tyz.x, nxZero || tyz.y)) + ryz;
+'''
+    return text[:start] + block + text[end:]
+
+
+def strip_alpha(text, name):
+    # This GREATER program runs only with a finite nonnegative reference.
+    # With GM107 FMUL.FTZ a tiny first operand yields signed zero or NaN
+    # (e.g. zero times infinity). Neither can survive the final comparison.
+    # The second multiply must still guard tiny fog opacity: a nonzero
+    # first product may survive, even when that product is infinite.
+    header, body = text.split('void main()')
+    plain = name in (STRIP_NO_FOG[1], EARLY_PLAIN)
+    key, sample, product = {
+        EARLY_STRIP_FADE: (0x7f84de29683afc46, '_55', '_16'),
+        EARLY_STRIP_TINT: (0xa5545a3b818a516b, '_56', '_17'),
+        EARLY_PLAIN: (0x39c8b124c9f6de0c, '_52', '_14'),
+    }[EARLY_PLAIN if plain else name]
+    assert source_key(body) == key
+    threshold = '1.1754943508222875079687365372222e-38'
+    old = f'(any(bvec2((abs({sample}) < {threshold}), (abs(in_var_COLOR0.w) < {threshold})))) ? 0.0 : {product};'
+    assert body.count(old) == 1
+    body = body.replace(old, product + ';')
+    if plain:
+        # The no-fog shader canonicalizes negative zero before GREATER.
+        # Both signs fail for every threshold accepted by AlphaGreater.
+        zero = '(floatBitsToUint(_59) == 2147483648u) ? 0.0 : _59'
+        assert body.count(zero) == 1
+        body = body.replace(zero, '_59')
+    if name == EARLY_STRIP_FADE:
+        fog = f'(abs(in_var_COLOR1.w) < {threshold})'
+        old = f'any(bvec2((abs(_15) < {threshold}), {fog}))'
+        assert body.count(old) == 1
+        body = body.replace(old, fog)
+    elif name == EARLY_STRIP_TINT:
+        # All three copies of the right-hand predicate read COLOR1.w.
+        # Keep the ordered comparison, including for NaN, and each
+        # channel's own zero test. Neither product moves or contracts.
+        opacity = f'bvec3 _87 = lessThan(abs(in_var_COLOR1.www), vec3({threshold}));'
+        mask = 'bvec3(_85.x || _87.x, _85.y || _87.y, _85.z || _87.z)'
+        assert body.count(opacity) == body.count(mask) == 1
+        body = body.replace(opacity, f'bool nxZero = abs(in_var_COLOR1.w) < {threshold};')
+        body = body.replace(mask, fog_zero_mask('_85'))
+    return header + 'void main()' + body
+
+
+def strip_unorm_rgb(text, *, tinted=False, positive=False):
+    # Only the sample is known finite. Keep its tiny-operand check even
+    # for infinite or NaN interpolants. FFMA.FTZ with a live +0 addend
+    # turns either sign of a flushed color into +0. For normal operands
+    # the product still rounds once. A literal +0 folds to FMUL in UAM.
+    # Only replace the first RGB product. The fog subtraction, second
+    # masked product and final add in the tinted program stay separate.
+    sample, tiny, color, mul, rgb, suffix = (
+        ('_72', '_75', '_77', '_18', '_80', '.xyz') if tinted else
+        ('_71', '_74', '_76', '_15', '_78', ''))
+    bound = 'vec3(1.1754943508222875079687365372222e-38)'
+    start = f'    bvec3 {tiny} = lessThan(abs({sample}), {bound});'
+    mask = ', '.join(f'{tiny}.{c} || {color}.{c}' for c in 'xyz')
+    old = start + f"""
+    bvec3 {color} = lessThan(abs(in_var_COLOR0.xyz), {bound});
+    precise vec3 {mul} = {sample} * in_var_COLOR0.xyz;
+    vec3 {rgb} = mix({mul}, vec3(0.0), bvec3({mask})){suffix};"""
+    assert text.count(old) == 1 and 'layout(early_fragment_tests) in;' in text
+    # With a verified nonzero BC image, even the smallest color channel
+    # is normal. Preserve the exact FFMA, including on NaN interpolants.
+    if positive:
+        return text.replace(old, f"""    precise vec3 {mul} = fma({sample}, in_var_COLOR0.xyz, vec3(uintBitsToFloat(Shared.sc[42].x)));
+    vec3 {rgb} = {mul};""")
+    return text.replace(old, start + f"""
+    precise vec3 {mul} = fma({sample}, in_var_COLOR0.xyz, vec3(uintBitsToFloat(Shared.sc[42].x)));
+    vec3 {rgb} = mix({mul}, vec3(0.0), {tiny});""")
+
+
+def check_strip_rgb(blob, *, tinted=False):
+    # GM107 emitFFMA with a constant-buffer addend. Require nearest
+    # rounding, no negation/saturation, FTZ, and exactly c[4][672].
+    _, _, control, size, offset, _ = struct.unpack_from('<6I', blob)
+    _, entry, _, cb, cb_size, _ = struct.unpack_from('<6I', blob, offset)
+    code = blob[control + entry + 0x50:control + (cb if cb_size else size)]
+    fma = [op for i, (op,) in enumerate(struct.iter_unpack('<Q', code))
+           if i % 4 and (op >> 48) & 0xff80 == 0x5180]
+    assert len(fma) == 3
+    for op in fma:
+        assert op >> 48 == 0x51a0
+        assert (op >> 34) & 31 == 4 and (op >> 20) & 0x3fff == 672 // 4
+    program = UNORM_STRIP_TINT if tinted else UNORM_PLAIN
+    assert check_fmul_ftz(blob, program) == (4 if tinted else 1)
+
+
+def quad_fade_rgb_program(program):
+    key = EARLY_QUADS.get(program, program)
+    return key == PAIRED_FADE or PARTICLE_UNORM.get(key) == GREATER_NAMES[0]
+
+
+def quad_fade_rgb(text, program):
+    # UnormSource and ColorRegister::normalized guarantee nonnegative
+    # finite RGB. FFMA.FTZ with a live +0 addend folds signed zero into
+    # the original product rounding. Leave both alpha tests in place.
+    assert quad_fade_rgb_program(program)
+    name = EARLY_QUADS.get(program, program)
+    single = name in PARTICLE_SINGLE
+    tex = '_56.xyz' if single else '_86.yzw' if name == PAIRED_FADE else '_49.xyz'
+    rgb = 'Registers.regs[20].xyz' if single else 'in_var_COLOR0.xyz'
+    pattern = r'precise vec3 (_\d+) = (\S+) \* (\S+);\s+vec3 (_\d+) = abs\(\1\);'
+    matches = list(re.finditer(pattern, text))
+    assert len(matches) == 1 and 'Shared.sc[42].x' not in text
+    match = matches[0]
+    product, x, y, result = match.groups()
+    assert (x, y) == (tex, rgb) and len(re.findall(rf'\b{product}\b', text)) == 2
+    return text.replace(match[0],
+                        f'precise vec3 {result} = fma({x}, {y}, vec3(uintBitsToFloat(Shared.sc[42].x)));')
+
+
+def is_ffma(op):
+    # GM107 emitFFMA, including the immediate forms.
+    return ((op & 0xff80) in (0x5980, 0x4980, 0x5180) or
+            (op & 0xfe80) == 0x3280 or (op & 0xfc00) == 0x0c00)
+
+
+def dksh_instructions(blob):
+    _, _, control, size, offset, _ = struct.unpack_from('<6I', blob)
+    _, entry, _, cb, cb_size, _ = struct.unpack_from('<6I', blob, offset)
+    code = blob[control + entry + 0x50:control + (cb if cb_size else size)]
+    return [op for i, (op,) in enumerate(struct.iter_unpack('<Q', code)) if i % 4]
+
+
+def check_fade_rgb(blob, program):
+    assert quad_fade_rgb_program(program)
+    ops = dksh_instructions(blob)
+    indices = [i for i, word in enumerate(ops) if is_ffma(word >> 48)]
+    assert len(indices) == 3
+    if EARLY_QUADS.get(program, program) in PARTICLE_SINGLE:
+        # The single variant uses c[3][c20.rgb] as a multiplier,
+        # loading the +0 from c[4][672] into R4 just before all 3 FFMA.
+        i = indices[0]
+        assert i > 0 and indices == [i, i + 1, i + 2]
+        assert ops[i - 1] == 0x4c9807900a870004
+        for lane, op in enumerate(ops[i:i + 3]):
+            assert op >> 48 == 0x49a0 and (op >> 39) & 255 == 4 and op & 255 != 4
+            assert (op >> 34) & 31 == 3 and (op >> 20) & 0x3fff == 80 + lane
+    else:
+        for index in indices:
+            op = ops[index]
+            assert op >> 48 == 0x51a0
+            assert (op >> 34) & 31 == 4 and (op >> 20) & 0x3fff == 672 // 4
+
+
 def check_particle_blob(name, raw):
     assert name in PARTICLE_PROGRAMS
     program = name
-    name = EARLY_QUADS.get(name, RAMP_PARTICLES.get(name, name))
-    if program == EARLY_PLAIN:
+    name = FOG_TINTS.get(name, name)
+    name = EARLY_QUADS.get(name, ALL_PARTICLE_RAMPS.get(name, name))
+    if program in (EARLY_PLAIN, UNORM_PLAIN, POSITIVE_PLAIN):
         name = STRIP_NO_FOG[1]
     vs = name.endswith('_vs')
     strip = name in STRIP_NO_FOG or name == STRIP_PLAIN
@@ -5224,8 +5863,13 @@ def check_particle_blob(name, raw):
             ps = (OUT/'nx'/(GREATER_NAMES[-1]+suffix+'.glsl')).read_text()
             assert re.findall(r'layout\(location = (\d+)\) in vec4', ps) == outputs
         return
-    if program in EARLY_EFFECTS:
-        base = EARLY_EFFECTS[program]
+    effect = EARLY_STRIP_TINT if program in (UNORM_STRIP_TINT, POSITIVE_TINT) else program
+    if program == BLACK_DISTORT:
+        effect = GREATER_DISTORT
+        reference = (OUT/'nx'/('particle_' + GREATER_DISTORT + '.glsl')).read_text()
+        assert text == black_distortion(reference)
+    if effect in EARLY_EFFECTS:
+        base = EARLY_EFFECTS[effect]
         original = (OUT/'nx'/(base+'.glsl')).read_text()
         assert text.count('layout(early_fragment_tests) in;') == 1
         assert text.splitlines()[1] == original.splitlines()[1]
@@ -5237,20 +5881,54 @@ def check_particle_blob(name, raw):
             assert text.index('texture(') < text.index('discard;') < text.index('sin(') < text.index('textureLod(')
             assert 'nxTexture1nxSampler1' in text and ', 0.0)' in text
         assert text.count('discard;') == 1 and 'Shared.sc[42].y' in text
+        if program in (EARLY_STRIP_TINT, UNORM_STRIP_TINT, POSITIVE_TINT):
+            assert text.count('bool nxZero = abs(in_var_COLOR1.w) < ') == 1
+            assert text.count(fog_zero_mask('_85')) == 1
+        if program in (UNORM_STRIP_TINT, POSITIVE_TINT):
+            early = (OUT/'nx'/('particle_' + EARLY_STRIP_TINT + '.glsl')).read_text()
+            assert text == strip_unorm_rgb(early, tinted=True, positive=program == POSITIVE_TINT)
+            check_strip_rgb(raw[16+size:], tinted=True)
+        elif program in (EARLY_STRIP_FADE, EARLY_STRIP_TINT):
+            fade = program == EARLY_STRIP_FADE
+            assert ('float _62 = _16;' if fade else 'float _63 = _17;') in text
+            if fade:
+                assert 'abs(in_var_COLOR1.w)' in text
+            assert '> uintBitsToFloat(Shared.sc[42].y)' in text
+            assert check_fmul_ftz(raw[16+size:], name, separate=True) == (5 if fade else 7)
         inputs = r'^layout\(location = \d+\) in vec4 .+;$'
         assert re.findall(inputs, text, re.M) == re.findall(inputs, original, re.M)
-        assert ('Shared.sc[108].z' in text) == (base == DISTORT_PS and program != GREATER_DISTORT)
-        if program == GREATER_DISTORT:
-            assert text.rindex('texture(') < text.index('discard;')
+        assert ('Shared.sc[108].z' in text) == (base == DISTORT_PS and effect != GREATER_DISTORT)
+        if base == DISTORT_PS and program != MASKED_DISTORT:
+            assert text.rindex('texture(') < text.index('discard;') < text.index('in_var_COLOR0.xyz')
             assert 'textureLod(' not in text and 'textureGrad(' not in text
+        if effect == GREATER_DISTORT:
             assert '> uintBitsToFloat(Shared.sc[42].y)' in text
         return
-    if program in EARLY_QUADS or program == EARLY_PLAIN:
+    if program in FOG_TINTS:
+        parent = OUT/'nx'/('particle_' + FOG_TINTS[program] + '.glsl')
+        assert text == quad_fog_rgb(parent.read_text(), program)
+    if FOG_TINTS.get(program, program) in EARLY_QUADS or program in (EARLY_PLAIN, UNORM_PLAIN, POSITIVE_PLAIN):
         assert 'layout(early_fragment_tests) in;' in text
+    if program in (STRIP_NO_FOG[1], EARLY_PLAIN):
+        assert 'floatBitsToUint(_59)' not in text and 'abs(in_var_COLOR0.w)' not in text
+        assert check_fmul_ftz(raw[16+size:], program, separate=True) == 4
+    if program in (UNORM_PLAIN, POSITIVE_PLAIN):
+        early = (OUT/'nx'/('particle_' + EARLY_PLAIN + '.glsl')).read_text()
+        assert text == strip_unorm_rgb(early, positive=program == POSITIVE_PLAIN)
+        check_strip_rgb(raw[16+size:])
     if program == EARLY_PLAIN:
         plain = (OUT/'nx'/('particle_' + STRIP_NO_FOG[1] + '.glsl')).read_text()
         assert text.split('void main()')[1] == plain.split('void main()')[1]
         assert 'gl_FragDepth' not in text and 'imageStore' not in text
+    if name in PARTICLE_UNORM or name in PAIRED_PARTICLES:
+        fade = PARTICLE_PROGRAMS[name] == GREATER_NAMES[0]
+        expected_products = (5 if fade else 7) + 2 * int(name in PAIRED_PARTICLES)
+        assert fade == quad_fade_rgb_program(program)
+        if fade:
+            assert text.count('vec3(uintBitsToFloat(Shared.sc[42].x))') == 1
+            check_fade_rgb(raw[16+size:], program)
+            expected_products -= 3
+        assert check_fmul_ftz(raw[16+size:], name, separate=not fade) == expected_products
     slot = 6 if name in PARTICLE_SINGLE else 4
     expected = 'ubo=5 ssbo=8000 tex=0 texb=' if vs else f'ubo={slot} ssbo=0 tex=1 texb=0:0:512'
     if name in PAIRED_PARTICLES:
@@ -5278,6 +5956,8 @@ def check_particle_blob(name, raw):
         assert f'layout(location = 8) {flat}{qualifier} vec4 {qualifier}_var_COLOR0;' in text
     locations = re.findall(rf'layout\(location = (\d+)\) (?:flat )?{qualifier} vec4 ', text)
     expected = ['0', '9'] if name in (FADE_QUAD, QUAD_COLOR, QUAD_TINT) or name in PARTICLE_SINGLE else ['0', '8', '9']
+    if name == DISTORT_STREAM:
+        expected = ['0', '1', '8']
     assert locations == (['0', '8'] if strip else expected)
     check_shared_reads(text, name, fetch=vs and not (stream or quad))
     if vs:
@@ -5321,10 +6001,16 @@ def alpha_source(text, greater=False):
     return text.replace('\n', '\n' + defines, 1)
 
 def check_inputs(text, name):
-    if name == 'particle_' + EARLY_PLAIN:
+    if name == 'particle_' + BLACK_DISTORT:
+        name = 'particle_' + GREATER_DISTORT
+    if name in ('particle_' + UNORM_STRIP_TINT, 'particle_' + POSITIVE_TINT):
+        name = 'particle_' + EARLY_STRIP_TINT
+    if name in ('particle_' + EARLY_PLAIN, 'particle_' + UNORM_PLAIN, 'particle_' + POSITIVE_PLAIN):
         name = 'particle_' + STRIP_NO_FOG[1]
     if name.startswith('particle_') and name[9:] in EARLY_EFFECTS:
         name = EARLY_EFFECTS[name[9:]]
+    if name.startswith('particle_') and name[9:] in FOG_TINTS:
+        name = 'particle_' + FOG_TINTS[name[9:]]
     if name.startswith('particle_') and name[9:] in EARLY_QUADS:
         name = 'particle_' + EARLY_QUADS[name[9:]]
     if name.startswith('particle_') and name[9:] not in STRIP_NO_FOG and name[9:] not in PARTICLE_SINGLE:
@@ -5413,6 +6099,74 @@ def improves_game(costs, previous):
     # in one variant for increased pressure in any of the others.
     return (len(costs) == len(previous) and costs != previous and
             all(new <= old for a, b in zip(costs, previous) for new, old in zip(a, b)))
+
+
+# The VMX product masks are pure, already-computed local booleans.
+# When the right operand and its threshold are both broadcast, put
+# its predicate first so Maxwell can use it on every lane.
+_BROADCAST_BOUND = re.compile(r'vec([234]) (_\d+) = vec\1\((_\d+)\);')
+_BROADCAST_TEST = re.compile(
+    r'bvec([234]) (_\d+) = lessThan\(abs\((?:_\d+|Registers\.regs\[\d+\]|in_var_\w+)\.([xyzw])(\3{1,3})\), '
+    r'(?:(_\d+)|vec\1\(1\.1754943508222875079687365372222e-38\))\);')
+_LANE_MASK = re.compile(r'bvec([234])\((_\d+)\.x \|\| (_\d+)\.x, \2\.y \|\| \3\.y'
+                        r'(?:, \2\.z \|\| \3\.z(?:, \2\.w \|\| \3\.w)?)?\)')
+
+
+def broadcast_masks(text):
+    if ' || ' not in text or 'lessThan(abs(' not in text:
+        return text
+    tiny = set(_MASK_BOUND.findall(text))
+    vectors = {(n, v) for n, v, c in _BROADCAST_BOUND.findall(text) if c in tiny}
+    shared = {(n, key) for n, key, _, suffix, bound in _BROADCAST_TEST.findall(text)
+              if len(suffix) + 1 == int(n) and (not bound or (n, bound) in vectors)}
+    if not shared:
+        return text
+
+    def swap(m):
+        n, a, b = m.groups()
+        if (n, b) not in shared or (n, a) in shared or m[0].count(' || ') != int(n):
+            return m[0]
+        return f'bvec{n}(' + ', '.join(f'{b}.{c} || {a}.{c}' for c in 'xyzw'[:int(n)]) + ')'
+    return _LANE_MASK.sub(swap, text)
+
+
+def better_broadcast(before, after):
+    # Require a real reduction within the program, not just less
+    # alignment padding. Check the selected memory, texture and branch
+    # opcode sequences and the number of fused multiply-adds.
+    def metrics(code):
+        ops = [word >> 48 for word in dksh_instructions(code) if word >> 48 != 0x50b0]
+        last = max((i for i, op in enumerate(ops, 1) if op in (0xe300, 0xe30f)), default=len(ops))
+        ops = ops[:last]
+        control = [op for op in ops if op >= 0xd000 or op & 0xfffc == 0x50d8]
+        return last, control, sum(map(is_ffma, ops))
+    if any(b > a for a, b in zip(game_cost(before), game_cost(after))):
+        return False
+    old, *prior = metrics(before)
+    new, *current = metrics(after)
+    return new < old and prior == current
+
+
+def choose_broadcast(kind, text, glsl, variants):
+    # Compile off-device. All alpha modes share one source and must
+    # pass together. Ship just the selected code and its matching GLSL.
+    candidate = broadcast_masks(text)
+    if candidate == text:
+        return text
+    selected = []
+    with tempfile.TemporaryDirectory() as temp:
+        trial = Path(temp) / 'mask.glsl'
+        for source, code in [(glsl, candidate)] + [(p, alpha_source(candidate, greater)) for p, greater in variants]:
+            trial.write_text(code)
+            run(ROOT/'out/nx/uam-host/uam', '-s', kind, '-o', trial.with_suffix('.dksh'), trial)
+            blob = trial.with_suffix('.dksh').read_bytes()
+            if not better_broadcast(source.with_suffix('.dksh').read_bytes(), blob):
+                return text
+            selected.append((source, code, blob))
+    for source, code, blob in selected:
+        source.write_text(code)
+        source.with_suffix('.dksh').write_bytes(blob)
+    return candidate
 
 
 def select_game_moves(kind, name, text):
@@ -6140,6 +6894,39 @@ def specular_ftz(text, *, clamp=False):
     return _SPEC_SCALE.sub(r'\g<product>\g<mul>;', text)
 
 
+# Translated sprite programs using an index map and a colour table.
+# Fingerprint the lowered entry point including its constant definitions.
+PALETTE_POINT = '276bccbd3119cb71_ps'
+PALETTE_LINEAR = '702046602e943e1b_ps'
+PALETTE_PROGRAMS = {
+    PALETTE_POINT: (0x4c9ff169b49a94a0, 2, 14),
+    PALETTE_LINEAR: (0x0c2d893138a9b2cb, 8, 34),
+}
+
+
+def palette_pixel(src, name):
+    assert source_key(src.split('void main(')[1]) == PALETTE_PROGRAMS[name][0]
+    # The index scale is a finite normal constant. FMUL.FTZ flushes
+    # a tiny sample and adding the positive half-texel bias removes
+    # either sign of zero. Keep each product separate from the bias.
+    if name == PALETTE_POINT:
+        # (index * 255 + 0.5) is zero or at least half an ulp of 0.5
+        # in magnitude when finite. The last scale is exactly 1/256.
+        src = src.replace('mulz(r0.z, c255.z)', '(r0.z * c255.z)')
+        return src.replace('mulz(c255.y, r0.x)', '(c255.y * r0.x)')
+    for r in ('r2', 'r3'):
+        src = src.replace(f'mulz({r}.yxwz, c255.xyxy)', f'({r}.yxwz * c255.xyxy)')
+    # Only the reciprocal is possibly tiny. floor or ceil minus 0.5
+    # cannot be zero or subnormal. Keep the original test on the
+    # reciprocal even for an infinite or NaN coordinate.
+    src = src.replace('vectorResult.w = mulz(r2.y, TextureSizeR.y);',
+                      '''precise float nxNext = r2.y * TextureSizeR.y;
+    vectorResult.w = abs(TextureSizeR.y) < asfloat(0x00800000) ? 0.0 : nxNext;''')
+    return src.replace('vectorResult.xzw = mulz(r2.wxz, TextureSizeR.xxy);',
+                       '''precise float3 nxCorners = r2.wxz * TextureSizeR.xxy;
+    vectorResult.xzw = select(abs(TextureSizeR.xxy) < asfloat(0x00800000), 0.0, nxCorners);''')
+
+
 def check_fmul_ftz(blob, name, separate=False):
     _, _, control, size, offset, _ = struct.unpack_from('<6I', blob)
     _, entry, _, cb, cb_size, _ = struct.unpack_from('<6I', blob, offset)
@@ -6154,8 +6941,7 @@ def check_fmul_ftz(blob, name, separate=False):
         if separate:
             # These precisely ordered products must not be contracted.
             # CodeEmitterGM107::emitFFMA, including the immediate forms.
-            assert ((op & 0xff80) not in (0x5980, 0x4980, 0x5180) and
-                    (op & 0xfe80) != 0x3280 and (op & 0xfc00) != 0x0c00), name
+            assert not is_ffma(op), name
         if (op & 0xfff8) in (0x5c68, 0x4c68) or (op & 0xfef8) == 0x3868:
             shift = 44
         elif (op & 0xfe00) == 0x1e00:
@@ -6165,6 +6951,7 @@ def check_fmul_ftz(blob, name, separate=False):
         assert (word >> shift) & 3 == 1, name
         count += 1
     assert count > 0
+    return count
 
 
 def compile_one(name, instance=None, lighting=None, three=False, material=None, geometry=None, mode=VertexMode.FULL,
@@ -6199,6 +6986,8 @@ def compile_one(name, instance=None, lighting=None, three=False, material=None, 
     try:
         src = hlsl.read_text()
         shader = lower_internal(src, name) if internal else lower_game(src, stage)
+        if name in PALETTE_ROWS:
+            shader = palette_rows(shader, name)
         if unorm:
             assert name not in GREATER_NAMES
             shader = unorm_pixel(shader, name)
@@ -6223,6 +7012,8 @@ def compile_one(name, instance=None, lighting=None, three=False, material=None, 
             shader = distortion_pixel(shader)
         if name in (LUMINANCE_PS, REDUCE_PS):
             shader = exposure_pixel(shader, name)
+        if name in PALETTE_PROGRAMS:
+            shader = palette_pixel(shader, name)
         if instance is not None:
             assert name == INSTANCE_VS
             shader = instance_vertex(shader, instance, mode)
@@ -6235,7 +7026,7 @@ def compile_one(name, instance=None, lighting=None, three=False, material=None, 
         if particle:
             shader = particle_shader(shader, name)
             # The specialized programs keep the exact vertex interface.
-            name = RAMP_PARTICLES.get(name, name)
+            name = ALL_PARTICLE_RAMPS.get(name, name)
         h = target.with_suffix('.hlsl')
         spv = target.with_suffix('.spv')
         glsl = target.with_suffix('.glsl')
@@ -6286,7 +7077,7 @@ def compile_one(name, instance=None, lighting=None, three=False, material=None, 
             if particle and name in (STRIP_NO_FOG[0], STRIP_PLAIN, MODULATE_BATCH):
                 text = trim_outputs(text, {0, 8})
             elif particle and name in STRIP_STREAMS:
-                text = trim_outputs(text, {0, 8, 9})
+                text = trim_outputs(text, {0, 1, 8} if name == DISTORT_STREAM else {0, 8, 9})
             elif particle and name in (FADE_QUAD, FADE_STRIP, QUAD_COLOR, QUAD_TINT):
                 text = trim_outputs(text, {0, 8, 9} if name == FADE_STRIP else {0, 9})
             elif particle:
@@ -6343,6 +7134,8 @@ def compile_one(name, instance=None, lighting=None, three=False, material=None, 
                 text = half_pairs(text, 1, (0,))
         text = schedule_filter(text, target.stem)
         text = schedule_joint_reads(text, target.stem)
+        if geometry:
+            text = cached_skin_words(text, geometry)
         if stage == 'vs' and BOUNDED_DIRECTION in shader:
             text = point_direction_ftz(text)
         elif stage == 'vs' and re.search(r'vectorResult\.\w{3} = nxNonzero\(', shader):
@@ -6362,6 +7155,9 @@ def compile_one(name, instance=None, lighting=None, three=False, material=None, 
             text = select_game_moves(kind, source, text)
         if shadow is not None or unorm:
             text = receiver_mask(text)
+        variants = []
+        if stage == 'ps' and not (internal or particle or tone):
+            text = fold_fog_opacity(text)
         if shadow is not None:
             check_shadow_layout(shadow, text, (OUT/'nx'/f'{name}.glsl').read_text(), intact)
         elif particle and stage == 'ps':
@@ -6370,18 +7166,40 @@ def compile_one(name, instance=None, lighting=None, three=False, material=None, 
                           r'#define SPIRV_CROSS_CONSTANT_ID_0 0u\n#endif\n'
                           r'const uint g_SpecConstants = SPIRV_CROSS_CONSTANT_ID_0;\n', '', text)
             assert 'SPIRV_CROSS_CONSTANT_ID' not in text and 'discard;' in text
+            if name in (EARLY_STRIP_FADE, EARLY_STRIP_TINT, STRIP_NO_FOG[1], EARLY_PLAIN):
+                text = strip_alpha(text, name)
+            if name in (UNORM_PLAIN, POSITIVE_PLAIN):
+                text = strip_unorm_rgb(strip_alpha(text, EARLY_PLAIN), positive=name == POSITIVE_PLAIN)
+            if name in (UNORM_STRIP_TINT, POSITIVE_TINT):
+                text = strip_unorm_rgb(strip_alpha(text, EARLY_STRIP_TINT), tinted=True,
+                                       positive=name == POSITIVE_TINT)
+            if name in (GREATER_DISTORT, BLACK_DISTORT):
+                text = select_distortion_coordinates(text)
+            if name == BLACK_DISTORT:
+                text = black_distortion(text)
+            if quad_fade_rgb_program(name):
+                text = quad_fade_rgb(text, name)
+            if name in FOG_TINTS:
+                text = quad_fog_rgb(text, name)
         elif not internal and stage == "ps" and not tone and not unorm:
             alpha = target.with_suffix('.alpha.glsl')
             alpha.write_text(alpha_source(text))
             emit_dksh(kind, alpha)
+            variants.append((alpha, False))
             if name in GREATER_NAMES:
                 specialized = target.with_suffix('.greater.glsl')
                 specialized.write_text(alpha_source(text, greater=True))
                 emit_dksh(kind, specialized)
+                variants.append((specialized, True))
         glsl.write_text(text)
         emit_dksh(kind, glsl)
+        if stage in ('vs', 'ps') and not internal:
+            text = choose_broadcast(kind, text, glsl, variants)
         data = dksh.read_bytes()
         assert data[:4] == b'DKSH'
+        if name in PALETTE_PROGRAMS:
+            for binary in (data, target.with_suffix('.alpha.dksh').read_bytes()):
+                assert check_fmul_ftz(binary, name, separate=True) == PALETTE_PROGRAMS[name][2]
         target.with_suffix('.blob').write_bytes(struct.pack('<4I', 0x334b4442, sid, len(text.encode()), len(data)) + text.encode() + data)
     except Exception as exc:
         print(f'FAIL {name} {exc!s}', flush=True)

@@ -59,7 +59,8 @@ def dispatch(offset, addr):
     # guest address and the original function pointer to respect hooks.
     return f'''
     if constexpr (Offset == {offset}) {{
-        if (target == 0x{addr}u && REX_LOOKUP_FUNC(base, 0x{addr}u) == __imp__sub_{addr}) {{
+        if (target == 0x{addr}u && bank.r3.u32 <= 0x9fffc000u &&
+            REX_LOOKUP_FUNC(base, 0x{addr}u) == __imp__sub_{addr}) {{
 #ifdef NG2_NX_SMOKE
             if (ng2::nx::CompareNative()) {{
                 bank.save(ctx);
@@ -149,13 +150,20 @@ def state_chain(parts):
         body = part.read_text().split(f'DEFINE_REX_FUNC(sub_{address}) {{', 1)[1].split('\n}', 1)[0]
         if sha256(''.join(body.split()).encode()).hexdigest()[:16] != digest:
             raise ValueError(f'review changed TU3 state function {address}')
+        if address == '837EC688':
+            # Both the empty and nonempty render-state paths join here.
+            # The sampler loop calls an arbitrary hook on every iteration.
+            # Leave it in the original context, including the final return.
+            body, samplers = body.split('loc_837EC704:')
+            if body.count(INDIRECT) != 1 or samplers.count(INDIRECT) != 1:
+                raise ValueError('unexpected TU3 sampler dispatch')
         bodies[address] = (body if address == '837EE640' else
                            re.sub(r'\bctx\.(r[3-9]|r10|lr)\b', r'bank.\1', body))
     result = [f'DECLARE_REX_FUNC(sub_{n});' for n in (*EXPECTED, '837EF688')]
     result += ['#if defined(__aarch64__) && !defined(REX_GUEST_ACCESSES_VOLATILE)', register_bank()]
     for addr in SETTERS.values():
         leaf = bodies[addr]
-        if 'REX_CALL' in leaf or 'ctx, base' in leaf:
+        if 'REX_CALL' in leaf or 'ctx, base' in leaf or re.search(r'\bbank\.r3\.\w+\s*=', leaf):
             raise ValueError(f'not a state leaf {addr}')
         result.append(f'{INLINE} state_{addr}({PARAMS}) {{\n{leaf}\n}}')
     result.append(f'template<unsigned Offset> {INLINE} apply_state({PARAMS}, uint32_t target) {{')
@@ -175,13 +183,14 @@ def state_chain(parts):
         pieces.append(chunk + f'set_state<{offset}>(ctx, bank, base);')
     block = ''.join(pieces) + chunks[-1]
     block = block.replace('sub_837EF688(ctx, base);', 'bank.save(ctx); sub_837EF688(ctx, base); bank.load(ctx);')
-    # The second restore loop handles samplers and must remain indirect.
     choices = '\n'.join(f'case {n}: apply_state<{n}>(ctx, bank, base, ctr.u32); break;' for n in SETTERS)
-    restore = restore.replace(INDIRECT, FALLBACK)
-    restore = restore.replace(FALLBACK, f'''switch (bank.r10.u32) {{
+    restore = restore.replace(INDIRECT, f'''switch (bank.r10.u32) {{
 {choices}
 default: {FALLBACK} break;
-}}''', 1)
+}}''')
+    restore += 'loc_837EC704:\n    bank.save(ctx);' + samplers
+    # No bank reload after a sampler hook, and no stale bank write at exit.
+    block = block.replace('return;', 'bank.save(ctx); return;')
     for addr, body in [('837E4448', block), ('837EC688', restore)]:
         if body.count('return;') != 1:
             raise ValueError('unexpected TU3 state exit')
@@ -190,7 +199,7 @@ REX_EXTERN(sub_{addr}) {{
     if (!ng2::nx::NativeEnabled()) {{ __imp__sub_{addr}(ctx, base); return; }}
     StateBank bank;
     bank.load(ctx);
-    {body.replace('return;', 'bank.save(ctx);')}
+    {body}
 }}''')
     result.append(shader_binding(bodies))
     result.append(light_flags(bodies['837EE640']))

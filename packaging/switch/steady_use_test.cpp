@@ -4,6 +4,9 @@
 int main() {
   {
     using Pack = ng2::nx::VertexPack;
+    static_assert(Pack::liveBatch % 4096 == 0 && Pack::liveBudget < Pack::budget);
+    for (unsigned f = 0; f < 16; ++f)
+      assert(Pack::spare(f & 1, f & 2, f >> 2) == (f == 7));
     Pack descriptors;
     unsigned queued = 0;
     auto emit = [&](Pack::Stream stream) {

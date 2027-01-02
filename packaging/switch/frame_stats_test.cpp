@@ -4,10 +4,26 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <string_view>
 
 using namespace ng2::nx;
 
 static void CheckAffinity() {
+  CoreLocations loc;
+  loc.observe(false);
+  loc.observe(false);
+  assert(!loc.active());
+  loc.observe(true);
+  for (unsigned i = 0; i < 3; ++i) {
+    assert(!loc.active());
+    loc.observe(false);
+  }
+  assert(loc.active() && !loc.add(4));
+  for (unsigned i = 0; i != 8; ++i) assert(loc.add(i & 3u) == (i == 7));
+  for (auto n : loc.hits) assert(n == 2);
+  loc.clear();
+  assert(loc.active() && loc.samples == 0);
+  for (auto n : loc.hits) assert(n == 0);
   // Launchers may permit CPUs 0-3. Keep all application requests
   // including libnx's automatic (-1, 0xf) within their original subset.
   constexpr CoreMask normal{-1, 7}, audio{1, 6};
@@ -62,21 +78,82 @@ static void CheckCombatEvents() {
 
 static void CheckReplaySpans() {
   ReplayTrace trace;
-  trace.take(20, 110, 50); // initial sleep does not belong to this replay
-  trace.take(21, 130, 0);
-  trace.take(29, 170, 150);
-  trace.take(53, 220, 190);
-  auto s = trace.finish(54, 240);
+  trace.take(20, {110, 55, 1}, 50); // initial sleep does not belong to this replay
+  trace.take(21, {130, 65, 3}, 0);
+  trace.close({150, 85, 2});
+  trace.take(29, {170, 94, 1}, 150);
+  trace.close({190, 110, 1});
+  trace.take(53, {220, 112, 1}, 190);
+  auto s = trace.finish(54, {240, 127, 1});
   assert(s.records == 34 && s.gaps == 2 && s.lastPrefix == 33);
   assert(s.elapsedNs == 130 && s.emptyNs == 50 && s.tailNs == 20);
-  trace.take(55, 275, 0);
-  s = trace.finish(57, 290);
+  assert(s.cpuNs == 61 && s.tailCpuNs == 15 && s.probeNs == 7);
+  trace.take(55, {275, 140, 1}, 0);
+  s = trace.finish(57, {290, 152, 2});
   assert(s.records == 2 && !s.gaps && !s.lastPrefix && !s.emptyNs);
   assert(s.elapsedNs == 15 && s.tailNs == 15);
-  assert(!trace.finish(58, 320).elapsedNs);
+  assert(s.cpuNs == 12 && s.tailCpuNs == 12 && s.probeNs == 3);
+  assert(!trace.finish(58, {320, 160, 1}).elapsedNs);
+  for (int bad : {-1, 3, 30}) {
+    trace.take(60, {350, 5, 1}, 0);
+    trace.close({370, bad, 1});
+    trace.take(61, {375, 45, 1}, 370);
+    s = trace.finish(62, {385, 50, 1});
+    assert(s.elapsedNs == 35 && s.cpuNs == -1 && s.tailCpuNs == -1 && s.probeNs == -1);
+  }
+}
+
+static void CheckChargeEvents() {
+  ChargeEvents c;
+  auto step = [&](uint64_t t, uint16_t level, uint16_t held, uint16_t stage = 33, uint8_t slot = 0) {
+    auto* edge = c.observe(t, stage, slot, level, held, 45, 90);
+    return std::string_view(edge ? edge : "");
+  };
+  assert(step(1, 0, 0).empty());
+  assert(step(2, 0, 1) == "charge_begin");
+  assert(step(3, 0, 2).empty());
+  assert(step(4, 2, 91) == "charge_level");
+  assert(step(5, 2, 91).empty());
+  assert(step(6, 0, 0) == "charge_end");
+  assert(step(7, 0, 0).empty());
+  assert(step(8, 1, 46) == "charge_begin");
+  assert(step(12, 0, 0).empty());
+  assert(step(13, 0, 1) == "charge_begin");
+  assert(step(14, 0, 0, 83).empty());
+  assert(step(15, 0, 1) == "charge_begin");
+  assert(step(16, 0, 0, 33, 2).empty());
+  assert(step(17, 3, 1).empty());
+  assert(step(18, 1, 1, 33, 4).empty());
+  assert(!c.observe(19, 33, 0, 0, 1, 0, 0));
+}
+
+static void CheckReplayRows() {
+  ReplayRows rows;
+  ReplaySpan span{9, 1, 7, 400, 20, 300};
+  ReplayRows::Counters counts{11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+  rows.append(31, span, counts, 4);
+  span.cpuNs = 350;
+  counts.texture += 100;
+  counts.assetVertex += 200;
+  counts.streamAssisted += 300;
+  rows.append(32, span, counts, 5);
+  assert(rows.replay == "31/9/1/7/400/20/300/11/12/13/14/15,32/9/1/7/400/20/300/0/0/0/100/0");
+  assert(rows.cpu == "31/-1/-1/-1,32/350/-1/-1");
+  assert(rows.asset == "31/18/19/20,32/200/0/0");
+  assert(rows.stream == "31/16/17/4,32/0/300/5");
+  ReplayRows::row(rows.tail, UINT64_MAX, INT64_MIN);
+  ReplayRows::row(rows.tail, UINT64_MAX, UINT64_MAX);
+  assert(rows.tail == "18446744073709551615/-9223372036854775808,18446744073709551615/18446744073709551615");
+  rows.reset();
+  assert(rows.tail.empty() && rows.replay.empty() && rows.cpu.empty() && rows.stream.empty());
+  rows.append(33, span, counts, 0);
+  assert(rows.asset == "33/218/19/20");
+  assert(rows.stream == "33/16/317/0");
 }
 
 int main() {
+  CheckReplayRows();
+  CheckChargeEvents();
   CheckReplaySpans();
   CheckCombatEvents();
   CheckAffinity();

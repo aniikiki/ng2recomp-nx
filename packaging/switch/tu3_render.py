@@ -18,9 +18,11 @@ EXPECTED = {
     '822F02E8': 'c32470b032a5cf4b',
     '8399E140': '93ecfcea19c87395',
     '837548F0': '2dd73595101e963b',
+    '822F4508': 'f2071426829d511d',
+    '837E1778': '6519bc1d10057b86',
 }
-# The two allocators and both initializers are contract checks only.
-POOL_AUDIT = {'8232AEE8', '8232B020', '822F02E8', '8399E140'}
+# Audit the allocators, initializers and the section lookup folded into 822F4508.
+POOL_AUDIT = {'8232AEE8', '8232B020', '822F02E8', '8399E140', '837E1778'}
 # Stack below r1, bytes in caller's parameter area, bytes written at r3.
 WRITES = {
     '82324AD0': (80, 0, 16),
@@ -82,6 +84,22 @@ def forward_light_mask(body, vector, source):
     }}''')
 
 
+def light_modes(body, center):
+    # Only the two pinned light kernels have a single straight-line VMX
+    # interval bracketed by scalar arithmetic. Use the actual selected
+    # lanes, including the result of the guest's unaligned mask path.
+    begin = 'ctx.fpscr.enableFlushModeUnconditional();'
+    end = 'ctx.fpscr.disableFlushModeUnconditional();'
+    middle = body.split(begin, 1)[1].split(end, 1)[0]
+    if 'goto ' in middle or '(ctx, base)' in middle or 'ctx.fpscr.' in middle:
+        raise ValueError('review light distance control flow')
+    body = replace_once(body, begin, f'''{{
+    const bool flush = !ng2::nx::RegularLightInputs(ctx.v0.u32, ctx.v{center}.u32);
+    if (flush) {begin}''')
+    return replace_once(body, end, f'''if (flush) {end}
+    }}''')
+
+
 def fold_modes(address, body):
     if address == '82327B88':
         for vector in (8, 5, 9):
@@ -91,8 +109,9 @@ def fold_modes(address, body):
         a = body.index('// vcfsx v11,v11,1')
         b = body.index('// stw r11,-24(r1)', a)
         body = body[:a] + 'simde_mm_store_ps(ctx.v11.f32, simde_mm_set1_ps(0.5f));\n\t' + body[b:]
-        return replace_once(body, '// lfs f12,-11524(r9)\n\tctx.fpscr.disableFlushModeUnconditional();',
+        body = replace_once(body, '// lfs f12,-11524(r9)\n\tctx.fpscr.disableFlushModeUnconditional();',
                             '// lfs f12,-11524(r9)')
+        return light_modes(body, 12)
     if address == '82328D98':
         body = forward_light_mask(body, 12, 8)
         # f0 is independent of the vector subtraction. Square it in the
@@ -102,7 +121,8 @@ def fold_modes(address, body):
         middle = ('// fmuls f0,f0,f0\n\tctx.fpscr.disableFlushModeUnconditional();\n\t'
                   + square + '\n\t// vmsum3fp128 v0,v0,v0\n\tctx.fpscr.enableFlushModeUnconditional();')
         body = replace_once(body, middle, '// vmsum3fp128 v0,v0,v0')
-        return replace_once(body, '// vsubfp v0,v11,v0', square + '\n\t// vsubfp v0,v11,v0')
+        body = replace_once(body, '// vsubfp v0,v11,v0', square + '\n\t// vsubfp v0,v11,v0')
+        return light_modes(body, 11)
     return body
 
 
@@ -127,6 +147,62 @@ def local_math(address, body):
 {save}
     }};
 {body}'''
+
+
+def section_lookup():
+    # The nested lookup consumes only guest memory. Its final r7 and
+    # r8 are still visible to the caller when the ID table is empty.
+    return '''    REX_FUNC_PROLOGUE();
+    // Resolve the type-16 section and then look up its first matching ID.
+    // Keep both scans in guest order. A table can contain duplicate IDs.
+    const uint32_t sp = ctx.r1.u32;
+    REX_STORE_U32(sp - 8, uint32_t(ctx.lr));
+    REX_STORE_U32(sp - 96, sp);
+    ctx.r1.u32 = sp - 96;
+    const uint32_t owner = ctx.r3.u32;
+    uint32_t entry = 0;
+    if (REX_LOAD_U32(owner + 20) > 1) {
+        const uint32_t items = REX_LOAD_U32(owner + 32);
+        entry = REX_LOAD_U32(items + 4);
+    }
+    const uint32_t handle = REX_LOAD_U32(entry);
+    ctx.lr = 0x822F4538;
+    const uint32_t root = REX_LOAD_U32(handle);
+    uint64_t cursor = uint64_t(root) + REX_LOAD_U32(root + 20) + 12;
+    const uint32_t end = REX_LOAD_U32(uint32_t(cursor) + 4);
+    uint32_t section = 0;
+    if (end > 3) {
+        cursor += 44;
+        uint32_t type;
+        for (uint32_t i = 3; i < end; ++i, cursor += 4) {
+            type = REX_LOAD_U32(uint32_t(cursor));
+            if (type == 16) {
+                section = root + REX_LOAD_U32(root + i * 16 + 20) + 12;
+                break;
+            }
+        }
+        ctx.r7.u64 = type;
+    }
+    const uint32_t count = REX_LOAD_U32(section + 20);
+    uint32_t found = 0, index = 0;
+    if (int32_t(count) > 0) {
+        const uint32_t table = REX_LOAD_U32(section + 32);
+        const uint32_t wanted = ctx.r4.u32;
+        do {
+            const uint32_t item = REX_LOAD_U32(table + index * 4);
+            cursor = REX_LOAD_U16(item + 64);
+            if (cursor == wanted) {
+                found = item;
+                break;
+            }
+        } while (++index < count);
+    }
+    ctx.r3.u64 = found;
+    ctx.r8.u64 = cursor;
+    ctx.r9.u64 = count;
+    ctx.r10.u64 = index;
+    ctx.r1.s64 += 96;
+    ctx.lr = REX_LOAD_U32(ctx.r1.u32 - 8);'''
 
 
 def table_copy(body):
@@ -182,6 +258,30 @@ REX_EXTERN(nx_{name}) {{
     __imp__{name}(ctx, base);
 #else
 {table_copy(body)}
+#endif
+}}
+'''
+    if address == '822F4508':
+        return f'''{decl}
+static REX_FUNC(render_{name}) {{
+{section_lookup()}
+}}
+REX_EXTERN({name}) {{
+#ifdef REX_GUEST_ACCESSES_VOLATILE
+    __imp__{name}(ctx, base);
+#else
+    if (!ng2::nx::NativeEnabled()) {{ __imp__{name}(ctx, base); return; }}
+#ifdef NG2_NX_SMOKE
+    if (ng2::nx::CompareNative()) {{
+        static thread_local uint64_t calls;
+        if (++calls <= 128 || !(calls % 128)) {{
+            VerifyRenderMath<96, 0, 0>(
+                ctx, base, __imp__{name}, render_{name}, "render-{address}");
+            return;
+        }}
+    }}
+#endif
+    render_{name}(ctx, base);
 #endif
 }}
 '''

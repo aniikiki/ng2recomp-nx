@@ -33,7 +33,7 @@ if ! git -C "$ref" apply --directory=sdk --reverse --check "$PWD/$overlay" 2>/de
     git -C "$ref" apply --directory=sdk "$PWD/$overlay"
 fi
 
-for patch in "$PWD"/packaging/switch/{paths,plume,indirect,image_wait,threading,input,uam,filter,async_file,texture_checks,draw_words,present_times}.patch; do
+for patch in "$PWD"/packaging/switch/{paths,plume,indirect,image_wait,threading,input,uam,filter,async_file,texture_checks,draw_words,present_times,resolve_alias,resolve_spans,image_heap}.patch; do
     if ! git -C "$ref" apply --reverse --check "$patch" 2>/dev/null; then
         git -C "$ref" apply "$patch"
     fi

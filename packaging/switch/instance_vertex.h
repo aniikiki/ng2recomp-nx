@@ -23,6 +23,37 @@ struct InstanceVertex {
   static constexpr uint32_t count = sizeof(bits) / sizeof(bits[0]);
   static constexpr uint32_t endian = 2;
   static constexpr uint32_t matrixStride = 3 * 4 * sizeof(float);
+  // These programs derive every slot-94 fetch from the same vertex ID
+  // quotient. The native instanced variant above has its own upload path.
+  static constexpr bool indexedMatrices(uint64_t vs) {
+    switch (vs) {
+      case 0x120468b401196468ull:
+      case 0x2e067716c126ca71ull:
+      case 0x6398bf050ed36c0eull:
+      case 0x6f063b96cce821fcull:
+      case 0x773ce59a94b90c17ull:
+      case 0x7ac906ea18be413bull:
+      case 0xa2c073cdadb64d44ull:
+      case 0xb856595ad9c51546ull:
+        return true;
+      default:
+        return false;
+    }
+  }
+  // floor((vertexID + 0.5) * rcp(c200.x)). For a zero-based 16-bit
+  // strip and a power of two in [1, 32768] both operations are exact.
+  // 0xffff denotes a missing maximum. Zero bytes means no restriction.
+  static constexpr uint32_t matrixPrefix(uint32_t bytes, uint32_t maximum, uint32_t stepBits) {
+    if (maximum >= 0xffffu || stepBits < 0x3f800000u || stepBits > 0x47000000u ||
+        (stepBits & 0x7fffffu)) return 0;
+    const auto end = ((maximum >> ((stepBits >> 23) - 127)) + 1) * matrixStride;
+    return end < bytes ? end : 0;
+  }
+  // A second use of the same range may require more rows or all of them.
+  // Once unrestricted, no subsequent draw can narrow it again this frame.
+  static constexpr uint32_t extendPrefix(uint32_t current, uint32_t next) {
+    return current && next ? (current > next ? current : next) : 0;
+  }
   static constexpr uint32_t maxInstances = 512;
   static constexpr uint32_t matrixOffset = 1792;
   // The first 110 uint4s are shared with the pixel shader. The dynamic

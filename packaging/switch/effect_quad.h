@@ -3,8 +3,61 @@
 #include "rest_mesh.h"
 #include <array>
 #include <cmath>
+#include <cstring>
 
 namespace ng2::nx {
+// For non-border sampling, a linear combination of strictly positive
+// RGB565 colors cannot reach the shader's tiny-value threshold. Reject
+// unproven interpolations and the three-color BC1 transparent selector.
+struct PositiveRGB {
+  static constexpr bool full(uint16_t c) {
+    return (c & 0xf800) && (c & 0x7e0) && (c & 31);
+  }
+  static constexpr bool block(uint64_t color, bool bc1) {
+    const uint16_t a = color, b = color >> 16;
+    const uint32_t s = color >> 32;
+    if (!s) return full(a);
+    if (s == 0x55555555u) return full(b);
+    if (bc1 && a <= b && (s & (s >> 1) & 0x55555555u)) return false;
+    return full(a) && full(b);
+  }
+  static bool scan(const uint8_t* src, unsigned w, unsigned h, bool bc1,
+                   unsigned levels, unsigned swizzle) {
+    if (!src || levels != 1 || swizzle != 0x688 || !w || !h ||
+        w > 256 || h > 256 || ((w | h) & 3u)) return false;
+    const unsigned bytes = bc1 ? 8 : 16;
+    for (unsigned i = 0; i < w*h/16; ++i) {
+      uint64_t color;
+      std::memcpy(&color, src + (i+1)*bytes - 8, sizeof(color));
+      if (!block(color, bc1)) return false;
+    }
+    return true;
+  }
+};
+
+// A single-level BC3 upload can carry a varying alpha mask with no
+// color. Check all 16 selectors of every block. Interpolated colors
+// are accepted only when both RGB565 endpoints are zero.
+struct BlackMask {
+  static bool block(uint64_t color) {
+    const auto a = uint16_t(color), b = uint16_t(color >> 16);
+    const uint32_t selectors = color >> 32;
+    return (!a && (!b || !selectors)) || (!b && selectors == 0x55555555u);
+  }
+  static bool bc3(const uint8_t* src, unsigned width, unsigned height, unsigned levels, unsigned swizzle) {
+    // Identity RGBA, no padding or other mip. Bound speculative work
+    // on an upload and exit at the first unproven color block.
+    if (!src || levels != 1 || swizzle != 0x688 || !width || !height ||
+        width > 256 || height > 256 || ((width | height) & 3u)) return false;
+    for (unsigned i = 0; i < width * height; i += 16) {
+      uint64_t color;
+      std::memcpy(&color, src + i + 8, sizeof(color));
+      if (!block(color)) return false;
+    }
+    return true;
+  }
+};
+
 // d22b / 91c2 only. Test the actual inline 24-byte vertices after the
 // final copy. Their color uses 8-in-32 byte order, so byte 12 is alpha.
 // No depth writes, stencil, exports, alpha-to-coverage or other targets.

@@ -1,11 +1,57 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 
 namespace ng2::nx {
+
+// Test the prefix as before. Only try a batch for the other spans
+// when that first page has a read-only alias. Never keep a pointer
+// after the current hash or infer permissions for holes in the surface.
+struct ResolveTail {
+  static constexpr uint32_t pieces = 64, count = pieces + 1;
+  static constexpr uint32_t edge = 4096, piece = 256;
+  static constexpr uint32_t bytes = pieces * piece + edge;
+  const uint8_t* data[count];
+
+  struct Ranges {
+    uint32_t spans[2 * count];
+    explicit Ranges(uint32_t size) {
+      const auto step = (size - 2 * edge) / pieces;
+      for (unsigned i = 0; i < pieces; ++i) {
+        spans[2 * i] = edge + i * step;
+        spans[2 * i + 1] = piece;
+      }
+      spans[2 * pieces] = size - edge;
+      spans[2 * pieces + 1] = edge;
+    }
+  };
+};
+
+bool ReadResolveTail(uint8_t* source, uint32_t size, ResolveTail& tail);
+
+// Publish only finished samples. The present thread must never split
+// one hash across two FPS windows. A window can hold 65535 resolves,
+// each with at most 24 KiB of aliases.
+struct ResolveTotals {
+  uint32_t count, bytes, batches;
+};
+class ResolveCounter {
+  static_assert(uint64_t{65535} * (ResolveTail::bytes + ResolveTail::edge) <= UINT32_MAX);
+  std::atomic<uint64_t> value_{};
+
+ public:
+  void add(uint32_t bytes, bool batched) {
+    value_.fetch_add(bytes | (uint64_t{1} << 32) | (uint64_t{batched} << 48), std::memory_order_relaxed);
+  }
+  ResolveTotals take() {
+    const auto n = value_.exchange(0, std::memory_order_relaxed);
+    return {uint32_t(n >> 32) & 65535u, uint32_t(n), uint32_t(n >> 48)};
+  }
+};
 
 // The SDK reports uniform permissions starting at the first 4 KiB page.
 // Its backing chunks are multiples of 2 MiB. A resolve or a shadow page

@@ -21,7 +21,37 @@ inline void CopyPose(uint8_t* out, const uint8_t* in) {
 #endif
 }
 
+// The distance and falloff kernels enter and exit in scalar FP mode.
+// With zero or coordinates in [2^-24, 2^24] by magnitude, any nonzero
+// subtraction is at least 2^-47. The sum of three squares is zero or
+// in [2^-94, 2^52]. Neither it nor the reciprocal-square-root refinement
+// can encounter a denormal. The generated zero-distance mask stays live.
+inline bool RegularLightInputs(const uint32_t* a, const uint32_t* b) {
 #if defined(__aarch64__)
+  auto regular = [](const uint32_t* words) {
+    const auto magnitude = vshlq_n_u32(vld1q_u32(words), 1);
+    const auto offset = vsubq_u32(magnitude, vdupq_n_u32(0x33800000u << 1));
+    return vorrq_u32(vceqzq_u32(magnitude), vcleq_u32(offset, vdupq_n_u32(0x30000000u)));
+  };
+  return vminvq_u32(vandq_u32(regular(a), regular(b))) != 0;
+#else
+  (void)a;
+  (void)b;
+  return false;
+#endif
+}
+
+#if defined(__aarch64__)
+// VMX vcmpeqfp under FZ. Both signs of zero and all subnormal operands
+// compare as zero. All other equal operands must match bitwise, excluding
+// NaNs. Only the mask is observed by these two TU3 material setters.
+inline uint32x4_t MaterialEqual(uint32x4_t a, uint32x4_t b) {
+  const auto magnitude = vandq_u32(vorrq_u32(a, b), vdupq_n_u32(0x7fffffffu));
+  const auto zeros = vcltq_u32(magnitude, vdupq_n_u32(0x00800000u));
+  const auto equal = vandq_u32(vceqq_u32(a, b), vcleq_u32(magnitude, vdupq_n_u32(0x7f800000u)));
+  return vorrq_u32(zeros, equal);
+}
+
 inline float32x4_t BigFloats(const uint8_t* src) {
   return vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(src)));
 }

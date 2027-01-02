@@ -1,0 +1,102 @@
+--- a/app/thirdparty/plume/plume_deko3d.h
++++ b/app/thirdparty/plume/plume_deko3d.h
+@@ -657,7 +657,7 @@
+         bool endCapture() override { return false; }
+ 
+         // internal
+-        DkMemBlock makeBlock(uint32_t size, uint32_t flags, const char *what, bool allowFailure = false);
++        DkMemBlock makeBlock(uint32_t size, uint32_t flags, const char *what, bool allowFailure = false, uint32_t reserve = 0);
+         void destroyBlock(DkMemBlock block);
+         // Conservative growth budget: cold textures must go before a large allocation leaves the arena.
+         void memoryBudget(uint64_t &used, uint64_t &budget);
+@@ -692,7 +692,7 @@
+             std::vector<std::tuple<uint64_t, uint64_t, uint64_t>> quarantine;
+             uint64_t quarantineBytes = 0, quarantined = 0;
+         } arena;
+-        void *arenaTake(uint32_t size);
++        void *arenaTake(uint32_t size, uint32_t reserve);
+         void arenaGive(DkMemBlock block, void *storage, uint32_t size);
+         // A block's range: taken out of `blocks` BEFORE dkMemBlockDestroy (afterwards deko3d may hand the same
+         // DkMemBlock address to a block made on another thread, whose entry would be found instead), put back into
+--- a/app/thirdparty/plume/plume_deko3d.cpp
++++ b/app/thirdparty/plume/plume_deko3d.cpp
+@@ -4,6 +4,7 @@
+ // deko3d 0.5.0 used here (and its bugs) are listed there with where they were found.
+ //
+ #include "plume_deko3d.h"
++#include "image_heap.h"
+ 
+ #include <switch.h>
+ #include <pthread.h>
+@@ -1149,7 +1150,12 @@
+             dkDeviceDestroy(dk);
+     }
+ 
+-    DkMemBlock Deko3DDevice::makeBlock(uint32_t size, uint32_t flags, const char *what, bool allowFailure) {
++    DkMemBlock Deko3DDevice::makeBlock(uint32_t size, uint32_t flags, const char *what, bool allowFailure, uint32_t reserve) {
++        // A speculative larger chunk may only use space in the existing arena.
++#if defined(PLUME_DEKO3D_GUARDS)
++        if (reserve)
++            return nullptr;
++#endif
+         DkMemBlockMaker m;
+         dkMemBlockMakerDefaults(&m, dk, alignUp(size, DK_MEMBLOCK_ALIGNMENT));
+         m.flags = flags;
+@@ -1186,7 +1192,11 @@
+             free(storage);
+         return block;
+ #else
+-        void *storage = arenaTake(m.size);
++        void *storage = arenaTake(m.size, reserve);
++        if (!storage && reserve) {
++            total.fetch_sub(m.size);
++            return nullptr;
++        }
+         const bool fromArena = storage != nullptr;
+         // dkMemBlockCreate aborts on a failed internal allocation. Images can fail through plume's existing
+         // null-resource path instead. Own fallback storage so a fragmented heap is never passed to that allocator.
+@@ -1277,7 +1287,7 @@
+     static constexpr uint64_t ArenaMin = 256ull << 20;
+     static constexpr uint64_t ArenaLeave = 1700ull << 20;
+ 
+-    void *Deko3DDevice::arenaTake(uint32_t size) {
++    void *Deko3DDevice::arenaTake(uint32_t size, uint32_t reserve) {
+         std::lock_guard<std::mutex> lock(arena.mutex);
+         if (!arena.tried) {
+             arena.tried = true;
+@@ -1305,13 +1315,16 @@
+         // Best fit: the smallest free range that holds it, so the big ranges stay whole for the 64 MB chunks.
+         auto best = arena.free.end();
+         for (auto it = arena.free.begin(); it != arena.free.end(); ++it) {
+-            if (it->second >= size && (best == arena.free.end() || it->second < best->second)) {
++            if (ng2::nx::ImageHeap::fits(it->second, size, reserve) &&
++                (best == arena.free.end() || it->second < best->second)) {
+                 best = it;
+-                if (it->second == size)
++                if (it->second == uint64_t(size) + reserve)
+                     break;
+             }
+         }
+         if (best == arena.free.end()) {
++            if (reserve)
++                return nullptr;
+             if (arena.fallbacks++ < 8)
+                 logf("block arena: %u KiB do not fit (%" PRIu64 " of %" PRIu64 " MB used, %zu free ranges): from the heap",
+                      size >> 10, arena.used >> 20, arena.size >> 20, arena.free.size());
+@@ -1586,10 +1599,13 @@
+                 // Render-target chunks are 32 MB (the targets are ~40 MB in all at the usual scales).
+                 const uint32_t preferred = uint32_t(std::min<uint64_t>(render ? RenderChunkSize : ImageChunkSize,
+                     available >= minimum ? available : 16u << 20));
+-                const uint32_t chunkSize = std::max(preferred, uint32_t(minimum));
++                uint32_t chunkSize = std::max(preferred, uint32_t(minimum));
+                 Chunk c;
+-                c.block = makeBlock(chunkSize, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
+-                                    render ? "render target heap chunk" : "image heap chunk", true);
++                c.block = ng2::nx::ImageHeap::allocate(chunkSize, chunks.empty(), render, available,
++                    [&](uint32_t bytes, uint32_t reserve) {
++                        return makeBlock(bytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
++                                         render ? "render target heap chunk" : "image heap chunk", true, reserve);
++                    });
+                 if (!c.block)
+                     return false;
+                 c.size = chunkSize;

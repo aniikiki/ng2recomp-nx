@@ -34,7 +34,7 @@ class IndexPages {
   // Derived strips live in the same append-only pages. A page may be
   // reused only after the last command referencing either view retires.
   bool pin(unsigned slot, uint32_t offset, uint64_t expected) {
-    if (offset >= capacity || slot >= 3 || generation(offset) != expected) return false;
+    if (offset / pageBytes >= limit_ || slot >= 3 || generation(offset) != expected) return false;
     pool_[offset / pageBytes].slots |= 1u << slot;
     return true;
   }
@@ -43,8 +43,9 @@ class IndexPages {
     const auto aligned = (size + 15u) & ~15u;
     if (pool_[active_].used + aligned > pageBytes) {
       uint32_t i = 1;
-      for (; i <= pages; ++i) {
-        const auto next = (active_ + i) % pages;
+      for (; i <= limit_; ++i) {
+        auto next = active_ + i;
+        if (next >= limit_) next -= limit_;
         auto& page = pool_[next];
         if (page.slots) continue;
         active_ = next;
@@ -52,7 +53,7 @@ class IndexPages {
         ++page.generation;
         break;
       }
-      if (i > pages) return miss;
+      if (i > limit_) return miss;
     }
     auto& page = pool_[active_];
     const uint32_t offset = active_ * pageBytes + page.used;
@@ -67,17 +68,24 @@ class IndexPages {
     uint64_t generation;
   };
   std::array<Page, pages> pool_{};
-  uint32_t active_ = 0;
+  uint32_t active_ = 0, limit_ = pages;
 };
 
 // Single writer on the draw worker. The CPU copy is the original byte
 // stream. The GPU receives the swapped indices once, in a separate buffer.
 // Pages referenced by pending draws may only grow, never be overwritten.
-// A 2 MiB arena can stay pinned across all three frame slots even with
-// static geometry. Leave room to admit the remaining strips without
-// touching a page that the GPU is still reading.
-class IndexCache : public IndexPages<12> {
+// Static strips can pin all twelve original pages while the camera turns.
+// Allow four more pages for newly visible and derived strips. Never grow
+// or replace the buffers after issuing a view into either allocation.
+class IndexCache : public IndexPages<16> {
  public:
+  static constexpr uint32_t fallbackCapacity = 12 * pageBytes;
+  bool useSmallerPool() {
+    if (active_ || pool_[0].used) return false;
+    limit_ = fallbackCapacity / pageBytes;
+    return true;
+  }
+
   static bool sameBytes(const uint8_t* a, const uint8_t* b, uint32_t bytes) {
 #if defined(__aarch64__) && defined(__ARM_NEON)
     // Reuse only needs equality. Reduce once per 128 bytes and keep all
@@ -110,17 +118,41 @@ class IndexCache : public IndexPages<12> {
 #if defined(__aarch64__) && defined(__ARM_NEON)
     auto maxima = vdupq_n_u16(0);
     auto minima = vdupq_n_u16(unavailable);
-    while (count >= 8) {
+    // In the maximum reduction, adding one modulo 2^16 maps the
+    // restart marker to zero and keeps the order of every real index.
+    // Keep both halves independent until the last pair of vectors.
+    if (count >= 16) {
+      auto low2 = minima, high2 = maxima;
+      do {
+        const auto a = vrev16q_u8(vld1q_u8(in));
+        const auto b = vrev16q_u8(vld1q_u8(in + 16));
+        vst1q_u8(out, a);
+        vst1q_u8(out + 16, b);
+        const auto first = vreinterpretq_u16_u8(a);
+        const auto second = vreinterpretq_u16_u8(b);
+        minima = vminq_u16(minima, first);
+        low2 = vminq_u16(low2, second);
+        maxima = vmaxq_u16(maxima, vaddq_u16(first, vdupq_n_u16(1)));
+        high2 = vmaxq_u16(high2, vaddq_u16(second, vdupq_n_u16(1)));
+        count -= 16;
+        in += 32;
+        out += 32;
+      } while (count >= 16);
+      maxima = vmaxq_u16(maxima, high2);
+      minima = vminq_u16(minima, low2);
+    }
+    if (count >= 8) {
       const auto v = vrev16q_u8(vld1q_u8(in));
       vst1q_u8(out, v);
       const auto ids = vreinterpretq_u16_u8(v);
       minima = vminq_u16(minima, ids);
-      maxima = vmaxq_u16(maxima, vbicq_u16(ids, vceqq_u16(ids, vdupq_n_u16(unavailable))));
+      maxima = vmaxq_u16(maxima, vaddq_u16(ids, vdupq_n_u16(1)));
       count -= 8;
       in += 16;
       out += 16;
     }
-    high = vmaxvq_u16(maxima);
+    const unsigned last = vmaxvq_u16(maxima);
+    high = last ? last - 1 : 0;
     low = vminvq_u16(minima);
 #endif
     for (; count; --count, in += 2, out += 2) {

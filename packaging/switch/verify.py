@@ -19,6 +19,7 @@ from shaders import MATERIAL_PIXELS, material_name, material_pixel, check_materi
 from shaders import GREATER_NAMES, greater_pixel, FOG_VERTICES, particle_vertex
 from shaders import OUT, SCENE_PIXELS, scene_pixel, lower_game, POST_FILTERS
 from shaders import DUAL_UV, DUAL_PIXELS, check_fmul_ftz
+from shaders import PALETTE_PROGRAMS, palette_pixel
 from shaders import COMPOSITE_PS, GEOMETRY, SKIN_DEPTH, STATIC_DEPTH, COLOR_STRIPS, LIGHT_ALTERNATES, check_geometry, geometry_name, geometry_vertex
 
 root = Path(__file__).resolve().parents[2]
@@ -41,7 +42,7 @@ for sym in ['main','__libnx_exception_handler','sub_8366F4D0','__imp__sub_8366F4
     assert f' T {sym}\n' in symbols, sym
 assert 'plume::CreateVulkanInterface()' not in symbols
 for addr in ('83759978', '83760980', '83761EA8', '83762290', '82333C20', '823280B0',
-             '8377ACE0', '83751980', '83751AD0', '83751E00',
+             '8377ACE0', '83751980', '83751AD0', '83751E00', '823C0F10',
              '83811270', '83811598', '838118B0', '83811BD8', '83811E18', '83812040',
              '823B8528', '823BC280', '824C1828', '8380D048', '83979B70', '83979FF8', '8397A0A0', '8377E890', '8377EAC8'):
     for prefix in ('', '__imp__'):
@@ -53,6 +54,8 @@ stage = scene.split('struct StageBank', 1)[1].split('REX_EXTERN(sub_837E4278)', 
 assert len(re.findall(r'stage_[A-F0-9]{8}\(ctx, bank, base\);', stage)) == 5
 for addr in ('837E0E38', '83759978'):
     assert stage.count(f'bank.save(ctx); sub_{addr}(ctx, base); bank.load(ctx);') == 1
+assert stage.count('ng2::nx::StageTexture update;') == 1
+assert stage.count('ng2::nx::BindCheck(word);') == 1
 stream = scene.split('struct StreamBank', 1)[1].split('REX_EXTERN(sub_837E4618)', 1)[0]
 for addr in ('8375C6D0', '8375C878'):
     assert stream.count(f'stream_{addr}(ctx, bank, base);') == 1
@@ -89,9 +92,24 @@ for addr, (count, _) in REGISTER_GROUPS.items():
     assert f' T sub_{addr}\n' in symbols, addr
     body = scene.split(f'REX_EXTERN(sub_{addr}) {{', 1)[1].split('#endif', 1)[0]
     init, rest = body.split('auto publish = [&]{\n')
-    save, rest = rest.split('\n};\nauto reload = [&]{\n')
+    # The pinned scope walk inlines its sole child. It still publishes
+    # every output at function exit, including the previous r9/r10.
+    fused = addr == '82444308'
+    attribute = '[[maybe_unused]] ' if fused else ''
+    save, rest = rest.split(f'\n}};\n{attribute}auto reload = [&]{{\n')
     reloads, rest = rest.split('\n};\n[&]{\n')
     inner, end = rest.split('\n}();\npublish();\n')
+    if fused:
+        assert count == 1 and '82444148' in REGISTER_LEAVES
+        assert 'uint32_t(ctx.lr) == 0x82443eacu' in init
+        assert '(ctx.r3.u32 - 0x84168b00u) % 0x20cu == 0' in init
+        assert '(ctx.r3.u32 - 0x84168b00u) / 0x20cu < REX_LOAD_U32(0x85028910u)' in init
+        assert 'if (!locr6.u32 && op - 0x8006u <= 2u) goto loc_82444408;' in inner
+        assert 'locr3.u64 = word == 0x800fu;' in inner
+        assert 'if (!locr9.u32 && ((word & 0x4000u) || word == 0x8005u))' in inner
+        assert inner.count('REX_STORE_U32(locr8.u32 + 20, r11.u32);') == 4
+        assert inner.count('ng2::nx::MarkGuestStore(base, locr8.u32 + 20);') == 4
+        count = 0
     calls = r'\bsub_[0-9A-F]{8}\(ctx, base\);'
     assert len(re.findall(calls, inner)) == count, addr
     assert len(re.findall(r'{ publish\(\); ' + calls + r' reload\(\); }', inner)) == count, addr
@@ -131,6 +149,8 @@ assert ' T sub_82346CC8\n' in symbols
 assert scene.count('!advance_effect(ctx, base, sp, r29.u32, r28.u32, step, tick)') == 1
 assert scene.count('effect_events(ctx, base);') == 1
 assert scene.count('previous_miss && try_next_light(ctx, base, sphere, r31, previous_miss)') == 2
+assert scene.count('query_light_area(ctx, base, childSphere);') == 1
+assert scene.count('childWords = {r26.u64, r25.u64};') == 1
 assert scene.count('bank.v0 = distance;') == 1
 assert scene.count('bank.distanceReady && !vmaxvq_u32(vsetq_lane_u32(0, different, 0))') == 1
 for addr, count in [('82328D98', 1), ('82327B88', 2), ('8231F8C8', 1)]:
@@ -148,7 +168,7 @@ assert scene.count('axis_polynomial(ctx, bank, base);') == 3
 for addr in ('822F6410', '822F64C0', '822F6570'):
     assert f' T sub_{addr}\n' in symbols, addr
     assert f'__imp__sub_{addr}(ctx, base);' in scene
-for addr in ('822F0758', '822F07C8', '822F09D8', '82324AD0', '82328D98', '82327B88', '8231D720', '8232AB30'):
+for addr in ('822F0758', '822F07C8', '822F09D8', '82324AD0', '82328D98', '82327B88', '8231D720', '8232AB30', '822F4508'):
     assert f' T sub_{addr}\n' in symbols, addr
 for addr in ('822F2750', '822F2870', '822F27B8'):
     assert f' T sub_{addr}\n' in symbols, addr
@@ -186,7 +206,7 @@ for required in (b'NG2 NX action ninpo_spend tick=', b'izuna_candidate', b'NG2 N
                  b'NG2 NX producer first=', b'NG2 NX draw_cost attempt=',
                  b'NG2 NX skin cache first=', b'NG2 NX mission pack made=',
                  b'NG2 NX remains attempt_path_ps_ns=', b'NG2 NX lighting first=',
-                 b'uncompressed.flag', b'NG2 NX resident read offset=', b'NG2 NX draws skin_mesh_blend=',
+                 b'uncompressed.flag', b'NG2 NX resident read offset=', b'NG2 NX draws skin_mesh_blend_other=',
                  b'pyramid_cuts={}', b'rgb_swaps={}', b'particle_greater={}', b'directional_used={}', b'point_none={}', b'point_one={}', b'point_dark={}', b'curve_used={}', b'color_unorm={}', b'detail_unorm={}', b'shadow_unorm={}', b'shadow_used={}', b'joint_intact={}', b'bump_used={}',
                  b'instance_light_used={}', b'instance_points={}', b'instance_curve={}', b'tail_shadow={}', b'small_swaps={}',
                  b'particle_ramp={}', b'depth_replaced={}', b'depth_restored={}',
@@ -246,9 +266,11 @@ assert b'ring_reuses=' in nro and ' T ng2::nx::ReuseRenderRing(' in symbols
 assert ' T ng2::dlc::InstallPackages(' in symbols and b'dlc_installed' in nro
 assert b'switch.toml' in nro and b'NG2 NX: show_fps=' in nro
 assert b'resolve_aliases=' in nro and ' T ng2::nx::ResolveReadAlias(' in symbols
+assert b'sampled_batches=' in nro and ' T RexGmReadOnlyBatch\n' in symbols
 assert b'sampled_alias_bytes=' in nro and ' T ng2::nx::ResolveSampleAlias(' in symbols
 assert b'late_alias_bytes=' in nro and b'late_direct_bytes=' in nro
 assert ' T ng2::nx::LateReadAlias(' in symbols and ' T RexGmShadowFor\n' in symbols
+assert ' T RexGmReadOnlyAlias\n' in symbols
 assert b'NG2 NX textures made=' in nro and 'ng2::video::OnTextureRelocated(' in symbols
 assert b'/switch/ng2-runtime/ng2-startup.nro\0' in nro, 'missing default SD path'
 end = struct.unpack_from('<I', nro, 24)[0]
@@ -348,6 +370,13 @@ for line in entries:
             assert 'vec4 regs[224];' in text, name
         key = source_key(alpha_source(text))
         assert keys[key] == path.with_suffix('.alpha.dksh').read_bytes(), name
+        if name in PALETTE_PROGRAMS:
+            src = lower_game((OUT/'hlsl'/f'{name}.hlsl').read_text(), 'ps')
+            assert path.with_suffix('.hlsl').read_text() == palette_pixel(src, name)
+            _, taps, products = PALETTE_PROGRAMS[name]
+            assert text.count('texture(') == taps
+            for raw in (blob[16 + len(text.encode()):], keys[key]):
+                assert check_fmul_ftz(raw, name, separate=True) == products
         used_variants.add(key)
         if name in GREATER_NAMES:
             src = lower_game((OUT/'hlsl'/f'{name}.hlsl').read_text(), 'ps')
@@ -660,7 +689,7 @@ for run in sys.argv[1:]:
             window = late.setdefault((vals['first'], vals['last']), {})
             slot = vals['slot']
             assert slot < 3 and slot not in window and 0 < vals['frames'] <= 32, line
-            unique = vals['requested'] - vals['covered']
+            unique = vals['requested'] - vals['covered'] - vals.get('trimmed', 0)
             if 'diff_ns' in vals:
                 assert vals['diff_ns'] + vals['cleanup_ns'] <= vals['upload_ns'], line
                 assert vals['spans'] <= vals['pending'] * 8, line
@@ -966,7 +995,7 @@ for run in sys.argv[1:]:
                 for name in ("skin-input", "geometry-material", "geometry-original", "strip-material",
                              "paired-instance", "paired-geometry", "full-geometry",
                              "directional-instance", "directional-geometry", "light-paired", "light-full",
-                             "single-texture", "particle-greater",
+                             "single-texture", "particle-greater", "stage-texture",
                              "compact-fetch", "quad-index", "uniform-separate", "uniform-native",
                              "lighting", "lighting-three", "lighting-base", "shared-ranges", "shared-reuse",
                              "uniform-subset", "draw-defaults", "pipeline-key", "binding-node", "material", "mesh-direct", "mesh-indirect",

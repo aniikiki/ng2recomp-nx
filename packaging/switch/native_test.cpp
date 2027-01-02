@@ -92,6 +92,68 @@ static void TestDraw() {
   assert(__builtin_bswap32(binding.data[4]) == (3 | (5 << 2) | (8 << 6)));
 }
 
+static void TestStageTexture() {
+  constexpr unsigned dev = 0x100, tex = 0x4200, previous = 0x4300;
+  std::array<uint8_t, 0x4400> mem{}, expected{};
+  struct Memory {
+    uint8_t* virtualBase;
+    uint8_t* Virtual(uint32_t address) const {
+      // A separate mapping for the E view, including a one-page bias.
+      const unsigned offset = address >= 0xe0000000 ? address - 0xf2000000 + 4096 : address;
+      assert(offset < 0x4400);
+      return virtualBase + offset;
+    }
+  } memory{mem.data()};
+  std::mt19937 random(83759978);
+  unsigned accepted = 0, rejected = 0;
+  for (unsigned i = 0; i < 8192; ++i) {
+    const unsigned slot = random() % 28;
+    const unsigned alias = (i & 8) ? 0xf2000000u - 4096 : 0;
+    const unsigned old = (i & 1) ? previous + alias : 0;
+    const unsigned image = (i % 23) ? tex + alias : 0;
+    const uint32_t stamp = (i & 2) ? random() : 0;
+    const uint64_t dirty = (uint64_t(random()) << 32) | random();
+    const unsigned desc = dev + 0x480 + 24 * slot, obj = dev + 12536 + 4 * slot;
+    for (auto a : {dev + 24, desc, tex + 28, previous}) {
+      for (unsigned j = 0; j < 24; ++j) mem[a + j] = uint8_t(random());
+    }
+    mem[dev + 11942 + slot] = random() & 15;
+    mem[dev + 11968 + slot] = random() & 15;
+    Put(mem.data() + obj, old);
+    Put(mem.data() + dev + 10908, stamp);
+    Put(mem.data() + dev + 10912, (i & 4) ? 1 : 0);
+    Put(mem.data() + previous, 1);
+    expected = mem;
+    StageTexture update;
+    const bool ok = update.prepare(memory, dev, slot, image, dirty);
+    assert(mem == expected);
+    assert(ok == (slot < 26 && image && !(old && !stamp && (i & 4))));
+    if (!ok) { ++rejected; continue; }
+    ++accepted;
+    auto binding = BindTexture(expected.data() + desc, expected.data() + tex + 28,
+                               mem[dev + 11942 + slot], mem[dev + 11968 + slot]);
+    std::memcpy(expected.data() + desc, binding.data, 24);
+    unsigned issued = 0;
+    const auto page = (old + 8) >> 12;
+    hostCards[page] = 1;
+    update.publish(mem.data(), [&](uint32_t word) {
+      ++issued;
+      assert(word == binding.data[1] && mem == expected);
+    });
+    for (unsigned j = 0; j < 8; ++j) expected[dev + 24 + j] |= uint8_t(dirty >> (56 - 8 * j));
+    Put(expected.data() + obj, image);
+    if (old && stamp) Put(expected.data() + previous + 8, stamp);
+    assert(hostCards[page] == !(old && stamp && alias));
+    assert(mem == expected && issued == 1 && update.matches(binding.minMip));
+  }
+  StageTexture update;
+  assert(accepted && rejected);
+  assert(!update.prepare(memory, 0x9fffc001, 0, tex, 0));
+  assert(!update.prepare(memory, dev, 0, 0xffcfffcd, 0));
+  Put(mem.data() + dev + 12536, 0xffcffff5);
+  assert(!update.prepare(memory, dev, 0, tex, 0));
+}
+
 static void CheckParticleRange() {
   constexpr uint32_t edge[] = {0, 1, 0x007fffff, 0x00800000, 0x00800001, 0x3c40c0c2,
                                0x3f7fffff, 0x3f800000, 0x3f800001, 0x7f7fffff, 0x7f800000,
@@ -516,7 +578,44 @@ static void CheckPredicates() {
   std::puts("3840 projection, light, fog and material cases and 1800 point masks passed");
 }
 
+static void CheckLightCoordinates() {
+#ifdef __aarch64__
+  constexpr uint32_t values[]{0, 1, 0x007fffff, 0x00800000, 0x337fffff, 0x33800000, 0x33800001,
+                              0x3f800000, 0x4b7fffff, 0x4b800000, 0x4b800001, 0x7f800000, 0x7fc00000};
+  for (auto x : values) for (auto sign : {0u, 0x80000000u}) for (unsigned lane = 0; lane < 4; ++lane) {
+    const uint32_t a[]{0, 0x80000000, 0x33800000, 0xcb800000};
+    uint32_t b[4]{};
+    b[lane] = x | sign;
+    const bool expected = !x || (x >= 0x33800000 && x <= 0x4b800000);
+    assert(RegularLightInputs(a, b) == expected);
+    assert(RegularLightInputs(b, a) == expected);
+  }
+#endif
+}
+
+static void CheckMaterialEqual() {
+#ifdef __aarch64__
+  constexpr uint32_t inputs[]{0, 0x80000000, 1, 0x807fffff, 0x007fffff, 0x00800000,
+                              0x80800000, 0x3f800000, 0xbf800000, 0x7f7fffff,
+                              0x7f800000, 0xff800000, 0x7f800001, 0xffc00000};
+  for (auto a : inputs) for (auto b : inputs) {
+    const auto magA = a & 0x7fffffffu, magB = b & 0x7fffffffu;
+    const bool expected = (magA < 0x00800000 && magB < 0x00800000) ||
+                          (a == b && magA <= 0x7f800000);
+    const uint32_t x[]{a, a, b, 0x80000000u}, y[]{b, a, b, 1};
+    uint32_t result[4];
+    vst1q_u32(result, MaterialEqual(vld1q_u32(x), vld1q_u32(y)));
+    assert(result[0] == (expected ? ~0u : 0u));
+    assert(result[1] == (magA <= 0x7f800000 ? ~0u : 0u));
+    assert(result[2] == (magB <= 0x7f800000 ? ~0u : 0u));
+    assert(result[3] == ~0u);
+  }
+#endif
+}
+
 int main() {
+  CheckLightCoordinates();
+  CheckMaterialEqual();
   CheckPredicates();
   TestDraw();
   CheckPackedColor();
@@ -527,5 +626,6 @@ int main() {
   TestBank();
   TestPose();
   TestHandoff();
+  TestStageTexture();
   std::puts("PASS native draw, state, constants, pose, vector math, 20000 frame handoffs");
 }

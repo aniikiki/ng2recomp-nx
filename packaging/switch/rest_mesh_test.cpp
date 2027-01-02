@@ -1343,6 +1343,16 @@ static void separatingPlanes() {
   using P = StripBlocks::Planes;
   using Box = StripBlocks::Box;
   P planes{};
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  Box adjacent[4];
+  auto compareLanes = [&](const Box& box, unsigned lane) {
+    adjacent[lane] = box;
+    unsigned expected = 0;
+    for (unsigned i = 0; i < 4; ++i)
+      if (!planes.outside(adjacent[i])) expected |= 1u << i;
+    assert(planes.retained(adjacent) == expected);
+  };
+#endif
   // The outer test cannot weaken the rounding guard. Include equality
   // at both thresholds and a point just past the complete guard.
   Box point;
@@ -1351,11 +1361,17 @@ static void separatingPlanes() {
   for (float edge : {0.f, .02f, std::nextafter(.02f, 1.f), .02f + .25f}) {
     planes.k[3][0] = edge;
     assert(!planes.outside(point));
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    compareLanes(point, 1);
+#endif
     assert(planes.classify<true>(point) == (edge > 0 ? P::split : P::retain));
   }
   planes.k[3][0] = std::nextafter(.02f + .25f, 1.f);
   assert(planes.outside(point) && planes.classify<true>(point) == P::reject);
   assert(planes.classify<true>(Box{}) == P::reject);
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  compareLanes(point, 2);
+#endif
 
   std::mt19937 rng(318);
   auto value = [&] { return float(int(rng() % 2049) - 1024) / 256.f; };
@@ -1387,6 +1403,9 @@ static void separatingPlanes() {
     }
     assert(planes.classify<true>(box) == (rejected ? P::reject : inside ? P::retain : P::split));
     assert(planes.outside(box) == rejected);
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    compareLanes(n % 19 ? box : Box{}, n % 4);
+#endif
   }
 }
 
@@ -1766,6 +1785,71 @@ static void staticUVStreams() {
 }
 
 int main() {
+  {
+    // Compare all endpoint values and all positions in the BC1 punch-
+    // through mask against the per-texel condition, including unaligned data.
+    for (unsigned i = 0; i != 65536; ++i) {
+      const bool rgb = (i >> 11) && ((i >> 5) & 63) && (i & 31);
+      assert(PositiveRGB::block(i, true) == rgb);
+      assert(PositiveRGB::block((uint64_t(i) << 16) | 0x5555555500000000ull, false) == rgb);
+    }
+    for (unsigned j = 0; j != 16; ++j) {
+      uint64_t mask = 3ull << (32 + j * 2);
+      assert(!PositiveRGB::block(mask | 0xffff0821, true));
+      assert(PositiveRGB::block(mask | 0x0821ffff, true));
+      assert(PositiveRGB::block(mask | 0xffff0821, false));
+      assert(!PositiveRGB::block(mask | 0xffe0ffff, false));
+    }
+    for (bool bc1 : {false, true}) {
+      const unsigned stride = bc1 ? 8 : 16;
+      std::vector<uint8_t> memory(256 * 256 + 1, 0);
+      auto* src = memory.data()+1;
+      for (int i = 0; i < 4096; ++i) std::memset(src+(i+1)*stride-8, 255, 2);
+      assert(PositiveRGB::scan(src, 256, 256, bc1, 1, 0x688));
+      for (unsigned i = 0; i < 256; ++i) {
+        auto& byte = src[(i+1)*stride-1];
+        byte = 0x40;
+        assert(!PositiveRGB::scan(src, 64, 64, bc1, 1, 0x688));
+        byte = 0;
+      }
+      assert(!PositiveRGB::scan(nullptr, 4, 4, bc1, 1, 0x688));
+      assert(!PositiveRGB::scan(src, 256, 256, bc1, 2, 0x688));
+      assert(!PositiveRGB::scan(src, 4, 4, bc1, 1, 0x688 ^ 1));
+      assert(!PositiveRGB::scan(src, 260, 4, bc1, 1, 0x688));
+      assert(!PositiveRGB::scan(src, 3, 4, bc1, 1, 0x688));
+    }
+  }
+  {
+    // Independent RGB565 and selector check, including both endpoint
+    // orderings, nonuniform alpha, tiny scans and unaligned uploads.
+    std::mt19937 random(6731);
+    for (unsigned i = 0; i != 65536; ++i) {
+      const unsigned x = i & 1 ? 0 : random() & 65535;
+      const unsigned y = i & 2 ? 0 : random() & 65535;
+      const uint32_t s = (i & 4 ? 0u : 0x55555555u) ^ (i & 8 ? random() : 0u);
+      bool empty = true;
+      for (unsigned j = 0; j < 16; ++j) {
+        const auto k = (s >> (2 * j)) & 3u;
+        empty &= k == 0 ? !x : k == 1 ? !y : !x && !y;
+      }
+      assert(BlackMask::block(x | (uint64_t(y) << 16) | (uint64_t(s) << 32)) == empty);
+    }
+    std::vector<uint8_t> storage(256 * 256 + 1);
+    auto* data = storage.data() + 1;
+    for (unsigned j = 0; j < 256 * 256; j += 16)
+      for (unsigned k = 0; k < 8; ++k) data[j + k] = random();
+    assert(BlackMask::bc3(data, 256, 256, 1, 0x688));
+    for (unsigned j = 0; j < 64 * 64; j += 16) {
+      data[j + 8] = 1;
+      assert(!BlackMask::bc3(data, 64, 64, 1, 0x688));
+      data[j + 8] = 0;
+    }
+    assert(!BlackMask::bc3(data, 256, 256, 2, 0x688));
+    assert(!BlackMask::bc3(data, 4, 4, 1, 0x68b));
+    assert(!BlackMask::bc3(data, 4, 5, 1, 0x688));
+    assert(!BlackMask::bc3(data, 260, 4, 1, 0x688));
+    assert(!BlackMask::bc3(nullptr, 4, 4, 1, 0x688));
+  }
   staticUVStreams();
   pointRange();
   stripPointRange();

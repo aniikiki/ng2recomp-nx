@@ -2,6 +2,7 @@ import io
 import unittest
 
 from opening_trace import ready_spans, replay_batch, replay_summary, stream_batch, asset_batch
+from opening_trace import replay_cpu_batch, join_replay_cpu
 from opening_budget import (Capacity, deadlines, envelope, first_pass_limits, fixed_work, improvement_checks,
                             measured_swap_intervals, paired_changes, pass_differences, reference_changes,
                             regression_history, replay_timeline)
@@ -16,6 +17,26 @@ def frame(i, update, slot, gap, queued, gpu=13):
 class Opening(unittest.TestCase):
     def setUp(self):
         self.rows = [frame(1, 1, 0, 25, 4), frame(2, 1, 1, 16, 0), frame(3, 2, 0, 27, 4)]
+
+    def test_aligned_replay_cpu(self):
+        def batch(sample="620/90/8"):
+            return ",".join(f"{i}/{sample if i != 8 else '-1/-1/-1'}" for i in range(1, 33))
+        rows = {i: dict(replay_span_ns=1000, empty_ns=300, tail_ns=120, empty_waits=1) for i in (7, 8)}
+        join_replay_cpu(rows, {})
+        self.assertNotIn("replay_cpu_ns", rows[7])
+        samples = {}
+        replay_cpu_batch(batch(), samples, rows)
+        join_replay_cpu(rows, samples)
+        self.assertNotIn("replay_cpu_ns", rows[8])
+        self.assertEqual((rows[7]["replay_non_cpu_ns"], rows[7]["replay_tail_non_cpu_ns"]), (80, 30))
+        with self.assertRaises(ValueError):
+            replay_cpu_batch(batch(), samples, rows)
+        for invalid in (batch("12/13/0"), batch("5/-1/2"), batch("620/121/1"),
+                        batch("681/90/1"), batch("620/90/701"), batch().rsplit(",", 1)[0]):
+            with self.assertRaises(ValueError):
+                samples = {}
+                replay_cpu_batch(invalid, samples, rows)
+                join_replay_cpu(rows, samples)
 
     def test_asset_batches(self):
         batch = ",".join(f"{i}/8192/65536" for i in range(1, 33))

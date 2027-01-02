@@ -20,6 +20,12 @@ struct AlphaGreater {
     return test == 1 && samples == 1 && !coverage && supports(ps);
   }
   static constexpr bool matches(uint32_t func) { return func == 4; }
+  // The early strips and both no-fog strips rely on zero failing GREATER.
+  // Test the live bits, including negative subnormals in ARM flush mode.
+  static constexpr bool reference(uint64_t ps, uint32_t bits) {
+    return (ps != 0x8c68b792aaddd9f8ULL && ps != 0xc7f64b7edffa560eULL) ||
+           bits < 0x7f800000u || bits == 0x80000000u;
+  }
   // This TU3 strip passes an all-zero COLOR1 when FogFlg is clear.
   // The other particle strip producers use different registers.
   static constexpr bool stripPair(uint64_t vs, uint64_t ps) {
@@ -28,11 +34,23 @@ struct AlphaGreater {
   static constexpr bool stripTint(uint64_t vs, uint64_t ps) {
     return vs == 0x192d3813b5783765ULL && ps == 0xc7f64b7edffa560eULL;
   }
+  static constexpr bool distortion(uint64_t vs, uint64_t ps) {
+    return vs == 0x3bf9d286de828385ULL && ps == 0xc50a636d6a7246eaULL;
+  }
   static constexpr bool litStrip(uint64_t vs, uint64_t ps) {
     return vs == 0x683d2523aedf6e8eULL && ps == 0xc7f64b7edffa560eULL;
   }
   static constexpr bool litFlags(uint32_t flags) {
     return (flags & 0x1fe6u) == 0x1ee2u;
+  }
+  // mulz(UNORM8, scale) agrees with plain multiplication for +0 and
+  // positive normal scales, including HDR values. Reject -0 as well.
+  static constexpr bool stripColor(const uint32_t* registers, bool distortion) {
+    if (!registers) return false;
+    const auto* scale = registers + (distortion ? 200 : 201) * 4;
+    for (unsigned i = 0; i != 4; ++i)
+      if (scale[i] && (scale[i] < 0x00800000u || scale[i] >= 0x7f800000u)) return false;
+    return true;
   }
   static constexpr bool stripScroll(uint32_t flags, const uint32_t* registers) {
     if (!(flags & 4)) return true;
@@ -146,7 +164,13 @@ struct MaterialPixel {
     return !alpha && samples == 1 && !coverage;
   }
   static constexpr unsigned firstNormal = 8, firstJoint = 11, cityDetail = 15;
-  static constexpr unsigned cutoutDetail = 22, unormCount = 23;
+  static constexpr unsigned cutoutDetail = 22, stripSpec = 23, unormCount = 24;
+  static constexpr bool specularPair(uint64_t vs, uint64_t ps) {
+    return vs == 0x17e9f45522919327ULL && ps == 0x483048e829ed8aedULL;
+  }
+  static constexpr bool specularFlags(uint32_t flags) {
+    return (flags & 0x603u) == 1u; // shadow, no clip, doubled base times detail
+  }
   static constexpr bool dualDetail(unsigned program) { return program == 1 || program == cutoutDetail; }
   static constexpr unsigned sharedDetail(uint64_t ps, bool material, bool sample) {
     const auto first = sample ? 16u : 19u;
@@ -209,6 +233,13 @@ struct MaterialPixel {
   static constexpr bool exposurePair(uint64_t vs, uint64_t ps, uint32_t test,
                                      uint32_t samples, uint32_t coverage) {
     return vs == post && ps == tone && !test && samples == 1 && !coverage;
+  }
+
+  // The bloom scale is the second word of PS c15. Only a finite
+  // normal multiplier can use an FTZ product with a +0 addend.
+  static constexpr bool bloomProduct(uint32_t scale, uint32_t swap) {
+    const uint32_t magnitude = scale & 0x7fffffffu;
+    return !swap && magnitude >= 0x00800000u && magnitude < 0x7f800000u;
   }
 
   // In these two TU3 pixel programs a slot 14 sample with equal

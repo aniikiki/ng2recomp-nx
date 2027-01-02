@@ -1,5 +1,7 @@
 #pragma once
 
+#include "asset_pages.h"
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -111,6 +113,60 @@ inline TextureBinding BindTexture(const uint8_t* descriptor, const uint8_t* text
   }, minMip};
   return result;
 }
+
+// The material loop has the device, stage and resource in local registers.
+// The device is in ordinary virtual memory, the textures may be physical.
+// Translate each resource field with the same view bias as the D3D hook.
+// A retirement or unbind must see the original registers and memory.
+struct StageTexture {
+  uint8_t* device;
+  uint8_t* descriptor;
+  uint8_t* object;
+  uint8_t* stampDst;
+  uint32_t previous, stamp, texture;
+  uint64_t mask;
+  TextureBinding binding;
+
+  static uint32_t word(const uint8_t* p) {
+    uint32_t x;
+    std::memcpy(&x, p, sizeof(x));
+    return __builtin_bswap32(x);
+  }
+  template<class Memory>
+  bool prepare(const Memory& memory, uint32_t dev, uint32_t slot, uint32_t tex, uint64_t dirty) {
+    if (slot >= 26 || !tex || tex > 0xffcfffccu || dev > 0x9fffc000u) return false;
+    device = memory.virtualBase + dev;
+    object = device + 12536 + slot * 4;
+    previous = word(object);
+    if (previous > 0xffcffff4u) return false;
+    stamp = previous ? word(device + 10908) : 0;
+    if (previous && !stamp && (word(device + 10912) & word(memory.Virtual(previous)))) return false;
+    if (stamp) stampDst = memory.Virtual(previous + 8);
+    descriptor = device + 0x480 + slot * 24;
+    binding = BindTexture(descriptor, memory.Virtual(tex + 28), device[11942 + slot], device[11968 + slot]);
+    texture = __builtin_bswap32(tex);
+    std::memcpy(&mask, device + 24, sizeof(mask));
+    mask |= __builtin_bswap64(dirty);
+    return true;
+  }
+  template<class Notify>
+  void publish(uint8_t* base, Notify notify) const {
+    std::memcpy(descriptor, binding.data, sizeof(binding.data));
+    notify(binding.data[1]);
+    std::memcpy(device + 24, &mask, sizeof(mask));
+    std::memcpy(object, &texture, sizeof(texture));
+    if (stamp) {
+      const uint32_t value = __builtin_bswap32(stamp);
+      std::memcpy(stampDst, &value, sizeof(value));
+      AssetPages::guestWrite(base, previous + 8, sizeof(value));
+    }
+  }
+  bool matches(uint32_t result) const {
+    return result == binding.minMip && !std::memcmp(descriptor, binding.data, sizeof(binding.data)) &&
+        !std::memcmp(device + 24, &mask, sizeof(mask)) && !std::memcmp(object, &texture, sizeof(texture)) &&
+        (!stamp || word(stampDst) == stamp);
+  }
+};
 
 // The ordinary TU3 immediate submission. Retain the exact command bytes and
 // cursor for the application's resource and ring accounting. Special mode

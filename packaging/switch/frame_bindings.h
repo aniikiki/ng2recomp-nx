@@ -8,8 +8,24 @@
 #include <memory>
 #include <type_traits>
 #include <vector>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 namespace ng2::nx {
+
+// A zero bit proves that no resolve has targeted this page since the
+// maps were cleared. Aliases, erased targets and failed allocations can
+// only add lookups. Never infer that a marked address is still current.
+class ResolvePages {
+  std::array<uint64_t, 2048> pages_{};  // 512 MiB in 4 KiB pages
+  static constexpr uint32_t word(uint32_t address) { return (address >> 18) & 2047u; }
+  static constexpr uint64_t bit(uint32_t address) { return uint64_t{1} << ((address >> 12) & 63u); }
+ public:
+  void record(uint32_t address) { pages_[word(address)] |= bit(address); }
+  bool possible(uint32_t address) const { return (pages_[word(address)] & bit(address)) != 0; }
+  void clear() { pages_.fill(0); }
+};
 
 // The surface map owns these slots. Its node addresses survive rehash,
 // and a resolve may exchange the image inside a slot. Never cache the
@@ -208,9 +224,28 @@ struct SharedUpload {
   static bool same(const void* a, const void* b, bool nativeInputs = false) {
     const auto* x = static_cast<const uint8_t*>(a);
     const auto* y = static_cast<const uint8_t*>(b);
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    // Most changes are in the eight boolean words. Test them before
+    // reading the remaining state or the optional raw fetches.
+    const auto diff = [&](unsigned off) { return veorq_u8(vld1q_u8(x + off), vld1q_u8(y + off)); };
+    const auto any = [](uint8x16_t v) { return vmaxvq_u32(vreinterpretq_u32_u8(v)) != 0; };
+    if (any(vorrq_u8(diff(640), diff(656)))) return false;
+
+    // Join the two eight-byte ends without reading the gaps. The last
+    // raw load overlaps by eight bytes to stop exactly at byte 1464.
+    const auto half = [&](unsigned off) { return veor_u8(vld1_u8(x + off), vld1_u8(y + off)); };
+    const auto state = vorrq_u8(diff(672), vcombine_u8(half(688), half(1720)));
+    auto bits = vorrq_u8(state, vorrq_u8(diff(1728), diff(1744)));
+    if (!nativeInputs) {
+      const auto fetch = vorrq_u8(vorrq_u8(diff(1408), diff(1424)), vorrq_u8(diff(1440), diff(1448)));
+      bits = vorrq_u8(bits, fetch);
+    }
+    return !any(bits);
+#else
     return !std::memcmp(x + 40 * 16, y + 40 * 16, 56) &&
            (nativeInputs || !std::memcmp(x + 88 * 16, y + 88 * 16, 56)) &&
            !std::memcmp(x + 1720, y + 1720, 40);
+#endif
   }
   static void copy(uint8_t* dst, const void* data) {
     const auto* src = static_cast<const uint8_t*>(data);

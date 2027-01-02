@@ -1,4 +1,5 @@
 #include "frame_checks.h"
+#include "resolve_read.h"
 #include <cassert>
 #include <thread>
 #include <memory>
@@ -17,12 +18,13 @@ struct State {std::mutex mutex;uint8_t*base;size_t size;};
 static State s;
 static State& S(){return s;}
 static View view;
-static Chunk chunk;
+static Chunk chunk, extra;
 static unsigned pagePermissions[16]{};
 const View* ViewFor(State&,uintptr_t address){
  return address>=(uintptr_t)view.base&&address-(uintptr_t)view.base<view.length?&view:nullptr;
 }
 Chunk* ChunkAt(State&,size_t offset){
+ if (offset>=extra.offset && offset-extra.offset<extra.length) return &extra;
  return offset>=chunk.offset&&offset-chunk.offset<chunk.length?&chunk:nullptr;
 }
 unsigned AccessOf(State&,size_t n) {assert(!(n%4096));return pagePermissions[n/4096];}
@@ -32,6 +34,64 @@ void checkPages() {
  view={buf+4096,8192,6*4096};chunk={4096,5*4096,original};
  s.base=buf;s.size=65536;
  for(unsigned i=0;i<65536;i++)original[i]=i*27+i/4096;
+ const uint8_t* alias=nullptr;
+ {
+   // Sparse, unaligned spans. Page 4 is a hole, page 5 starts a
+   // different backing. Adjacent window addresses need not be adjacent
+   // in the shadows.
+   extra = {24576, 8192, original+45056};
+   const uint32_t spans[] = {2, 9, 86, 3, 4095, 2, 8192, 3, 16385, 100, 20480, 4096};
+   const uint8_t* aliases[6]{};
+   auto* src = buf+4096;
+   for (unsigned flags = 0; flags < 64; ++flags) {
+     for(unsigned i=0;i<6;++i) pagePermissions[i+1]=(flags>>i)&1?REX_GM_READ:REX_GM_WRITE;
+     const bool ok = RexGmReadOnlyBatch(src, 24576, spans, 6, aliases);
+     assert(ok == ((flags & 55) == 55));
+     if (ok) for(unsigned i=0;i<6;++i) {
+       assert(RexGmReadOnlyAlias(src+spans[2*i], spans[2*i+1], &alias) && alias);
+       assert(aliases[i]==alias);
+     }
+   }
+   const uint32_t split[] = {16383, 2}, backwards[] = {41, 5, 44, 3}, zero[] = {0, 0};
+   assert(!RexGmReadOnlyBatch(src,24576,split,1,aliases));
+   assert(!RexGmReadOnlyBatch(src,24576,backwards,2,aliases));
+   assert(!RexGmReadOnlyBatch(src,24576,zero,1,aliases));
+   assert(!RexGmReadOnlyBatch(src,24575,spans,6,aliases));
+   assert(!RexGmReadOnlyBatch(src,24577,spans,6,aliases));
+   assert(!RexGmReadOnlyBatch(src,24576,spans,0,aliases));
+   assert(!RexGmReadOnlyBatch(src,24576,spans,129,aliases));
+   assert(!RexGmReadOnlyBatch(src,24576,nullptr,1,aliases));
+   assert(!RexGmReadOnlyBatch(src,24576,spans,1,nullptr));
+   assert(!RexGmReadOnlyBatch(nullptr,24576,spans,1,aliases));
+   extra.shadow=nullptr;
+   assert(!RexGmReadOnlyBatch(src,24576,spans,6,aliases));
+   extra={};
+   assert(!RexGmReadOnlyBatch(src,24576,spans,6,aliases));
+ }
+
+ for(unsigned allowed=0;allowed<16;allowed++){
+   for(unsigned i=0;i<4;i++)pagePermissions[i+1]=(allowed>>i)&1 ? REX_GM_READ : REX_GM_WRITE;
+   for(unsigned off=0;off<16384;off+=13){
+     for(unsigned n:{1u,256u,4096u,16384u-off}){
+       if(off+n>16384)continue;
+       bool readable=true;
+       for(unsigned page=off/4096;page<=(off+n-1)/4096;page++)
+         readable&=pagePermissions[page+1]==REX_GM_READ;
+       assert(RexGmReadOnlyAlias(buf+4096+off,n,&alias));
+       assert(alias==(readable?original+4096+off:nullptr));
+     }
+   }
+ }
+ pagePermissions[5]=REX_GM_READ;
+ assert(!RexGmReadOnlyAlias(buf+4096+16383,2,&alias)&&!alias);
+ assert(!RexGmReadOnlyAlias(buf+4096+6*4096-1,2,&alias)&&!alias);
+ assert(!RexGmReadOnlyAlias(buf+65535,2,&alias)&&!alias);
+ assert(!RexGmReadOnlyAlias(buf,1,&alias)&&!alias);
+ pagePermissions[2]=REX_GM_NONE;
+ assert(RexGmReadOnlyAlias(buf+4096+4095,2,&alias)&&!alias);
+ assert(RexGmReadOnlyAlias(buf+4096,0,&alias)&&!alias);
+ assert(RexGmReadOnlyAlias(buf+4096,256*1024+1,&alias)&&!alias);
+ assert(!RexGmReadOnlyAlias(buf+4096,1,nullptr));
  for(unsigned i=0;i<16;i++)pagePermissions[i]=i%2?REX_GM_READ:REX_GM_WRITE;
  assert(RexGmTryCopyPages(tmp,buf+4096,16384));
  assert(!memcmp(tmp,original+4096,16384));
@@ -45,6 +105,7 @@ void checkPages() {
  std::thread worker([&]{assert(!RexGmTryCopyPages(tmp,buf+4096,16384));});
  worker.join();guard.unlock();
  chunk.shadow=nullptr;
+ assert(!RexGmReadOnlyAlias(buf+4096,1,&alias)&&!alias);
  assert(!RexGmTryCopyPages(tmp,buf+4096,16384));
  puts("PASS shadow boundaries, access, backing and locked mapping");
 }
@@ -53,6 +114,32 @@ void checkPages() {
 
 using Checks = ng2::nx::FrameChecks;
 using T = Checks::Texture;
+
+static void sampleWindows() {
+  ng2::nx::ResolveCounter stats;
+  constexpr auto bytes = ng2::nx::ResolveTail::bytes + ng2::nx::ResolveTail::edge;
+  for (unsigned i = 0; i < 65535; ++i) stats.add(bytes, true);
+  auto full = stats.take();
+  assert(full.count == 65535 && full.batches == 65535 && full.bytes == 65535 * bytes);
+  std::atomic<bool> finished{};
+  std::thread writer([&] {
+    for (unsigned i = 0; i < 60000; ++i)
+      stats.add(i % 3 ? bytes : 4096, i % 3 != 0);
+    finished.store(true, std::memory_order_release);
+  });
+  unsigned total = 0, batches = 0;
+  auto sample = [&] {
+    const auto v = stats.take();
+    assert(v.batches <= v.count);
+    assert(v.bytes == v.batches * bytes + (v.count - v.batches) * 4096);
+    total += v.count;
+    batches += v.batches;
+  };
+  while (!finished.load(std::memory_order_acquire)) sample();
+  writer.join();
+  sample();
+  assert(total == 60000 && batches == 40000);
+}
 
 static void queue() {
   ng2::nx::CheckQueue<unsigned,32> q;
@@ -109,6 +196,41 @@ static void parts() {
   assert(t.matches(read) && calls==1);
 }
 
+static void texturePlans() {
+  auto data=std::make_unique<Checks>();
+  auto& q=*data;
+  Checks::Producer p;
+  const auto a=sample(1);
+  assert(!Checks::texturePlanned(p,a.base));
+  T b=a;
+  // Two different pages with the same six-bit bucket, plus an
+  // unrelated page. Exercise collisions and reuse of a phase slot.
+  auto bucket=[](uint32_t base){return ((base>>12)*2654435769u)>>26;};
+  do b.base+=4096; while(bucket(a.base)!=bucket(b.base));
+  ++b.key;
+  auto missed=a.base+4096;
+  for(unsigned pass=1;pass<=2*Checks::interval+1;++pass) {
+    q.start(p,false);
+    q.beginReplay(p.pass,pass,false);
+    if(pass==1) {
+      q.remember(a,pass,7);
+      q.remember(b,pass,7);
+    }
+    assert(!Checks::texturePlanned(p,missed));
+    if(pass==Checks::interval+1) {
+      assert(Checks::texturePlanned(p,a.base));
+      assert(!q.bind(p,a.base,5,[]{return 1;},[]{}));
+      assert(q.bind(p,a.base,7,[]{return 1;},[]{}));
+      assert(Checks::texturePlanned(p,b.base));
+      assert(q.bind(p,b.base,7,[]{return 1;},[]{}));
+      assert(!q.bind(p,a.base,7,[]{return 1;},[]{}));
+    } else {
+      assert(!Checks::texturePlanned(p,a.base) && !Checks::texturePlanned(p,b.base));
+    }
+    q.endReplay();
+  }
+}
+
 static void indexReuse() {
   auto data=std::make_unique<Checks>();
   auto& q=*data;
@@ -131,7 +253,9 @@ static void indexReuse() {
       unsigned jobs=0;
       for(unsigned i=0;i<256;++i) {
         assert(!bind(sampleAt(first+i+256)));
-        jobs+=bind(sampleAt(first+i));
+        const auto candidate=sampleAt(first+i);
+        assert(Checks::texturePlanned(p,candidate.base));
+        jobs+=bind(candidate);
       }
       assert(jobs>200);
       while(q.help([](const auto&,auto valid){return valid();})) {}
@@ -351,6 +475,16 @@ int main(){
   assert(sizeof(Checks)<512*1024);
   auto t=sample(1);
   assert(t.eligible());
+  auto small = t;
+  small.bytes = 8192;
+  small.mip = small.mipBytes = 0;
+  assert(small.textureRange(8192) && !small.textureRange() && !small.eligible());
+  small.base += 4;
+  assert(!small.textureRange(8192));
+  small.base -= 4;
+  small.mip = 0x1ffff000;
+  small.mipBytes = 24576;
+  assert(!small.textureRange(8192));
   for (auto bytes : {262144u, 524288u}) {
     auto big = t;
     big.bytes = bytes;
@@ -373,8 +507,10 @@ int main(){
   t=sample(1);t.mip+=1;assert(!t.eligible());
   t=sample(1);t.hash=0;assert(!t.eligible());
   mock::checkPages();
+  sampleWindows();
   queue();
   parts();
+  texturePlans();
   indexReuse();
   missedTextures();
   pressure();

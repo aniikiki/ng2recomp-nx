@@ -1,4 +1,4 @@
-"""Reuse the same query sphere across TU3's two outer light-area walks."""
+"""Reuse the query sphere in TU3's light-area walks, including their children."""
 from hashlib import sha256
 import re
 
@@ -18,7 +18,20 @@ def helpers(body):
     # dispatcher, which can overwrite volatile registers and the query.
     decl = body[:body.index('// mflr r12')]
     suffix = body[body.index('// cmpwi cr6,r3,0'):]
+    # The child loop reloads its list, index and count around every call.
+    # Only r26 and r25, the saved sphere words, survive callbacks. Start a
+    # fresh query and light register bank at each level of the guest tree.
+    suffix = replace_once(suffix, 'sub_82327210(ctx, base);', '''if ((ctx.r1.u32 & 15) ||
+            ctx.r1.u32 < 0x10600 || ctx.r1.u32 > 0x9fffffc0u) {
+        sub_82327210(ctx, base);
+    } else {
+        const uint64x2_t childWords = {r26.u64, r25.u64};
+        const auto childSphere = vreinterpretq_f32_u32(vrev64q_u32(vreinterpretq_u32_u64(childWords)));
+        query_light_area(ctx, base, childSphere);
+    }''')
     return '''
+static inline __attribute__((always_inline)) bool query_light_area(
+    PPCContext& ctx, uint8_t* base, float32x4_t sphere);
 static __attribute__((noinline)) void visit_light_area(
     PPCContext& ctx, uint8_t* base, PPCRegister scene, PPCRegister output, bool generic) {
 ''' + decl + '''
@@ -214,6 +227,27 @@ def light_items(text, code):
 
     def route(call):
         addr = call[1]
+        if addr == '82328D98':
+            # The recursive area walk may never enter the standalone
+            # sphere test. Sample its real inputs at the fused call site.
+            # Use the checked standalone path as the reference, including
+            # its comparison with the original PPC code. Type 5 can call
+            # guest code, so it must execute exactly once.
+            return '''{
+#ifdef NG2_NX_SMOKE
+        static thread_local uint64_t samples;
+        if (ng2::nx::CompareNative() && !(bank.r1.u32 & 15) &&
+            REX_LOAD_U32(bank.r3.u32) != 5 && (++samples <= 128 || !(samples % 128))) {
+            bank.save(ctx);
+            VerifyRenderMath<112, 0, 0>(ctx, base, sub_82328D98,
+                [&bank](PPCContext& state, uint8_t* memory) {
+                    light_82328D98(state, bank, memory);
+                    bank.save(state);
+                }, "light-sphere-fused");
+        } else
+#endif
+        light_82328D98(ctx, bank, base);
+    }'''
         if addr in items:
             return f'light_{addr}(ctx, bank, base);'
         return f'bank.save(ctx); {call[0]} bank.load(ctx);'

@@ -187,7 +187,63 @@ static void TestLateInvalidation() {
   std::puts("OK: late baseline invalidation, forced partial page and complete fallback");
 }
 
+static void TestPaletteWindow() {
+  constexpr uint32_t page = 4096, ring = 384 << 10, palette = 256 * 48;
+  constexpr uint32_t start = (256 << 10) - 128;
+  ng2::video::SwitchShadow shadow;
+  ng2::nx::LateBaseline history;
+  std::vector<uint8_t> src(ring), gpu(ring, 77);
+  std::vector<uint64_t> stamps((start + ring + page - 1) / page);
+  uint64_t serial = 0;
+  auto stamp = [&](uint32_t at, uint32_t bytes) {
+    ++serial;
+    for (uint32_t i = at / page; i <= (at + bytes - 1) / page; ++i) stamps[i] = serial;
+  };
+  auto read = [&](bool limited) {
+    const auto length = limited ? palette : ring;
+    const auto last = history.previous(limited);
+    if (!last) {
+      shadow.Write(start, src.data(), length);
+      std::memcpy(gpu.data(), src.data(), length);
+      stamp(start, length);
+    } else {
+      auto delta = shadow.Update(start, src.data(), length, [](uint8_t* p, uint32_t) { return p; },
+                                 [&](uint32_t p) { return stamps[p / page] <= last; });
+      for (unsigned i = 0; i < delta.count; ++i) {
+        const auto span = delta.spans[i];
+        assert(span.address >= start && span.address + span.size <= start + length);
+        shadow.CopyChanged(span, gpu.data() + (span.address - start));
+        stamp(span.address, span.size);
+      }
+    }
+    history.record(limited, serial);
+    assert(!std::memcmp(src.data(), gpu.data(), length));
+  };
+  read(true);
+  assert(!history.previous(false) && gpu[palette] == 77);
+  read(false);
+  std::mt19937 rng(1902);
+  for (unsigned i = 0; i < 512; ++i) {
+    // Alias writes with an already matching shadow on both sides of the
+    // boundary, including the page shared by joint 255 and the suffix.
+    const auto offset = i % 2 ? palette : palette + rng() % (ring - palette);
+    gpu[offset] ^= 1;
+    stamp(start + offset, 1);
+    src[palette - 1] ^= 127;
+    src[rng() % palette] ^= 15;
+    src[rng() % ring] ^= 3;
+    read(true);
+    read(true);
+    if (i % 7 == 0) read(false);
+  }
+  read(false);
+  history.record(false, 0);
+  assert(!history.previous(true) && !history.previous(false));
+  std::puts("OK: alternating byte-indexed palettes and full rings with overlapping writes");
+}
+
 int main() {
+  TestPaletteWindow();
   TestLateInvalidation();
   TestLateUploads();
   TestLateChanges();

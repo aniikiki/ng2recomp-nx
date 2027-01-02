@@ -85,12 +85,12 @@ class FrameChecks {
     uint32_t size() const { return bytes + mipBytes; }
     // A page check reads only the cards. The scratch buffer limit applies
     // exclusively to work sent to the copy-and-hash helper.
-    bool textureRange() const {
+    bool textureRange(uint32_t minimum = 16384) const {
       return !stream && hash && base && bytes && !(base % 4096) && !(bytes % 4096) &&
              uint64_t(base) + bytes <= (512u << 20) &&
              (!mipBytes || (mip && !(mip % 4096) && !(mipBytes % 4096) &&
                             uint64_t(mip) + mipBytes <= (512u << 20))) &&
-             size() >= 16384;
+             size() >= minimum;
     }
     bool eligible() const {
       if (stream) return (hash & 1) && !mip && !mipBytes && streamRange(base, bytes);
@@ -120,7 +120,7 @@ class FrameChecks {
     uint64_t pass{};
     uint32_t boundary{}, pulses{}, pending{};
     uint32_t streamBytes{};
-    uint64_t streams{}, lastBinding{};
+    uint64_t streams{}, lastBinding{}, textures{};
   };
   ReplayPressure pressure;
  private:
@@ -157,7 +157,7 @@ class FrameChecks {
   }
   // Only the renderer issuing bindings accesses these tables.
   Recent<Hint> plans_[interval]{};
-  uint64_t planned_[interval]{};
+  uint64_t planned_[interval]{}, texturePlans_[interval]{};
   uint64_t next_{};
   alignas(64) std::atomic<uint64_t> running_{};
   // Only the replayer reads or writes this state.
@@ -174,13 +174,23 @@ class FrameChecks {
     Hint hint;
     while (hints_.pop(hint)) {
       if (hint.pass >= p.pass && hint.pass - p.pass < interval) {
-        plans_[hint.pass % interval].insert(hint.tex.base, hint);
-        if (hint.tex.stream)
-          planned_[hint.pass % interval] |= uint64_t{1} << bucket(hint.tex.base);
+        const auto i = hint.pass % interval;
+        plans_[i].insert(hint.tex.base, hint);
+        auto& mask = hint.tex.stream ? planned_[i] : texturePlans_[i];
+        mask |= uint64_t{1} << bucket(hint.tex.base);
       }
     }
-    if (allowStreams) p.streams = planned_[p.pass % interval];
-    planned_[p.pass % interval] = 0;
+    const auto i = p.pass % interval;
+    if (allowStreams) p.streams = planned_[i];
+    p.textures = texturePlans_[i];
+    planned_[i] = texturePlans_[i] = 0;
+  }
+  // This producer owns the whole plan until its next start(). It can
+  // reject unrelated bindings before touching the hint table or reading
+  // the load generation. Never clear a bit on a hit. Other textures may
+  // share the bucket and still need the full check below.
+  static bool texturePlanned(const Producer& p, uint32_t base) {
+    return p.textures & (uint64_t{1} << bucket(base));
   }
   // Only request a check when a real D3D binding refers to that address.
   template<class Generation, class Signal>
@@ -281,9 +291,13 @@ class FrameChecks {
 };
 
 extern FrameChecks frameChecks;
-extern thread_local FrameChecks::Producer checkIssuer;
+extern constinit thread_local FrameChecks::Producer checkIssuer;
 void NotifyChecks();
 bool HelpCheck();
-void BindCheck(uint32_t word);
+void QueueTextureCheck(FrameChecks::Producer& issuer, uint32_t base);
+inline void BindCheck(uint32_t word) {
+  const auto base = __builtin_bswap32(word) & ~4095u;
+  if (FrameChecks::texturePlanned(checkIssuer, base)) QueueTextureCheck(checkIssuer, base);
+}
 void BindStream(uint32_t address, uint32_t bytes);
 }  // namespace ng2::nx

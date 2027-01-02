@@ -185,8 +185,24 @@ function showFrame(r) {
     if(r[k+"_us"]!=null)line(extra,label,r[k+"_us"]*1000);
   const wait=box(root,"等待与交接明细");
   note(wait,"以下区间可能与其他工作重叠，不能累加到帧时间。");
-  parts(wait,r,"",{handoff_wait:"逻辑交接等待",vblank_wait:"垂直同步等待",frame_wait:"渲染帧等待",guest_fence:"游戏侧栅栏",resume_delay:"生成线程恢复",replay_span:"回放跨度",empty:"回放缺命令等待",replay_tail:"回放尾段",tail:"回读等待",tail_submit:"其中等待提交",tail_fence:"其中等待 GPU 栅栏"});
+  parts(wait,r,"",{handoff_wait:"逻辑交接等待",vblank_wait:"垂直同步等待",frame_wait:"渲染帧等待",guest_fence:"游戏侧栅栏",resume_delay:"生成线程恢复",tail:"回读等待",tail_submit:"其中等待提交",tail_fence:"其中等待 GPU 栅栏"});
   for(const [k,label] of Object.entries({wait:"工作线程等待",submit_wait:"其中等待提交",fence:"其中等待栅栏"}))if(r[k+"_us"]!=null)line(wait,label,r[k+"_us"]*1000);
+  if(r.replay_span_ns>0){
+    group(wait,"从首批命令到换帧请求被处理");
+    line(wait,"回放总耗时",r.replay_span_ns);
+    line(wait,"其中等命令及唤醒",r.empty_ns);
+    line(wait,"其中处理命令的 CPU 用时",r.replay_cpu_ns);
+    line(wait,"其中其余经过时间",r.replay_non_cpu_ns);
+    if(r.replay_cpu_ns==null)note(wait,"本帧缺少与回放区间对齐的线程计时，无法拆分命令处理时间。");
+    else {
+      note(wait,"其余时间可包含阻塞、调度和计时误差。采样窗口已计入总耗时。");
+      line(wait,"线程计时的采样窗口合计",r.replay_probe_ns);
+    }
+    group(wait,"回放中最后一段连续处理");
+    line(wait,"尾段耗时（已计入回放）",r.replay_tail_ns);
+    line(wait,"其中 CPU 用时",r.replay_tail_cpu_ns);
+    line(wait,"其中其余经过时间",r.replay_tail_non_cpu_ns);
+  }
 }
 const n=data.length;
 let peak=0,late=0,current=0,columns=[];

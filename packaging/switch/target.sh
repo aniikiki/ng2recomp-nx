@@ -14,6 +14,15 @@ fi
 if ! grep -qF 'RexSwitchPerfReadQueue(' "$root/ref/Lazarus/sdk/src/ui/switch_perf.cpp"; then
     git -C "$root/ref/Lazarus" apply "$PWD/packaging/switch/present_times.patch"
 fi
+if ! grep -qF 'bool RexGmReadOnlyAlias(' "$root/ref/Lazarus/sdk/src/core/guest_memory_switch.cpp"; then
+    git -C "$root/ref/Lazarus" apply "$PWD/packaging/switch/resolve_alias.patch"
+fi
+if ! grep -qF 'bool RexGmReadOnlyBatch(' "$root/ref/Lazarus/sdk/src/core/guest_memory_switch.cpp"; then
+    git -C "$root/ref/Lazarus" apply "$PWD/packaging/switch/resolve_spans.patch"
+fi
+if ! grep -qF 'ng2::nx::ImageHeap::allocate(' "$root/ref/Lazarus/app/thirdparty/plume/plume_deko3d.cpp"; then
+    git -C "$root/ref/Lazarus" apply "$PWD/packaging/switch/image_heap.patch"
+fi
 unset NG2_NX_PENDING_VERSION
 if (($# == 0)); then set -- ng2-startup; fi
 for target in "$@"; do
@@ -32,6 +41,17 @@ for target in "$@"; do
         break
     fi
 done
+if [[ -n ${NG2_NX_PENDING_VERSION:-} ]]; then
+    # The assembler does not report .incbin inputs to Ninja. Refresh both
+    # the assembly and the C++ size table after incremental shader builds.
+    cache="$root/shaders/ng2_cache"
+    for input in packaging/switch/{cache,shaders}.py "$root/shaders/hlsl/entries.txt" "$root"/shaders/nx/*.blob; do
+        if [[ ! -s "$cache.S" || ! -s "$cache.cpp" || "$input" -nt "$cache.S" || "$input" -nt "$cache.cpp" ]]; then
+            python3 -B packaging/switch/cache.py
+            break
+        fi
+    done
+fi
 cmake -S packaging/switch -B "$root/switch" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_TOOLCHAIN_FILE="$root/ref/Lazarus/tools/switch/cmake/switch-devkitA64.cmake" \
     -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG"

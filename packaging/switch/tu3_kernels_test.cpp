@@ -364,6 +364,19 @@ static void CheckLeft(const VisibilityScratch& scratch, const uint8_t* data) {
 
 static void CheckScratch() {
   uint8_t sphere[16]{}, matrix[64]{}, view[56]{};
+  static_assert(VisibilityScratch::scalarInput(0x80000000));
+  static_assert(VisibilityScratch::scalarInput(0x00800000));
+  static_assert(!VisibilityScratch::scalarInput(0x80000001));
+  static_assert(!VisibilityScratch::scalarInput(0x007fffff));
+  static_assert(!VisibilityScratch::scalarInput(0x7f800000));
+  static_assert(!VisibilityScratch::scalarInput(0xffc00001));
+  uint8_t camera[16]{};
+  assert(VisibilityScratch::regularInputs(sphere, matrix, nullptr, camera));
+  for (int byte = 3; byte < 16; byte += 4) {
+    camera[byte] = 1;
+    assert(!VisibilityScratch::regularInputs(sphere, matrix, nullptr, camera));
+    camera[byte] = 0;
+  }
   for (unsigned i = 0; i < 34; ++i) {
     auto* p = i < 4 ? sphere + i*4 : i < 20 ? matrix + (i-4)*4 : view + (i-20)*4;
     // Every leading halfword, including both signs and the exponent

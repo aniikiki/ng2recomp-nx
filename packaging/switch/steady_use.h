@@ -77,6 +77,13 @@ struct VertexPack {
   struct Stream { uint32_t address, size; };
   static constexpr unsigned minBytes = 16u << 10, maxBytes = 1536u << 10;
   static constexpr unsigned batch = 256u << 10, budget = 24u << 20, capacity = 256;
+  // Only append to an existing copy list when the worker had caught up
+  // before Swap. Wall time since the first command includes producer
+  // stalls and is not a measure of how much replay remains.
+  static constexpr unsigned liveBatch = 32u << 10, liveBudget = 8u << 20;
+  static constexpr bool spare(bool idleBeforeSwap, bool open, unsigned mode) {
+    return idleBeforeSwap && open && mode == 1;
+  }
   static constexpr unsigned minimum = 16;
   Stream prefix[minimum]{};
   uint32_t last = 0, base = 0, count = 0;

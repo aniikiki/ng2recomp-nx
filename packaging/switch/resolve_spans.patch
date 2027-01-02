@@ -1,0 +1,46 @@
+diff --git a/sdk/src/core/guest_memory_switch.cpp b/sdk/src/core/guest_memory_switch.cpp
+--- a/sdk/src/core/guest_memory_switch.cpp
++++ b/sdk/src/core/guest_memory_switch.cpp
+@@ -921,1 +921,42 @@
++/* Resolve a short list of non-overlapping read-only spans. The caller
++ * discards all results on failure and never saves them across resolves.
++ * Only mapping lookups run with the lock held, never hashing or copies. */
++bool RexGmReadOnlyBatch(const uint8_t* src, size_t bytes, const uint32_t* ranges,
++                        size_t count, const uint8_t** aliases) {
++    if (!src || !bytes || !ranges || !count || count > 128 || !aliases) return false;
++    State& s = S();
++    std::lock_guard<std::mutex> lock(s.mutex);
++    if (!s.base) return false;
++    const auto address = reinterpret_cast<uintptr_t>(src);
++    const auto window = reinterpret_cast<uintptr_t>(s.base);
++    if (address < window || bytes > s.size || address - window > s.size - bytes) return false;
++    const View* view = ViewFor(s, address);
++    if (!view) return false;
++    const size_t delta = address - reinterpret_cast<uintptr_t>(view->base);
++    if (bytes > view->length - delta) return false;
++    Chunk* chunk = nullptr;
++    size_t end = 0, checked = 0;
++    for (size_t i = 0; i < count; ++i) {
++        const size_t off = ranges[2*i], len = ranges[2*i+1];
++        if (!len || len > 256 * 1024 || off < end || off > bytes || len > bytes - off) return false;
++        end = off + len;
++        const size_t position = address - window + off;
++        const size_t first = position & ~(size_t(kPageSize) - 1);
++        if (first > checked) checked = first;
++        while (checked < position + len) {
++            if (AccessOf(s, checked) != REX_GM_READ) return false;
++            checked += kPageSize;
++        }
++        const size_t backing = view->offset + delta + off;
++        if (!chunk || backing - chunk->offset >= chunk->length) {
++            chunk = ChunkAt(s, backing);
++            if (!chunk || !chunk->shadow) return false;
++        }
++        const size_t within = backing - chunk->offset;
++        if (len > chunk->length - within) return false;
++        aliases[i] = static_cast<const uint8_t*>(chunk->shadow) + within;
++    }
++    return true;
++}
++
+ }  // extern "C"

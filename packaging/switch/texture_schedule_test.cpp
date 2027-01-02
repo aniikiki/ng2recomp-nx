@@ -1,4 +1,5 @@
 #include "texture_schedule.h"
+#include "image_heap.h"
 
 #include <cassert>
 #include <vector>
@@ -10,6 +11,82 @@ struct Fetch {
 };
 
 int main() {
+    {
+        namespace heap = ng2::nx::ImageHeap;
+        constexpr uint32_t mib = 1u << 20;
+        constexpr uint64_t enough = 880u * mib;
+        static_assert(heap::fits(enough, 128u * mib, heap::reserve));
+        static_assert(!heap::fits(enough - 1, 128u * mib, heap::reserve));
+        static_assert(!heap::fits(UINT64_MAX, 128u * mib, heap::reserve));
+        static_assert(!heap::fits(UINT32_MAX, UINT32_MAX, 1u));
+        auto check = [&](uint32_t size, bool first, bool render, uint64_t free,
+                         uint64_t lockedFree, uint32_t expected, unsigned attempts) {
+            unsigned calls = 0;
+            uint32_t bytes = size;
+            auto result = heap::allocate(bytes, first, render, free, [&](uint32_t n, uint32_t tail) {
+                ++calls;
+                assert(bytes == size);
+                if (tail) {
+                    assert(calls == 1 && n == 128u * mib && tail == heap::reserve);
+                    if (!heap::fits(lockedFree, n, tail)) return 0u;
+                } else {
+                    assert(n == size);
+                }
+                return n;
+            });
+            assert(result == expected && bytes == expected && calls == attempts);
+        };
+        check(heap::chunk, true, false, enough, enough, 2 * heap::chunk, 1);
+        check(heap::chunk, true, false, enough, enough - 1, heap::chunk, 2);
+        check(heap::chunk, true, false, enough - 1, enough, heap::chunk, 1);
+        check(heap::chunk, true, false, UINT64_MAX, UINT64_MAX, heap::chunk, 1);
+        check(heap::chunk, false, false, enough, enough, heap::chunk, 1);
+        check(heap::chunk, true, true, enough, enough, heap::chunk, 1);
+        for (auto n : {16u * mib, 32u * mib, 65u * mib, UINT32_MAX})
+            check(n, true, false, enough, enough, n, 1);
+        uint32_t bytes = heap::chunk;
+        auto failed = heap::allocate(bytes, true, false, enough, [](uint32_t, uint32_t) { return 0; });
+        assert(!failed && bytes == heap::chunk);
+    }
+  {
+    using Packs = ng2::nx::TexturePacks;
+    static_assert(Packs::fits(Packs::perSwap, Packs::bytes-Packs::perSwap, Packs::images-1));
+    static_assert(!Packs::fits(1, Packs::bytes, 0) && !Packs::fits(0, 0, 0));
+    static_assert(!Packs::fits(1, 0, Packs::images) && !Packs::fits(Packs::perSwap+1, 0, 0));
+    static_assert(Packs::live(3, 3, 40, 2) && Packs::live(2, 3, 4000, 2));
+    static_assert(!Packs::live(4, 3, 40, 2) && !Packs::live(2, 3, Packs::lifetime, 0));
+    static_assert(!Packs::live(3, 2, 40, 2) && !Packs::live(3, 3, 2, 40));
+    static_assert(!Packs::live(0, 0, 1, 0) && !Packs::live(2, 5, 3, 1));
+    ng2::nx::TexturePackProbe<Fetch> probe;
+    std::vector<unsigned> offered;
+    auto offer = [&](const auto& images, unsigned n) {
+      for (unsigned i = 0; i < n; ++i) offered.push_back(images[i].base_address);
+    };
+    auto image = [&](unsigned epoch, unsigned page, unsigned side = 512) {
+      probe.observe(epoch, Fetch{20, page, {side-1, side-1}}, true, offer);
+    };
+    for (unsigned i = 0; i < 4; ++i) image(3, 17+i*64);
+    image(5, 1000);  // New load discards the previous run.
+    assert(offered.empty());
+    for (unsigned i = 1; i < 4; ++i) image(5, 1000+i*64);
+    image(5, 3000);
+    assert((offered == std::vector<unsigned>{1000,1064,1128,1192}));
+    offered.clear();
+    for (unsigned i = 0; i < 66; ++i) image(5, 4000+i*8, 128);
+    for (unsigned i = 0; i < 5; ++i) image(5, 5000+i*256, 1024);
+    image(5, 8000);
+    assert(offered.empty());
+    for (unsigned i = 1; i < 5; ++i) image(5, 8000+i*96);
+    probe.observe(5, Fetch{}, false, offer);
+    assert(offered.size() == 5 && offered[4] == 8384);
+    offered.clear();
+    for (unsigned i = 0; i < 9; ++i) image(5, 9000+i*64);
+    probe.observe(5, Fetch{}, false, offer);
+    assert(offered.empty());
+    for (unsigned i = 0; i < 8; ++i) image(5, 10000+i*64);
+    probe.observe(5, Fetch{}, false, offer);
+    assert(offered.size() == 8);
+  }
   {
     ng2::nx::ChapterHud hud;
     for (unsigned i = 0; i < 4; ++i) assert(!hud.release(1, true, true, 0xffff));

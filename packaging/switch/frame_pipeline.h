@@ -5,6 +5,9 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <memory>
+#include <utility>
+#include <type_traits>
 #ifdef NG2_NX_SMOKE
 #include <cstdlib>
 #endif
@@ -76,7 +79,9 @@ enum class GpuPhase : uint8_t {
 };
 // Keep draw pairs independent of the pass timeline. A pair brackets
 // one actual draw and never represents all draws of that type.
-enum class SceneKind : uint8_t { Skin, Mesh, Blend, Count };
+// Keep the first three indices stable for existing perf.flag captures.
+// A shader can fetch its own vertices without a native stream or palette.
+enum class SceneKind : uint8_t { Skin, Mesh, Blend, Other, Count };
 struct GpuStages {
   struct Draw {
     uint32_t count = 0, pick = 0, begin = 0;
@@ -308,6 +313,18 @@ struct CopyOrder {
   }
 };
 
+// A deko3d Fragments (or Full) barrier with Image invalidation
+// finishes earlier color writes on this list, regardless of attachment.
+// Record only barriers actually kept. An omitted read cannot advance
+// the watermark for a later render target.
+struct ImageOrder {
+  uint64_t first = 1, epoch = 0;
+  void begin() { first = ++epoch; }
+  uint64_t write() const { return epoch; }
+  void invalidate() { ++epoch; }
+  bool covered(uint64_t ticket) const { return first <= ticket && ticket < epoch; }
+};
+
 constexpr bool compositeTarget(uint32_t width, uint32_t height) {
   return (width == 1280 && height == 720) || (width == 960 && height == 540);
 }
@@ -448,17 +465,119 @@ inline bool OverlapFrames() {
 constexpr bool OverlapFrames() { return true; }
 #endif
 
+// Copy only the pixels of a complete linear, byte-order-neutral R8 image.
+// The upload itself is the snapshot. Preserve padding in guest memory.
+struct LinearPlane {
+  static constexpr bool fits(unsigned width, unsigned height, unsigned pitch, uint64_t bytes) {
+    return width && height && pitch >= width && uint64_t(height - 1) * pitch + width <= bytes;
+  }
+  static void copy(uint8_t* dst, const uint8_t* src, unsigned width, unsigned height, unsigned pitch) {
+    if (width == pitch) {
+      std::memcpy(dst, src, uint64_t(width) * height);
+      return;
+    }
+    for (unsigned y = 0; y < height; ++y)
+      std::memcpy(dst + uint64_t(y) * width, src + uint64_t(y) * pitch, width);
+  }
+};
+
+// Single-level R8 uploads with an RRR1 view. Only the caller that
+// retires a fenced slot can put an image here. There is no guest key
+// or content reuse. Every hit still copies all rows to the image.
+template <typename Image>
+class IdlePlanes {
+ public:
+  static constexpr bool eligible(unsigned w, unsigned h, unsigned levels, unsigned swizzle) {
+    return levels == 1 && swizzle == 0xa00 && w && h && w <= 1024 && h <= 1024 && w*h <= (128u << 10);
+  }
+
+  void expire(uint64_t now) {
+    for (auto& slot : slots_)
+      if (slot.image && now - slot.frame > 90) slot.image.reset();
+  }
+
+  void retire(std::unique_ptr<Image> image, uint64_t now) {
+    for (auto& slot : slots_) {
+      if (slot.image) continue;
+      slot = {std::move(image), now};
+      return;
+    }
+  }
+
+  std::unique_ptr<Image> take(unsigned width, unsigned height) {
+    for (auto& slot : slots_)
+      if (slot.image && slot.image->width == width && slot.image->height == height)
+        return std::move(slot.image);
+    return {};
+  }
+
+ private:
+  struct Slot {
+    std::unique_ptr<Image> image;
+    uint64_t frame;
+  };
+  std::array<Slot, 3> slots_{};
+};
+
+// The worker stamps all writes in increasing order. A group can prove a
+// range clean, but a later write can belong to an unrelated page at either
+// end. Keep the exact per-page test for all potentially dirty ranges.
+class ShadowGroups {
+ public:
+  static constexpr uint32_t pages = (512u << 20) >> 12;
+
+  void note(uint32_t first, uint32_t last, uint64_t stamp) {
+    for (uint32_t i = first >> shift; i <= (last >> shift); ++i) latest_[i] = stamp;
+  }
+
+  bool unchanged(const uint64_t* page, uint32_t first, uint32_t last, uint64_t stamp) const {
+    if (last - first >= 4) {
+      uint32_t i = first >> shift;
+      const auto end = last >> shift;
+      while (latest_[i] <= stamp) {
+        if (i == end) return true;
+        ++i;
+      }
+    }
+    for (uint32_t i = first; i <= last; ++i)
+      if (page[i] > stamp) return false;
+    return true;
+  }
+
+ private:
+  static constexpr unsigned shift = 4;
+  std::array<uint64_t, (pages >> shift)> latest_{};
+};
+
 // Guest vertex/index buffers occupy 512 MiB. A bit covers a 256-byte
 // region. False positives leave a copy in draw order. Overlaps must NEVER
 // move before the earlier read, even if that read required no upload.
 template <unsigned shift>
 class FrameBlocks {
   static_assert(shift >= 8 && shift <= 18);
-  static constexpr uint32_t wordsPerGroup = 32;
-  std::array<uint64_t, ((512u << 20) >> (shift + 6))> words_{};
-  std::array<uint32_t, ((512u << 20) >> (shift + 6)) / wordsPerGroup> stamps_{};
-  // Initially both the stamps and all words are zero (BSS on Switch).
-  uint32_t epoch_ = 0;
+  // Vertex buffers span many words. Tag each one separately so the
+  // first write can replace stale bits without clearing its neighbours.
+  // The much smaller page map still clears a group at a time.
+  static constexpr uint32_t wordsPerGroup = shift == 8 ? 1 : 32;
+  static constexpr uint32_t wordCount = (512u << 20) >> (shift + 6);
+  using Stamp = std::conditional_t<shift == 8, uint16_t, uint32_t>;
+  std::array<uint64_t, wordCount> words_{};
+  std::array<Stamp, wordCount / wordsPerGroup> stamps_{};
+  Stamp epoch_ = 0;
+
+  bool markWord(uint32_t i, uint64_t mask) {
+    auto& stamp = stamps_[i / wordsPerGroup];
+    if (stamp != epoch_) {
+      stamp = epoch_;
+      if constexpr (wordsPerGroup > 1)
+        std::fill_n(&words_[i / wordsPerGroup * wordsPerGroup], wordsPerGroup, 0);
+      words_[i] = mask;
+      return false;
+    }
+    const uint64_t old = words_[i];
+    words_[i] = old | mask;
+    return (old & mask) != 0;
+  }
 
  public:
   // Only clear groups that a frame actually touches. Small HUD passes
@@ -485,25 +604,39 @@ class FrameBlocks {
     if (!bytes || uint64_t(address) + bytes > (512u << 20)) return true;
     const uint32_t begin = address >> shift;
     const uint32_t last = (address + bytes - 1) >> shift;
-    bool overlap = false;
-    uint64_t mask = ~uint64_t(0) << (begin & 63);
-    for (uint32_t i = begin >> 6; i <= (last >> 6); ++i) {
-      if (i == (last >> 6)) mask &= ~uint64_t(0) >> (63 - (last & 63));
-      const auto group = i / wordsPerGroup;
-      if (stamps_[group] != epoch_) {
-        stamps_[group] = epoch_;
-        std::fill_n(&words_[group * wordsPerGroup], wordsPerGroup, 0);
-      }
-      overlap |= (words_[i] & mask) != 0;
-      words_[i] |= mask;
-      mask = ~uint64_t(0);
-    }
+    const uint32_t firstWord = begin >> 6, lastWord = last >> 6;
+    const uint64_t left = ~uint64_t(0) << (begin & 63);
+    const uint64_t right = ~uint64_t(0) >> (63 - (last & 63));
+    if (firstWord == lastWord) return markWord(firstWord, left & right);
+
+    bool overlap = markWord(firstWord, left);
+    // Keep registering the entire read even after finding an overlap.
+    for (uint32_t i = firstWord + 1; i < lastWord; ++i)
+      overlap |= markWord(i, ~uint64_t(0));
+    overlap |= markWord(lastWord, right);
     return overlap;
   }
 };
 using FrameReads = FrameBlocks<8>;
 // 16 KiB in total. Filter negative searches before the exact byte check.
 using LatePages = FrameBlocks<12>;
+
+// One guest ring can serve both byte-indexed joint palettes and unrestricted
+// fetches. A comparison of the first 256 joints proves nothing about the
+// suffix. On expansion, page writes since the last full upload must still
+// force a copy, even if the current shadow happens to match the guest.
+struct LateBaseline {
+  uint64_t whole = 0;
+  uint64_t palette = 0;
+
+  constexpr uint64_t previous(bool paletteOnly) const {
+    return paletteOnly ? palette : whole;
+  }
+  constexpr void record(bool paletteOnly, uint64_t stamp) {
+    palette = stamp;
+    if (!paletteOnly || !stamp) whole = stamp;
+  }
+};
 
 // The worker waits for this Swap. Two views of a ring see one final
 // snapshot. Keep the original command position for any uncovered edge.

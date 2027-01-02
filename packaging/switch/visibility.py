@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 from native_stores import native_stores
 from native_vmx import (LOCAL_MOTION, REGISTER_CALLS, REGISTER_GROUPS, REGISTER_LEAVES, lower, matrix_inputs, motion, normalize_planes, ortho_planes, visibility_slots,
-                        visibility_splats, visibility_vectors)
+                        visibility_mode, visibility_splats, visibility_vectors)
 from tu3_jobs import READY_SITES, frame_publisher, job_counters
 from tu3_lighting import EXPECTED as LIGHT_FUNCS, lighting_queries
 from tu3_stages import EXPECTED as STAGE_FUNCS, stage_updates
@@ -104,8 +104,14 @@ for address, part in zip(("837F11C8", "837F1918"), parts[:2], strict=True):
         native = normalize_planes(native)
     else:
         native = ortho_planes(native)
-    native = matrix_inputs(native, address)
+    native = visibility_mode(matrix_inputs(native, address), address)
     view = 'REX_RAW_ADDR(ctx.r4.u32)' if uses_view else 'nullptr'
+    ortho = 'nullptr' if uses_view else 'REX_RAW_ADDR(0x84c55c30u)'
+    constants = [0x8206ee68, 0x8228a1c8, 0x8206758c]
+    if not uses_view:
+        constants.append(0x8206cc24)
+    regular = '\n      '.join(f'ng2::nx::VisibilityScratch::scalarInput(REX_LOAD_U32(0x{p:x}u)) &&'
+                              for p in constants)
     guard = ' || (ctx.r4.u32 & 15) || ctx.r4.u32 > 0xffffffc8u' if uses_view else ''
     names = sorted(set(re.findall(pattern, body)))
     body = "#if defined(__aarch64__)\n" + native + "\n#else\n" + body + "\n#endif"
@@ -128,8 +134,9 @@ static REX_FUNC(local_{name}) {{
       (sp < 0x82000000u || sp >= 0x85a90400u) &&
       !overlaps(ctx.r3.u32) && !overlaps(ctx.r4.u32) && !overlaps(ctx.r5.u32) &&
       !((ctx.r3.u32 & 15) || ctx.r5.u32 > 0xffffffc0u{guard}) &&
+      {regular}
       ng2::nx::VisibilityScratch::regularInputs(REX_RAW_ADDR(ctx.r3.u32),
-          REX_RAW_ADDR(ctx.r5.u32), {view});
+          REX_RAW_ADDR(ctx.r5.u32), {view}, {ortho});
 #endif
 #ifdef NG2_NX_SMOKE
   if (ng2::nx::CompareNative()) {{
@@ -207,6 +214,8 @@ for i, address in enumerate(list(READY_SITES)[1:], 7):
 motion_start = 6 + len(READY_SITES)
 render = sys.argv.index("--render", split + 1)
 motion_addresses = sys.argv[split + 1:render]
+if '82444308' in motion_addresses and '82444148' not in motion_addresses:
+    raise ValueError('TU3 scope walk requires a verified nested leaf')
 boundary = motion_start + len(motion_addresses)
 for address, part in zip(motion_addresses, parts[motion_start:boundary], strict=True):
     direct = (address in LOCAL_MOTION or address in REGISTER_LEAVES or address in REGISTER_CALLS

@@ -26,6 +26,9 @@
 #include <switch.h>
 #include <plume_deko3d.h>
 extern "C" void* RexGmShadowFor(uint64_t window_address);
+extern "C" bool RexGmReadOnlyAlias(const uint8_t* src, size_t bytes, const uint8_t** result);
+extern "C" bool RexGmReadOnlyBatch(const uint8_t* src, size_t bytes, const uint32_t* ranges,
+                                    size_t count, const uint8_t** aliases);
 extern "C" void RexSwitchPerfCount(unsigned id);
 extern "C" void RexSwitchPerfReadQueue(u64* values);
 extern "C" void RexSwitchPerfResolution(unsigned width, unsigned height);
@@ -57,8 +60,7 @@ std::atomic<uint64_t> displayedFrames{};
 std::atomic<uint32_t> ringReuses{};
 std::atomic<uint32_t> resolveAliases{};
 std::atomic<uint64_t> resolveAliasBytes{};
-std::atomic<uint32_t> sampledResolves{};
-std::atomic<uint64_t> sampledAliasBytes{};
+ng2::nx::ResolveCounter sampledResolves;
 std::atomic<uint64_t> lateAliasBytes{};
 std::atomic<uint64_t> lateDirectBytes{};
 // Publish scene and event together for the presentation thread.
@@ -86,6 +88,11 @@ size_t ReadableTextureSpan(uint8_t* page, size_t length) {
 
 const uint8_t* GuestReadAlias(uint8_t* source, uint32_t size, [[maybe_unused]] ReadKind kind) {
 #ifdef __SWITCH__
+  // One lookup for the complete read, with the permission check and
+  // backing lookup under the same lock. Keep the general path for
+  // separate backing chunks, which may have adjacent shadow addresses.
+  const uint8_t* mapped = nullptr;
+  if (RexGmReadOnlyAlias(source, size, &mapped)) return mapped;
   // Horizon may unmap a logically read-only page. The exception handler
   // reads the very same bytes via this alias, one instruction at a time.
   auto readOnly = [](uint8_t* page, size_t bytes) {
@@ -165,9 +172,23 @@ const uint8_t* ng2::nx::ResolveSampleAlias(uint8_t* source, uint32_t size) {
   return GuestReadAlias(source, size, ReadKind::Sample);
 }
 
-void ng2::nx::ObserveSampledResolve(uint32_t aliasBytes) {
-  sampledResolves.fetch_add(1, std::memory_order_relaxed);
-  sampledAliasBytes.fetch_add(aliasBytes, std::memory_order_relaxed);
+bool ng2::nx::ReadResolveTail(uint8_t* source, uint32_t size, ResolveTail& tail) {
+  if (size <= (64u << 10)) return false;
+  const ResolveTail::Ranges ranges(size);
+#ifdef __SWITCH__
+  if (!RexGmReadOnlyBatch(source, size, ranges.spans, ResolveTail::count, tail.data)) return false;
+#else
+  for (unsigned i = 0; i < ResolveTail::count; ++i) {
+    const auto* p = ResolveSampleAlias(source + ranges.spans[2 * i], ranges.spans[2 * i + 1]);
+    if (!p) return false;
+    tail.data[i] = p;
+  }
+#endif
+  return true;
+}
+
+void ng2::nx::ObserveSampledResolve(uint32_t aliasBytes, bool batched) {
+  sampledResolves.add(aliasBytes, batched);
 }
 
 const uint8_t* ng2::nx::LateReadAlias(uint8_t* source, uint32_t size) {
@@ -434,12 +455,13 @@ void ng2::nx::ObservePresent(int64_t nowNs, bool success, bool keepAlive,
                               Scene(state >> 16), success, keepAlive, acquireNs, presentNs,
                               details, uint16_t(state));
   if (!r) return;
+  const auto sampled = sampledResolves.take();
   constexpr const char* scenes[] = {"other", "menu", "cutscene", "gameplay", "mixed"};
   REXLOG_INFO("NG2 NX FPS scene={} fps={:.2f} logic_hz={:.2f} frames={} window_ms={:.2f} "
               "avg_ms={:.2f} p95_ms={:.2f} max_ms={:.2f} ge25ms={} ge50ms={} "
               "repeats={} failures={} acquire_ms={:.2f} present_ms={:.2f} "
               "resolve_aliases={} resolve_alias_bytes={} late_alias_bytes={} late_direct_bytes={} ring_reuses={} "
-              "sampled_resolves={} sampled_alias_bytes={} seq={} end_frame={} intervals={} "
+              "sampled_resolves={} sampled_alias_bytes={} sampled_batches={} seq={} end_frame={} intervals={} "
               "over_budget={} peak_frame={} max_ns={} peak_acquire_ns={} peak_present_ns={} budget_ns={}",
               scenes[static_cast<unsigned>(r->scene)], r->fps, r->logicHz, r->frames,
               r->windowMs, r->meanMs, r->p95Ms, r->maxMs, r->over25, r->over50,
@@ -449,8 +471,7 @@ void ng2::nx::ObservePresent(int64_t nowNs, bool success, bool keepAlive,
               lateAliasBytes.exchange(0, std::memory_order_relaxed),
               lateDirectBytes.exchange(0, std::memory_order_relaxed),
               ringReuses.exchange(0, std::memory_order_relaxed),
-              sampledResolves.exchange(0, std::memory_order_relaxed),
-              sampledAliasBytes.exchange(0, std::memory_order_relaxed),
+              sampled.count, sampled.bytes, sampled.batches,
               r->sequence, r->endFrame, r->intervals, r->overBudget, r->peakFrame, r->peakNs,
               r->peakAcquireNs, r->peakPresentNs, frameBudgetNs);
   if (r->intervals) {
@@ -616,6 +637,23 @@ void ng2::nx::ObserveFrame(bool hud, bool menu, bool cutscene, uint16_t event, u
   static thread_local uint64_t positionTick = 0;
   if (tick && tick != positionTick) {
     positionTick = tick;
+    // Read the charge block used by TU3 sub_8238B2D8 only while profiling.
+    // The heavy-attack button alone does not establish a UT charge.
+    static thread_local ChargeEvents charge;
+    constexpr uint32_t playerRecord = 0x84C3DC60;
+    const auto index = Virtual(actor)[0x59D3];
+    if (index < 4 && Load32(playerRecord) == actor && !Virtual(playerRecord)[10] && !Virtual(actor)[0x59BF]) {
+      const uint32_t block = 0x84C3DA40 + 108 * index;
+      const auto previous = charge;
+      if (const char* edge = charge.observe(tick, stage, index, Load16(block),
+            Load16(block + 20), Load16(block + 22), Load16(block + 24))) {
+        const auto& sample = charge.count ? charge : previous;
+        REXLOG_INFO("NG2 NX action {} tick={} stage={} slot={} level={} count={}",
+                    edge, tick, stage, index, sample.level, sample.count);
+      }
+    } else {
+      charge = {};
+    }
     if (positionCount) positions += ',';
     fmt::format_to(std::back_inserter(positions), "{}/{}/{:.3f}/{:.3f}/{:.3f}",
                    tick, stage, LoadFloat(pos), y, LoadFloat(pos + 8));

@@ -539,6 +539,7 @@ void PutSurfaces(uint32_t device) {
   auto& w = g_worker;
   uint8_t presentMask = 0;
   uint8_t changedMask = 0;
+  const auto& addressSpace = guest::GetBases();
 #if (defined(__SWITCH__) || defined(NG2_NX_SMOKE)) && defined(__aarch64__)
 #ifdef NG2_NX_SMOKE
   uint8_t expectedPresent = 0, expectedChanged = 0;
@@ -557,13 +558,13 @@ void PutSurfaces(uint32_t device) {
 #endif
   // The render and depth targets are usually all unchanged. Compare the
   // live headers in registers without building a temporary object.
-  const auto* fields = guest::Virtual(device + kSurfaceFields);
+  const auto* fields = addressSpace.Virtual(device + kSurfaceFields);
   for (uint32_t i = 0; i < kSurfaceCount; ++i) {
     uint32_t surface;
     std::memcpy(&surface, fields + i * 4, 4);
     if (!surface) continue;
     presentMask |= uint8_t(1u << i);
-    const auto* p = guest::Virtual(__builtin_bswap32(surface));
+    const auto* p = addressSpace.Virtual(__builtin_bswap32(surface));
     auto* q = w.surfaceShadow[i];
     static_assert(kSurfaceBytes == 48);
     const auto a = vld1q_u8(p), b = vld1q_u8(p + 16), c = vld1q_u8(p + 32);
@@ -590,10 +591,10 @@ void PutSurfaces(uint32_t device) {
 #else
   uint8_t object[kSurfaceBytes];
   for (uint32_t i = 0; i < kSurfaceCount; i++) {
-    uint32_t surface = guest::Load32(device + kSurfaceFields + i * 4);
+    uint32_t surface = addressSpace.Load32(device + kSurfaceFields + i * 4);
     if (surface) {
       presentMask |= uint8_t(1u << i);
-      std::memcpy(object, guest::Virtual(surface), kSurfaceBytes);
+      std::memcpy(object, addressSpace.Virtual(surface), kSurfaceBytes);
       if (!w.surfaceValid || !(w.surfaceShadowPresent & (1u << i)) ||
           std::memcmp(object, w.surfaceShadow[i], kSurfaceBytes) != 0) {
         changedMask |= uint8_t(1u << i);
@@ -757,11 +758,12 @@ void FlushInline() {
 // headers on every draw call.
 void PutDrawCopies(uint32_t device, bool indexed) {
   auto& w = g_worker;
+  const auto& addressSpace = guest::GetBases();
   if (indexed) {
-    uint32_t ib = guest::Load32(device + kIndexBufferField);
+    uint32_t ib = addressSpace.Load32(device + kIndexBufferField);
     uint8_t ibFlags = ib ? 1u : 0u;
     if (ib) {
-      const uint8_t* header = guest::Virtual(ib);
+      const uint8_t* header = addressSpace.Virtual(ib);
       if (!w.ibValid || !w.ibPresent ||
           std::memcmp(header, w.ibShadow, kIndexBufferBytes) != 0) {
         ibFlags |= 2u;
@@ -782,13 +784,13 @@ void PutDrawCopies(uint32_t device, bool indexed) {
       Put(w.ibShadow, kIndexBufferBytes);
     }
   }
-  uint32_t declaration = guest::Load32(device + kDeclarationField);
+  uint32_t declaration = addressSpace.Load32(device + kDeclarationField);
   uint32_t bytes = 0;
   if (declaration) {
-    bytes = std::min(52 + std::min(guest::Load32(declaration + 24), 64u) * 12, kDeclarationMax);
+    bytes = std::min(52 + std::min(addressSpace.Load32(declaration + 24), 64u) * 12, kDeclarationMax);
   }
   uint8_t declFlags = bytes ? 1u : 0u;
-  const uint8_t* declPtr = bytes ? guest::Virtual(declaration) : nullptr;
+  const uint8_t* declPtr = bytes ? addressSpace.Virtual(declaration) : nullptr;
   if (bytes) {
     if (!w.declValid || w.declBytes != bytes ||
         std::memcmp(declPtr, w.declShadow, bytes) != 0) {
@@ -971,15 +973,13 @@ void MarkReplayed(uint64_t done) {
 }
 
 // Points the mirror's field at a copy in the mirror.
-void PointAt(uint32_t field, uint32_t copy) {
-  uint8_t* m = guest::Virtual(g_worker.mirror);
+void PointAt(uint8_t* m, uint32_t field, uint32_t copy) {
   uint32_t address = rex::byte_swap(g_worker.mirror + copy);
   std::memcpy(m + field, &address, 4);
 }
 
 // A draw's copies after its args: the index buffer header, the declaration.
-void ApplyDrawCopies(const uint8_t*& at, bool indexed) {
-  uint8_t* m = guest::Virtual(g_worker.mirror);
+void ApplyDrawCopies(uint8_t* m, const uint8_t*& at, bool indexed) {
   if (indexed) {
     uint8_t ibFlags = *at++;
     if (ibFlags & 2u) {
@@ -987,7 +987,7 @@ void ApplyDrawCopies(const uint8_t*& at, bool indexed) {
       at += kIndexBufferBytes;
     }
     if (ibFlags & 1u) {
-      PointAt(kIndexBufferField, kMirrorIndexBuffer);
+      PointAt(m, kIndexBufferField, kMirrorIndexBuffer);
     } else {
       std::memset(m + kIndexBufferField, 0, 4);
     }
@@ -1011,7 +1011,7 @@ void ApplyDrawCopies(const uint8_t*& at, bool indexed) {
     at += bytes;
   }
   if (declFlags & 1u) {
-    PointAt(kDeclarationField, kMirrorDeclaration);
+    PointAt(m, kDeclarationField, kMirrorDeclaration);
   } else {
     std::memset(m + kDeclarationField, 0, 4);
   }
@@ -1023,6 +1023,17 @@ void ApplyDrawCopies(const uint8_t*& at, bool indexed) {
   }
 #endif
 }
+
+#if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
+// Bracket the CPU read inside each wall interval. Log the probe windows
+// separately so a preemption here cannot masquerade as a precise sample.
+nx::ReplayStamp ReplayClock(bool ending) {
+  const auto before = SteadyNs();
+  const auto cpu = nx::ReadThreadCpuNs();
+  const auto after = SteadyNs();
+  return {ending ? after : before, cpu, after - before};
+}
+#endif
 
 void Replay(const uint8_t* p) {
   auto& w = g_worker;
@@ -1096,7 +1107,7 @@ void Replay(const uint8_t* p) {
           at += kSurfaceBytes;
         }
         if (presentMask & (1u << i)) {
-          PointAt(kSurfaceFields + i * 4, copy);
+          PointAt(mirror, kSurfaceFields + i * 4, copy);
         } else {
           std::memset(mirror + kSurfaceFields + i * 4, 0, 4);
         }
@@ -1123,7 +1134,7 @@ void Replay(const uint8_t* p) {
       DrawArgs a;
       std::memcpy(&a, at, sizeof(a));
       at += sizeof(a);
-      ApplyDrawCopies(at, a.indexed != 0);
+      ApplyDrawCopies(mirror, at, a.indexed != 0);
       RunDraw(device, a.primitive, a.start, a.count, a.indexed != 0, a.startIndex);
       break;
     }
@@ -1131,7 +1142,7 @@ void Replay(const uint8_t* p) {
       InlineArgs a;
       std::memcpy(&a, at, sizeof(a));
       at += sizeof(a);
-      ApplyDrawCopies(at, false);
+      ApplyDrawCopies(mirror, at, false);
       {
         // The previous immediate-mode draw is uploaded before staging may wrap over it.
         std::lock_guard lock(g_mutex);
@@ -1187,9 +1198,9 @@ void Replay(const uint8_t* p) {
       if (nx::perfEnabled) {
         std::memcpy(&nx::workerSwap, at, sizeof(nx::workerSwap));
         at += sizeof(nx::workerSwap);
-        nx::workerProgress = {SteadyNs()};
-        nx::replaySpan = nx::replayTrace.finish(w.done.load(std::memory_order_relaxed),
-                                                nx::workerProgress.replay);
+        const auto stamp = ReplayClock(true);
+        nx::workerProgress = {stamp.wall};
+        nx::replaySpan = nx::replayTrace.finish(w.done.load(std::memory_order_relaxed), stamp);
       }
 #endif
       uint32_t spanCount = 0;
@@ -1277,12 +1288,18 @@ void DrawWorkerThread() {
   for (;;) {
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
     int64_t waitedFrom = 0;
+    bool waitedForBatch = false;
 #endif
     {
       std::unique_lock lock(w.mutex);
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
       if (w.queue.empty()) {
-        if (nx::perfEnabled && nx::replayTrace.first) waitedFrom = SteadyNs();
+        waitedForBatch = true;
+        if (nx::perfEnabled && nx::replayTrace.first) {
+          const auto stamp = ReplayClock(true);
+          waitedFrom = stamp.wall;
+          nx::replayTrace.close(stamp);
+        }
         w.idle.store(true, std::memory_order_relaxed);
 #endif
         w.waiting = true;
@@ -1302,7 +1319,7 @@ void DrawWorkerThread() {
     }
 #if defined(__SWITCH__) || defined(NG2_NX_SMOKE)
     if (nx::perfEnabled && (waitedFrom || !nx::replayTrace.first)) {
-      nx::replayTrace.take(w.done.load(std::memory_order_relaxed), SteadyNs(), waitedFrom);
+      nx::replayTrace.take(w.done.load(std::memory_order_relaxed), ReplayClock(false), waitedFrom);
     }
     uint32_t completed = 0;
 #endif
@@ -1313,6 +1330,7 @@ void DrawWorkerThread() {
       // Publish only a completed prefix. ReleaseSwapProducer uses done+1
       // inside Replay, so every pre-Swap record must be visible first.
       const bool draw = header.type == Rec::kDraw || header.type == Rec::kInline;
+      if (header.type == Rec::kSwap) nx::idleBeforeSwap = waitedForBatch && at == 0;
       if (!draw && completed) {
         MarkReplayed(through);
         completed = 0;

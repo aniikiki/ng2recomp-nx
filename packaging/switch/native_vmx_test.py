@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 from native_vmx import LOCAL_MOTION, REGISTER_CALLS, REGISTER_GROUPS, REGISTER_LEAVES, local_before_call, local_group, local_motion, motion
 from native_vmx import (lower, matrix_inputs, normalize_planes, ortho_planes, visibility_slots, visibility_splats,
-                        visibility_vectors, narrow_left)
+                        visibility_mode, visibility_vectors, narrow_left, matrix_transfers)
 from tu3_jobs import READY_SITES, frame_publisher, job_counters
 from tu3_material import EXPECTED as MATERIAL_FUNCS, material
 from tu3_stages import EXPECTED as STAGE_FUNCS, STREAMS, TEXTURES, stage_updates
@@ -69,6 +69,10 @@ class JobScheduling(unittest.TestCase):
                     stage_updates([*inputs[:index], changed, *inputs[index + 1:]])
         for x in ('837E0E38', '83759978'):
             self.assertEqual(textures.count(f'bank.save(ctx); sub_{x}(ctx, base); bank.load(ctx);'), 1)
+        self.assertEqual(textures.count('update.prepare(ng2::guest::GetBases(), bank.r3.u32, bank.r4.u32, bank.r5.u32, bank.r6.u64)'), 1)
+        self.assertEqual(textures.count('ng2::nx::BindCheck(word);'), 1)
+        self.assertIn('update.matches(bank.r3.u32)', textures)
+        self.assertNotIn('StageTexture', streams)
         self.assertEqual(streams.count('bank.save(ctx); sub_837645C8(ctx, base); bank.load(ctx);'), 2)
         draw = 'bank.save(ctx); sub_83762290(ctx, base); bank.load(ctx);'
         self.assertEqual(streams.count(draw), 1)
@@ -110,6 +114,12 @@ class JobScheduling(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'review changed'):
                     ortho_planes(packed.replace('REX_LOAD_U32(r11.u32 + 36)', '0'))
             native = matrix_inputs(rows, address)
+            vmx = visibility_mode(native, address)
+            self.assertNotIn('disableFlushMode', vmx)
+            self.assertNotIn('enableFlushModeUnconditional', vmx)
+            self.assertIn('ctx.fpscr.enableFlushMode();', vmx)
+            with self.assertRaisesRegex(ValueError, 'review TU3 visibility FP control'):
+                visibility_mode(native + 'ctx.fpscr.disableFlushMode();', address)
             self.assertEqual(native.count('vld1q_u8(sourceMatrix'), 4)
             self.assertNotIn('#pragma GCC unroll 8', native)
             self.assertEqual(native.count('uint32x4_t{~0u, 0, 0, 0}'), 1)
@@ -137,6 +147,40 @@ class JobScheduling(unittest.TestCase):
                            f'                     __builtin_bswap32({reg}.u32), __ATOMIC_RELEASE);\n'
                            '    Ng2NxNotifyFrameReady();')
             self.assertIn(src, out.replace(replacement, store))
+
+    def test_tu3_matrix_transfers(self):
+        import json
+        root = Path(__file__).resolve().parents[2] / 'generated/default'
+        if not (root / 'codegen.partition.json').exists():
+            self.skipTest('TU3 code not generated')
+        parts = json.loads((root / 'codegen.partition.json').read_text())['assignments']
+        for name, copies in [('837F22B8', 11), ('837F38D8', 1)]:
+            source = root / f'ng2_recomp.{parts[name]}.cpp'
+            body = source.read_text().split(f'DEFINE_REX_FUNC(sub_{name}) {{')[1].split('\n}')[0]
+            result = matrix_transfers(body, name)
+            old = lower(body, name)
+            for op in ('REX_STORE_U64(', 'REX_LOAD_U64(', '--ctr.u64;', 'REX_LABEL_BARRIER();'):
+                self.assertEqual(result.count(op) - old.count(op), copies * 7)
+            self.assertEqual(result.count('REX_STORE_U64(ctx.r1.u32 + ') -
+                             old.count('REX_STORE_U64(ctx.r1.u32 + '), copies * 8)
+            self.assertNotIn('disableFlushModeUnconditional', result)
+            if name == '837F22B8':
+                self.assertEqual(result.count('> 0x7f800000u'), 8)
+                self.assertIn('goto loc_837F2314;', result)
+            else:
+                self.assertIn('if (scalarExit) ctx.fpscr.disableFlushMode();', result)
+                self.assertIn('temp.u32 = lightW;', result)
+            with self.assertRaisesRegex(ValueError, 'unexpected TU3 matrix transfers'):
+                matrix_transfers(body.replace(' + 8;', ' + 16;'), name)
+
+    def test_import_cannot_become_a_register_leaf(self):
+        from hashlib import sha256
+        from unittest.mock import patch
+        body = '\t__imp__RtlEnterCriticalSection(ctx, base);'
+        digest = sha256(body.encode()).hexdigest()[:16]
+        with patch.dict(REGISTER_LEAVES, {'example': digest}):
+            with self.assertRaisesRegex(ValueError, 'motion leaf'):
+                local_motion(body, 'example')
 
     def test_actual_tu3_motion_leaves(self):
         import json
@@ -214,7 +258,25 @@ class JobScheduling(unittest.TestCase):
                 body = path.read_text().split(f'DEFINE_REX_FUNC(sub_{name}) {{')[1].split('\n}')[0]
                 generated = motion(name, path, wrapped=False)
                 code = local_group(body, name)
-                self.assertIn(code, generated)
+                if name == '82444308':
+                    from native_vmx import script_cursor
+                    self.assertIn(script_cursor(code), generated)
+                    self.assertIn('!defined(REX_GUEST_ACCESSES_VOLATILE)', generated)
+                    self.assertIn('uint32_t(ctx.lr) == 0x82443eacu', generated)
+                    self.assertIn('% 0x20cu == 0', generated)
+                    self.assertIn('< REX_LOAD_U32(0x85028910u)', generated)
+                    self.assertIn('op - 0x8006u <= 2u', generated)
+                    self.assertIn('REX_STORE_U32(locr8.u32 + 20, r11.u32);', generated)
+                    self.assertNotIn('sub_82444148(ctx, base);', generated)
+                    self.assertIn('if (!locr7.u32) ++locr6.u64;', generated)
+                    self.assertIn('locr3.u64 = word == 0x800fu;', generated)
+                    self.assertIn('((word & 0x4000u) || word == 0x8005u)', generated)
+                    self.assertIn('if (op == 0x8000u)', generated)
+                    self.assertNotIn('goto loc_8244434C', generated)
+                    with self.assertRaisesRegex(ValueError, 'script cursor'):
+                        script_cursor(code.replace('loc_82444324:', 'loc_00000000:'))
+                else:
+                    self.assertIn(code, generated)
                 self.assertIn(f'__imp__sub_{name}(ctx, base);', generated)
                 init, rest = code.split('\nauto publish = [&]{\n')
                 save, rest = rest.split('\n};\nauto reload = [&]{\n')
@@ -266,6 +328,8 @@ class Vmx(unittest.TestCase):
         parts = json.loads((root / 'codegen.partition.json').read_text())['assignments']
         sources = [root / f'ng2_recomp.{parts[addr]}.cpp' for addr in MATERIAL_FUNCS]
         out = material(sources)
+        self.assertEqual(out.count('ng2::nx::MaterialEqual('), 2)
+        self.assertEqual(out.count('simde_mm_cmpeq_ps('), 1)
         self.assertEqual(out.count('sub_837EE2A0(ctx, base);'), 1)
         self.assertEqual(out.count('upload_light_rows(ctx, base);'), 1)
         upload = out.split('static REX_FUNC(upload_light_rows) {')[1].split('static REX_FUNC(material_chain)')[0]
@@ -278,6 +342,8 @@ class Vmx(unittest.TestCase):
         self.assertIn('sub_837EE2A0(ctx, base);', after)
         self.assertEqual(out.count('simde_mm_add_ps('), 2)
         self.assertEqual(out.count('simde_mm_sub_ps('), 2)
+        self.assertEqual(out.count('ng2::nx::RegularLightInputs('), 6)
+        self.assertEqual(out.count('if (flush) ctx.fpscr.disableFlushModeUnconditional();'), 2)
         self.assertEqual(out.count('ng2::nx::ReverseVmx('), 33)
         self.assertEqual(out.count('save();'), 2)
         for marker in ('simde_mm_add_ps(', 'simde_mm_sub_ps('):

@@ -68,6 +68,40 @@ def replay_batch(data, target, ids):
             target[attempt] = sample
 
 
+def replay_cpu_batch(data, target, ids):
+    batch = {}
+    table(data, "attempt replay_cpu_ns replay_tail_cpu_ns replay_probe_ns".split(), batch, None)
+    if len(batch) != 32 or list(batch) != list(range(min(batch), min(batch) + 32)):
+        raise ValueError("noncontiguous replay CPU batch")
+    for attempt, sample in batch.items():
+        cpu, tail, probe = (sample[k] for k in ("replay_cpu_ns", "replay_tail_cpu_ns", "replay_probe_ns"))
+        if (cpu, tail, probe) != (-1, -1, -1) and (not 0 <= tail <= cpu or probe < 0):
+            raise ValueError(f"inconsistent replay CPU sample {attempt}")
+        if attempt in ids:
+            if attempt in target:
+                raise ValueError(f"duplicate replay CPU sample {attempt}")
+            target[attempt] = sample
+
+
+def join_replay_cpu(replay, samples):
+    for attempt, sample in samples.items():
+        if attempt not in replay:
+            raise ValueError(f"missing replay span {attempt}")
+        if sample["replay_cpu_ns"] < 0:
+            continue  # Counter failure is not a zero-cost frame.
+        r = replay[attempt]
+        active = r["replay_span_ns"] - r["empty_ns"]
+        tail = r["tail_ns"]
+        other = active - sample["replay_cpu_ns"]
+        tail_other = tail - sample["replay_tail_cpu_ns"]
+        if (not 0 <= tail_other <= other or sample["replay_probe_ns"] > active or
+                (not r["empty_waits"] and other != tail_other)):
+            raise ValueError(f"replay CPU outside span {attempt}")
+        # Includes blocking, preemption and clock skew. These overlap GPU
+        # execution and are not additional time to add to a present interval.
+        r.update(sample, replay_non_cpu_ns=other, replay_tail_non_cpu_ns=tail_other)
+
+
 def stream_batch(data, target, ids):
     columns = ("attempt", "stream_eligible_bytes", "stream_assist_bytes")
     if data.partition(",")[0].count("/") == 3:
@@ -132,6 +166,7 @@ def timeline(path, rows):
     ids = {r["attempt"] for r in rows}
     pictures, kicks, decisions, costs, waits, batches = {}, {}, {}, {}, {}, {}
     ready, replay, streams, assets = {}, {}, {}, {}
+    replay_cpu = {}
     with path.open(errors="replace") as log:
         for line in log:
             _, marker, payload = line.partition("NG2 NX ")
@@ -146,6 +181,8 @@ def timeline(path, rows):
                 table(fields(data)["attempt_ns"], DECISION, decisions, ids)
             elif kind == "replay":
                 replay_batch(fields(data)["attempt_ns_bytes"], replay, ids)
+            elif kind == "replay_cpu":
+                replay_cpu_batch(fields(data)["attempt_ns"], replay_cpu, ids)
             elif kind == "assets":
                 asset_batch(fields(data)["attempt_bytes"], assets, ids)
             elif kind == "stream_assist":
@@ -195,6 +232,7 @@ def timeline(path, rows):
                     costs[index].update({name + "_cost_ns": ns, name + "_calls": calls})
     if batches:
         raise ValueError("missing handoff totals")
+    join_replay_cpu(replay, replay_cpu)
     for index, sample in replay.items():
         if index in assets:
             sample.update(assets[index])

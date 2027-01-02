@@ -6,7 +6,9 @@ from native_vmx import PERMUTE
 from tu3_states import INLINE, register_bank
 
 
-EXPECTED = {'82473A60': '0e750ce708f5b28c', '823D2930': 'e9f90b20a5b4ee9c'}
+EXPECTED = {'82473A60': '0e750ce708f5b28c', '823D2930': 'e9f90b20a5b4ee9c',
+            '823C08D8': '0e69527541a51437', '823C26E0': '4ba1a28d5b9416d1',
+            '823C0F10': '44abd7b21fc7d916'}
 REG = re.compile(r'\bctx\.([rvf]\d+|lr)\b')
 
 # Keep both operations separate and pin their operand order. The original
@@ -97,6 +99,164 @@ def corners(body):
     ''' + body[end:]
 
 
+def collision_tree(walk, clip):
+    """Fuse the node bounds and segment test. Keep triangle calls and child order."""
+    split = walk.index('// cmpwi cr6,r3,0')
+    original = walk[:split]
+    rest = walk[split:]
+    # The scalar is loaded as float, widened, then immediately narrowed and
+    # splatted. A normal input survives this round trip in every rounding mode.
+    # Preserve the guest conversion for denormals, infinities and NaNs.
+    setup = original[:original.index('ctx.fpscr.disableFlushMode();')] + '''
+    temp.u32 = REX_LOAD_U32(r11.u32 + -13276);
+    if (uint32_t(((temp.u32 >> 23) & 255) - 1) >= 254) [[unlikely]] {
+        ctx.fpscr.disableFlushMode();
+        f0.f64 = double(temp.f32);
+        temp.f32 = float(f0.f64);
+    }
+    ''' + original[original.index('// lvx128 v13,r0,r31'):original.index('// stfs f0,80(r1)')]
+    setup += '''
+    REX_STORE_U32(ctx.r1.u32 + 80, temp.u32);
+    ctx.fpscr.enableFlushMode();
+    ''' + original[original.index('simde_mm_store_ps(ctx.v13.f32'):original.index('// lvlx v12,0,r11')]
+    setup += '''
+    simde_mm_store_si128((simde__m128i*)ctx.v12.u32, simde_mm_set1_epi32(temp.s32));
+    r11.s64 = ctx.r1.s64 + 96;
+    ''' + original[original.index('// vmulfp128'):original.index('sub_823C26E0(ctx, base);')]
+    # Both stack vectors still have to be written. They are the two inputs
+    # to the segment test and are still live when a triangle is queried.
+    head = clip[:clip.index('// lvx128 v12,r0,r4')] + '''
+    ctx.v12 = ctx.v13;
+    ctx.v10 = ctx.v0;
+    ''' + clip[clip.index('// lis r11,-31498'):clip.index('// lvx128 v10,r4,r10')]
+    head += clip[clip.index('// li r10,0'):clip.index('// lwz r8,-48(r1)')]
+    # Each lane is either zero or all ones. The first nonzero lane and
+    # the unsigned maximum give exactly the same zero-extended r8.
+    head += '''
+    ctx.r8.u64 = vmaxvq_u32(vld1q_u32(ctx.v10.u32));
+    if (ctx.r8.u32) {
+        ctx.r3.s64 = 0;
+        return;
+    }
+    segment_detail(ctx, base);
+    '''
+    detail = clip[:clip.index('// li r10,16')] + 'r11.s64 = -1;\n' + clip[clip.index('// vsubfp v8,v11,v13'):]
+    head = PERMUTE.sub(r'ng2::nx::ReverseVmx(\1)', head)
+    setup = PERMUTE.sub(r'ng2::nx::ReverseVmx(\1)', setup)
+    # The probe has no callbacks and writes only the stack. Verify its
+    # complete PPC state and scratch area before any gameplay side effects.
+    return f'''
+DECLARE_REX_FUNC(sub_823C08D8);
+DECLARE_REX_FUNC(sub_823C26E0);
+DECLARE_REX_FUNC(sub_823C0358);
+static void segment_detail(PPCContext& ctx, uint8_t* base) {{
+    {detail}
+}}
+{INLINE} segment_bounds(PPCContext& ctx, uint8_t* base) {{
+    {head}
+}}
+{INLINE} tree_probe(PPCContext& ctx, uint8_t* base) {{
+    {setup}
+    segment_bounds(ctx, base);
+}}
+#ifdef NG2_NX_SMOKE
+static void verify_tree_probe(PPCContext& ctx, uint8_t* base) {{
+    PPCContext expected;
+    std::memcpy(&expected, &ctx, sizeof(ctx));
+    uint8_t before[192], after[192];
+    auto* scratch = REX_RAW_ADDR(ctx.r1.u32 - 288);
+    const auto control = ctx.fpscr.getcsr();
+    std::memcpy(before, scratch, sizeof(before));
+    [&](PPCContext& ctx) {{
+        {original}
+    }}(expected);
+    std::memcpy(after, scratch, sizeof(after));
+    std::memcpy(scratch, before, sizeof(before));
+    ctx.fpscr.setcsr(control);
+    tree_probe(ctx, base);
+    static thread_local uint64_t checks;
+    ng2::nx::Compared("tree-probe", checks, !std::memcmp(&expected, &ctx, sizeof(ctx)) &&
+                      !std::memcmp(after, scratch, sizeof(after)));
+}}
+#endif
+REX_EXTERN(sub_823C08D8) {{
+    if (!ng2::nx::NativeEnabled() || (ctx.r1.u32 & 15) ||
+        ctx.r1.u32 < 0x10120 || ctx.r1.u32 >= 0xa0000000u) {{
+        __imp__sub_823C08D8(ctx, base);
+        return;
+    }}
+    {walk[:walk.index('// mflr r12')]}
+    r31.u64 = ctx.r3.u64;
+    r30.u64 = ctx.r4.u64;
+#ifdef NG2_NX_SMOKE
+    if (ng2::nx::CompareNative()) verify_tree_probe(ctx, base);
+    else
+#endif
+    tree_probe(ctx, base);
+    {rest}
+}}
+'''
+
+
+def world_points(body):
+    # The TU3 leaf copies the same matrix before transforming each
+    # position and the normal. Collapse only the eight ld/std pairs.
+    for label in ('823C0F20', '823C0F88', '823C0FF0', '823C1058', '823C10BC'):
+        key = 'loc_' + label
+        lo = body.index(key + ':')
+        hi = body.index('\n', body.index('goto ' + key + ';', lo))
+        loop = body[lo:hi]
+        reg = r'((?:ctx\.)?r\d+)'
+        (tmp, src), = re.findall(reg + r'\.u64 = REX_LOAD_U64\(' + reg + r'\.u32 \+ 0\);', loop)
+        (dst, saved), = re.findall(r'REX_STORE_U64\(' + reg + r'\.u32 \+ 0, ' + reg + r'\.u64\);', loop)
+        assert saved == tmp and len({src, dst, tmp}) == 3 and loop.count(' + 8;') == 2
+        body = body[:lo] + f'''    std::memcpy(REX_RAW_ADDR({dst}.u32), REX_RAW_ADDR({src}.u32), 64);
+    ng2::nx::MarkGuestStore(base, {dst}.u32);
+    if (({dst}.u32 & 4095u) > 4032) ng2::nx::MarkGuestStore(base, {dst}.u32 + 63);
+    {tmp}.u64 = REX_LOAD_U64({dst}.u32 + 56);
+    {src}.s64 += 64;
+    {dst}.s64 += 64;
+    ctr.u64 = 0;''' + body[hi:]
+    return f'''
+DECLARE_REX_FUNC(sub_823C0F10);
+static void world_points(PPCContext& ctx, uint8_t* base) {{
+{body}
+}}
+REX_EXTERN(sub_823C0F10) {{
+    const auto sp = ctx.r1.u32, m = ctx.r4.u32, out = ctx.r3.u32;
+    if (!ng2::nx::NativeEnabled() || (sp & 15) || sp < 0x10080 || sp >= 0x80000000u ||
+        m < 0x10000 || m > 0x9fffffc0u || (m + 64 > sp - 128 && m < sp) ||
+        (out & 15) || out < 0x10000 || out > 0x9fffff70u ||
+        (out + 144 > sp - 128 && out < sp) || (m + 64 > out && m < out + 144)) {{
+        __imp__sub_823C0F10(ctx, base);
+        return;
+    }}
+    // Removing the loop barriers can exchange operands of a commutative
+    // operation. Keep NaN payload choice and overflow cases in the guest
+    // body. With all factors below 2^60 even the three-term sum is finite.
+    auto magnitude = [&](uint32_t address) {{
+        const auto lane = vrev32q_u8(vld1q_u8(REX_RAW_ADDR(address)));
+        return vshlq_n_u32(vreinterpretq_u32_u8(lane), 1);
+    }};
+    auto mat = vmaxq_u32(vmaxq_u32(magnitude(m), magnitude(m+16)),
+                         vmaxq_u32(magnitude(m+32), magnitude(m+48)));
+    auto data = vmaxq_u32(vmaxq_u32(magnitude(out+16), magnitude(out+32)),
+                          vmaxq_u32(magnitude(out+96), magnitude(out+112)));
+    if (vmaxvq_u32(vmaxq_u32(mat, vmaxq_u32(data, magnitude(out+128)))) >= (187u << 24)) {{
+        __imp__sub_823C0F10(ctx, base);
+        return;
+    }}
+#ifdef NG2_NX_SMOKE
+    if (ng2::nx::CompareNative()) {{
+        VerifyRenderMath<128, 0, 144>(ctx, base, __imp__sub_823C0F10, world_points, "world-points");
+        return;
+    }}
+#endif
+    world_points(ctx, base);
+}}
+'''
+
+
 def bounds_update(parts):
     code = {}
     for (addr, digest), part in zip(EXPECTED.items(), parts, strict=True):
@@ -104,11 +264,13 @@ def bounds_update(parts):
         if sha256(''.join(body.split()).encode()).hexdigest()[:16] != digest:
             raise ValueError(f'review changed TU3 bounds function {addr}')
         code[addr] = body
+    tree = collision_tree(code.pop('823C08D8'), code.pop('823C26E0'))
+    points = world_points(code.pop('823C0F10'))
     code['823D2930'] = corners(fixed_loops(code['823D2930']))
     fields = sorted(set(REG.findall('\n'.join(code.values()))))
     out = ['#if defined(__aarch64__) && !defined(REX_GUEST_ACCESSES_VOLATILE)',
            'DECLARE_REX_FUNC(sub_823D2930);', 'DECLARE_REX_FUNC(sub_823B8D78);',
-           VECTOR_OPS, register_bank('BoundsBank', fields)]
+           VECTOR_OPS, register_bank('BoundsBank', fields), tree, points]
     for addr, body in code.items():
         body = PERMUTE.sub(r'ng2::nx::ReverseVmx(\1)', body)
         body = transform(REG.sub(r'bank.\1', body), addr)

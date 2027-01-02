@@ -193,12 +193,12 @@ REX_HOOK_RAW(sub_83759978) {
     ng2::nx::Compared("texture", checked, Load32(object) == tex && Load64(dev + 24) == mask &&
         (!stamp || Load32(previous + 8) == stamp) && ctx.r3.u32 == binding.minMip &&
         !std::memcmp(dst, binding.data, sizeof(binding.data)));
-    if (ng2::nx::checkIssuer.pass) ng2::nx::BindCheck(binding.data[1]);
+    ng2::nx::BindCheck(binding.data[1]);
     return;
   }
 #endif
   std::memcpy(dst, binding.data, sizeof(binding.data));
-  if (ng2::nx::checkIssuer.pass) ng2::nx::BindCheck(binding.data[1]);
+  ng2::nx::BindCheck(binding.data[1]);
   Store64(dev + 24, mask);
   Store32(object, tex);
   if (stamp) Store32(previous + 8, stamp);

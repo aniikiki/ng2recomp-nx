@@ -23,6 +23,22 @@ struct Bases {
   uint8_t* virtualBase;
   uint8_t* physicalBase;
   uint32_t e0Offset;
+
+  // A draw can take one reference to the immutable address bases. Translate
+  // every field independently, including either edge of the biased view.
+  uint8_t* Virtual(uint32_t address) const {
+    return virtualBase + address +
+           (address >= 0xE0000000u && address < 0xFFD00000u ? e0Offset : 0u);
+  }
+  uint8_t* Physical(uint32_t address) const {
+    return physicalBase + (address & 0x1FFFFFFF);
+  }
+  uint32_t Load32(uint32_t address) const {
+    return rex::byte_swap(*reinterpret_cast<const uint32_t*>(Virtual(address)));
+  }
+  uint16_t Load16(uint32_t address) const {
+    return rex::byte_swap(*reinterpret_cast<const uint16_t*>(Virtual(address)));
+  }
 };
 inline const Bases& GetBases() {
   static const Bases bases = [] {
@@ -35,21 +51,19 @@ inline const Bases& GetBases() {
 }
 
 inline uint8_t* Virtual(uint32_t address) {
-  const Bases& b = GetBases();
-  return b.virtualBase + address +
-         (address >= 0xE0000000u && address < 0xFFD00000u ? b.e0Offset : 0u);
+  return GetBases().Virtual(address);
 }
 
 inline uint8_t* Physical(uint32_t address) {
-  return GetBases().physicalBase + (address & 0x1FFFFFFF);
+  return GetBases().Physical(address);
 }
 
 inline uint32_t Load32(uint32_t address) {
-  return rex::byte_swap(*reinterpret_cast<const uint32_t*>(Virtual(address)));
+  return GetBases().Load32(address);
 }
 
 inline uint16_t Load16(uint32_t address) {
-  return rex::byte_swap(*reinterpret_cast<const uint16_t*>(Virtual(address)));
+  return GetBases().Load16(address);
 }
 
 inline int32_t LoadS32(uint32_t address) {

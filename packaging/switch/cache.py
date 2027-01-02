@@ -11,6 +11,7 @@ from shaders import TONE_INPUTS, tone_table, check_tone_blob
 from shaders import SHADOW_VARIANTS, shadow_name, shadow_table, check_shadow_blob
 from shaders import STATIC_DEPTH, geometry_table, geometry_vertex, check_geometry
 from shaders import POST_FILTERS, COMPOSITE_PS, composite_pixel, lower_game
+from shaders import PALETTE_PROGRAMS, palette_pixel, check_fmul_ftz
 from shaders import (OUT, ROOT, STAGES, alpha_source, source_key, instance_vertex, INSTANCE_HASH,
                      LIGHT_PROGRAMS, lighting_name, lighting_vertex, lighting_table,
                      check_shared_reads, check_raw_fetch, MATERIAL_PIXELS, material_name, material_pixel, check_material_layout, material_table,
@@ -99,6 +100,14 @@ for name,*values in entries:
         assert path.with_suffix('.hlsl').read_text() == lower_game(transform(base), 'ps')
         assert glsl.count('texture(') == taps and glsl == path.with_suffix('.glsl').read_text()
         assert raw.endswith(path.with_suffix('.dksh').read_bytes())
+    if name in PALETTE_PROGRAMS:
+        base = lower_game((OUT/'hlsl'/f'{name}.hlsl').read_text(), 'ps')
+        assert path.with_suffix('.hlsl').read_text() == palette_pixel(base, name)
+        _, taps, products = PALETTE_PROGRAMS[name]
+        assert glsl.count('texture(') == taps and glsl == path.with_suffix('.glsl').read_text()
+        binary = path.with_suffix('.dksh').read_bytes()
+        assert raw.endswith(binary)
+        assert check_fmul_ftz(binary, name, separate=True) == products
     if name == COMPOSITE_PS:
         base = (OUT/'hlsl'/f'{name}.hlsl').read_text()
         assert path.with_suffix('.hlsl').read_text() == lower_game(composite_pixel(base), 'ps')

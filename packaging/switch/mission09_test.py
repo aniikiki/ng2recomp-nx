@@ -147,10 +147,11 @@ with TemporaryDirectory() as folder:
                                "bytes=4096 prepared=2 used=4 submits=1 quads=3 grouped=44 prefix=64 pose=1",
                                "NG2 NX streaming first=33 last=64 queued=7 budget=1 busy=2 skipped=1 failed=0 "
                                "held=4 matched=2 stale=0 lookups=99 hits=88 warm_checks=9 warm_bytes=4096 expired=2",
-                               late + " diff_ns=400000 cleanup_ns=100000 pending=2 spans=3",
+                               late.replace("compared=30720", "compared=20480") +
+                               " diff_ns=400000 cleanup_ns=100000 pending=2 spans=3 trimmed=10240",
                                late.replace("slot=2", "slot=0"))))
     lines = "\n".join(swap_summary(log, rows))
-    for part in ("13 materials avoided", "start 3-128", "1 below 45 FPS", "29 over 30/126", "frame ready to swap median 2.000",
+    for part in ("trimmed 1.00", "trimmed 0.00", "13 materials avoided", "start 3-128", "1 below 45 FPS", "29 over 30/126", "frame ready to swap median 2.000",
                  "last completion to swap median 0.500", "16 early releases, mean ms tail 0.500",
                  "wake 0.250", "handoff on 32/126", "hashed 1.000", "BC3 changes 1/1", "all 3-130",
                  "late slot 2 on 10 frames", "late slot 0 on 10 frames", "transferred 0.50",
@@ -178,6 +179,7 @@ with TemporaryDirectory() as folder:
                     association.replace("greater=31", "greater=52"),
                     late + "\n" + late, late.replace("slot=2", "slot=3"), late.replace("frames=10", "frames=0"),
                     late + " pending=1 spans=9", late + " diff_ns=900000 cleanup_ns=100001",
+                    late + " trimmed=1", late.replace("compared=30720", "compared=0") + " trimmed=25599",
                     late.replace("compared=30720", "compared=0"), late.replace("transferred=5120", "transferred=51200"),
                     jobs[:-12], jobs + "\n" + jobs, handoff.replace("early=16", "early=32"),
                     handoff.replace("peak_attempt=48", "peak_attempt=99")):
@@ -215,6 +217,18 @@ with TemporaryDirectory() as folder:
     assert "thread allows CPU 3" in main and "observed" not in main
     assert "thread mask unavailable" in logic
     assert "observed 1 ns on CPU 3" in worker and "allows" not in worker
+    sample = "NG2 NX cpu_location role=worker mask=0x7 preferred=-1 hits="
+    log.write_text(sample + "0,6,2,0\n" + sample + "0,5,2,1\n")
+    sample_summary, = residency(log)
+    assert "0/11/4/1 over 16 samples" in sample_summary and "CPU 3 seen" in sample_summary
+    assert " ms" not in sample_summary and " ns" not in sample_summary and "%" not in sample_summary
+    for malformed in ("1,0,1,0", "0,0,8", "9,0,-1,0"):
+        log.write_text(sample + malformed)
+        try:
+            list(residency(log))
+        except ValueError:
+            continue
+        raise AssertionError("accepted malformed CPU location sample")
     log.write_text("NG2 NX pipeline first_attempt=1 last_attempt=32 frames=32 batched=15\n"
                    "NG2 NX pipeline first_attempt=33 last_attempt=64 frames=32 batched=42 "
                    "read_waits=2 read_ns=20123 read_fence_ns=18010 readback_early=1 game_draws=32 binding_reuses=21 "
@@ -492,6 +506,22 @@ with TemporaryDirectory() as tmp:
     assert probes[121]["mesh_draws"] == 20 and "mesh_ns" not in probes[121]
     assert probes[121]["skin_index"] == 3 and probes[121]["blend_ns"] == 37
     assert len(list(draw_summary(probes))) == 2 and 122 not in probes
+    assert "other_draws" not in probes[121]
+    current = "NG2 NX draws skin_mesh_blend_other="
+    fourth = "/9:4:483048e829ed8aed:81"
+    counter = "NG2 NX coverage attempt_kind_path_ps_ns_samples=121/3/ordinary/483048e829ed8aed/81/27000"
+    path.write_text(counter + "\n" + current + data + fourth + "\n")
+    direct = draw_probes(path, frames, {121: 170})[121]
+    assert direct["other_draws"] == 9 and direct["other_index"] == 4
+    assert direct["other_ns"] == 81 and direct["other_passed_samples"] == 27000
+    assert direct["skin_index"] == 3 and direct["blend_ns"] == 37
+    for bad in (current + data, marker + data + fourth, current + data + "/9:9:483048e829ed8aed:81"):
+        path.write_text(bad + "\n")
+        try:
+            draw_probes(path, frames, {121: 170})
+        except ValueError:
+            continue
+        raise AssertionError("invalid draw class count or fourth sample accepted")
     extra = "NG2 NX remains attempt_path_ps_ns=121/settled/ff00112233445566/113,121/quad_same/abababababababab/37"
     path.write_text(extra + "\n" + marker + data + "\n")
     paths = draw_probes(path, frames, {121: 170})
@@ -545,6 +575,13 @@ with TemporaryDirectory() as tmp:
     assert "fx_ninpo_spend" in effects[122] and "fx_quad_tint_ns" not in effects[122]
     assert "fx_izuna_candidate" in effects[123] and len(list(effect_summary(effects))) == 3
     assert "fx_quad_tint_passed_samples" not in effects[121]
+    path.write_text("NG2 NX action charge_begin tick=90 stage=83 slot=0 level=0 count=1\n"
+                    "NG2 NX action charge_level tick=91 stage=83 slot=0 level=2 count=91\n"
+                    "NG2 NX action charge_end tick=92 stage=83 slot=0 level=2 count=91\n")
+    charge = effect_probes(path, frames + [dict(attempt=124, tick=92)], {})
+    assert "fx_charge_begin" in charge[121] and "fx_charge_begin" in charge[122]
+    assert "level=2" in charge[123]["fx_charge_level"] and "fx_charge_end" in charge[124]
+    assert len(list(effect_summary(charge))) == 3
     for count in (0, 6144000):
         path.write_text(label + data + "/" + str(count))
         assert effect_probes(path, frames, {121: 100})[121]["fx_quad_tint_passed_samples"] == count

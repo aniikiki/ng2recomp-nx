@@ -65,6 +65,51 @@ class StoreCards(unittest.TestCase):
         self.assertEqual(self.generated(store(0),'REX_MM_STORE_U32(r8.u32 + 4, r3.u32);',
                                          store(8)).count('MarkGuestStore'), 3)
 
+    def test_native_stack_aliases(self):
+        for reg in ('locr1', 'local_r1', 'mat_r1', 'reg_r1', 'bank.r1'):
+            for expr in (reg + '.u32 + -40', reg + '.u32'):
+                self.assertNotIn('MarkGuestStore', native_stores(f'REX_STORE_U32({expr}, v);'))
+            for expr in (reg + '0.u32 + 40', reg + '.u32 + r9.u32', 'x' + reg + '.u32'):
+                self.assertIn('MarkGuestStore', native_stores(f'REX_STORE_U32({expr}, v);'))
+            frame = f'ea = -224 + {reg}.u32;\nREX_STORE_U32(ea, v);'
+            self.assertNotIn('MarkGuestStore', native_stores(frame))
+
+    def test_native_stack_vectors(self):
+        start = 'ctx.r8.s64 = ctx.r1.s64 + -48;\n'
+        end = ('// stvx128 v10,r0,r8\nea = (ctx.r8.u32) & ~0xF;\n'
+               'simde_mm_store_si128((simde__m128i*)REX_RAW_ADDR(ea), v);')
+        math = 'simde_mm_store_ps(ctx.v10.f32, simde_mm_load_ps(ctx.v9.f32));\n'
+        self.assertNotIn('MarkGuestStore', native_stores(start + math + end))
+        for extra in ('loc_1:', 'other(ctx, base);', 'ctx.r8.u8 = 0;', 'ctx.r1.u32 = ea;',
+                      'simde_mm_store_ps(ctx.v10.f32, other(ctx));'):
+            self.assertIn('MarkGuestStore', native_stores(start + extra + '\n' + end))
+        for bad in (start.replace('-48', '65536') + end, start + end.replace('r8.', 'r9.'),
+                    start + end.replace('r8.u32', 'r8.u32 + r10.u32')):
+            self.assertIn('MarkGuestStore', native_stores(bad))
+
+    def test_device_cards(self):
+        field = 'REX_STORE_U64(bank.r3.u32 + 16376, r11.u64);'
+        code = native_stores('\n'.join((
+            field,
+            'static inline void state_0123ABCD(PPCContext& ctx, StateBank& bank, uint8_t* base) {',
+            field,
+            'REX_STORE_U64(bank.r3.u32 + 16377, r11.u64);',
+            'REX_STORE_U32(bank.r8.u32 + 28, r11.u32);',
+            'REX_STORE_U32(bank.r3.u32 + r4.u32, r11.u32);',
+            'REX_STORE_U32(bank.r3.u32 + -1, r11.u32);',
+            '}', field)))
+        self.assertEqual(code.count('MarkGuestStore'), 7)
+        self.assertEqual(code.count('if (bank.r3.u32 >'), 1)
+        self.assertIn(field + ' if (bank.r3.u32 > 0x9fffc000u) ng2::nx::MarkGuestStore', code)
+
+    def test_cursor_word(self):
+        code = native_stores('REX_STORE_U32(locr8.u32 + 20, r11.u32);\n'
+                             'REX_STORE_U64(locr8.u32 + 20, r11.u64);\n'
+                             'REX_STORE_U32(locr8.u32 + 24, r11.u32);')
+        self.assertEqual(code.count('MarkGuestStore'), 3)
+        self.assertEqual(code.count('if (locr8.u32 >= 0xa0000000u - 23u)'), 1)
+        self.assertIn('r11.u32); if (locr8.u32 >=', code)
+
     def test_reject_unsupported(self):
         for line in (b'REX_STORE_U32(++x, 1);', b'new_store(REX_RAW_ADDR(ea));',
                      b'REX_STORE_U128(ea, v);'):

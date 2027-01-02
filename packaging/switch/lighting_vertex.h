@@ -37,7 +37,8 @@ struct DirectionalLight {
     bool bounded;
   };
 
-  // Static strips evaluate a*d*d + (b*d + c), with d >= 1e-6.
+  // The full curves use either a*d*d + (b*d + c) or the lit strip's
+  // (a*s + b*sqrt(s)) + c for s >= 0. Keep each shader's add order.
   // Even for b < 0, b^2 <= 2ac keeps the denominator >= c/2 before
   // rounding. Cancellation is bounded since |bd| <= (a*d*d+c)/sqrt(2).
   // Compare exact binary32 products in binary64 after excluding tiny,
@@ -56,7 +57,7 @@ struct DirectionalLight {
   // coordinate can never be a nonzero subnormal. X remains unrestricted.
   // Inside the existing radius test this keeps the denominator finite
   // and positive. Disabled lights and unused lanes impose no constraints.
-  static Points points(const uint32_t* regs, uint32_t mask, bool mesh = false) {
+  static Points points(const uint32_t* regs, uint32_t mask, bool signedCurve = false) {
     if (!regs || mask > 15) return {false, false};
     constexpr uint32_t low = 0x37800000u, high = 0x47800000u;
     uint32_t linear = 0;
@@ -72,7 +73,7 @@ struct DirectionalLight {
                                      uint32x4_t{0, 0x7fffffffu, 0x7fffffffu, ~0u});
       valid = vandq_u32(valid, inRange(vsetq_lane_u32(low, position, 0)));
       auto a = vsetq_lane_u32(low, vld1q_u32(row + 104 * 4), 3);
-      if (mesh && (vgetq_lane_u32(a, 1) >> 31) && safeCurve(row + 104 * 4))
+      if (signedCurve && (vgetq_lane_u32(a, 1) >> 31) && safeCurve(row + 104 * 4))
         a = vandq_u32(a, uint32x4_t{~0u, 0x7fffffffu, ~0u, ~0u});
       linear |= vgetq_lane_u32(a, 1);
       const auto allowZero = vandq_u32(vceqzq_u32(a), uint32x4_t{0, ~0u, 0, 0});
@@ -90,7 +91,7 @@ struct DirectionalLight {
       const auto* pos = row + 96 * 4;
       if (!inRange(pos[1] & 0x7fffffffu) || !inRange(pos[2] & 0x7fffffffu) || !inRange(pos[3]) ||
           !inRange(a[0]) || !inRange(a[2]) ||
-          (a[1] && !inRange(a[1]) && !(mesh && safeCurve(a))))
+          (a[1] && !inRange(a[1]) && !(signedCurve && safeCurve(a))))
         return {attenuation(regs, mask), false};
       for (unsigned i = 0; i < 3; ++i)
         if (rgb[i] && !inRange(rgb[i])) return {attenuation(regs, mask), false};
@@ -355,7 +356,9 @@ struct InstanceFog {
     return empty(last) && (lights != 4 || empty(last - 4));
   }
 
-  static bool ramps(const uint32_t* fog, bool colored = false) {
+  // Fade-only particle programs export COLOR1.w. The distance and
+  // opacity depend on c43 and c44.xy, never on either RGB endpoint.
+  static bool alphaRamp(const uint32_t* fog) {
     if (!fog) return false;
     // A near plane at or below -1 makes the first distance difference
     // at least 1 for every finite vertex. Positive normal c44.x keeps
@@ -363,6 +366,15 @@ struct InstanceFog {
     if (fog[0] < 0xbf800000u || fog[0] >= 0xff800000u ||
         fog[1] < 0x00800000u || fog[1] >= fog[2] || fog[2] >= 0x7f800000u ||
         fog[3] < 0x00800000u || fog[3] > 0x3f800000u) return false;
+    // In the middle interval a finite nonzero sqrt is in [2^-75, 2^64].
+    // A nonzero difference from c43.y is at least 2^-99. Bounding
+    // c44.y keeps the product finite and either zero or normal.
+    return fog[5] >= 0x32800000u && fog[5] <= 0x4f800000u &&
+           fog[4] >= 0x00800000u && fog[4] < 0x7f800000u;
+  }
+
+  static bool ramps(const uint32_t* fog, bool colored = false) {
+    if (!alphaRamp(fog)) return false;
     if ((fog[12] | fog[13] | fog[14]) != 0) {
       if (!colored) return false;
       // A nonzero difference of these two colors is normal. Middle
@@ -372,13 +384,15 @@ struct InstanceFog {
         if (!channel(fog[8+i]) || (fog[12+i] && !channel(fog[12+i]))) return false;
       }
     }
-    // In the middle interval a finite nonzero sqrt is in [2^-75, 2^64].
-    // A nonzero difference from c43.y is at least 2^-99. Bounding
-    // c44.y keeps the product finite and either zero or normal.
-    if (fog[5] < 0x32800000u || fog[5] > 0x4f800000u) return false;
     auto positive = [](uint32_t word) { return word - 0x00800000u < 0x7f000000u; };
-    return positive(fog[4]) && positive(fog[8]) &&
-           positive(fog[9]) && positive(fog[10]);
+    return positive(fog[8]) && positive(fog[9]) && positive(fog[10]);
+  }
+
+  enum class Particle { generic, simple, colored };
+  static Particle particle(const uint32_t* fog, bool fade, bool allowColored) {
+    if (fade) return alphaRamp(fog) ? Particle::simple : Particle::generic;
+    if (!ramps(fog, allowColored)) return Particle::generic;
+    return (fog[12] | fog[13] | fog[14]) ? Particle::colored : Particle::simple;
   }
 
   static bool valid(const uint32_t* regs, unsigned lights) {
@@ -737,6 +751,17 @@ struct BoundedView {
 // The other programs read two unsigned byte indices into a late pose.
 struct GeometryVertex {
   static constexpr uint32_t count = 19, paletteBytes = 256 * 3 * 16;
+  // Raw draws, including a fallback from native skinning, can share the
+  // same ring. The shader build checks every slot-94 load in these programs.
+  static constexpr bool bytePalette(uint64_t vs) {
+    return vs == 0xd703ead1be6fb8eaULL || vs == 0xafdeef7a3efc0620ULL ||
+           vs == 0x731438f38b9c283aULL || vs == 0xd03a50e8a124940eULL;
+  }
+  static constexpr uint32_t rawPalettePrefix(uint64_t vs, uint32_t bytes, uint32_t pixelFetchMask2) {
+    // A pixel-stage vertex fetch has its own addressing and index.
+    return bytes >= (64u << 10) && !(pixelFetchMask2 & (1u << (94 - 64))) && bytePalette(vs)
+               ? paletteBytes : 0;
+  }
   // Guest bytes end at paletteBytes. Only the GPU allocation carries a
   // trailing uint4 with the two joint bounds and uniform alignment.
   static constexpr uint32_t paletteUploadBytes = paletteBytes + 256;

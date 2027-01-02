@@ -31,8 +31,29 @@ def group_vectors(body):
         ops.append(body[begin:end].splitlines()[-1])
         body = body[:begin] + body[end + 2:]
     body = body.replace('ctx.fpscr.disableFlushModeUnconditional();', '', 2)
-    at = body.index('ctx.fpscr.enableFlushModeUnconditional();') + len('ctx.fpscr.enableFlushModeUnconditional();')
-    return body[:at] + '\n' + '\n'.join(ops) + body[at:]
+    on = 'ctx.fpscr.enableFlushModeUnconditional();'
+    off = 'ctx.fpscr.disableFlushModeUnconditional();'
+    head, tail = body.split(on)
+    arithmetic, rest = tail.split(off)
+    # The smallest nonzero sum or difference is 2^-47 and its smallest
+    # nonzero scaled value is 2^-71. Keep the VMX mode for other inputs.
+    return head + '''const bool flush = !ng2::nx::RegularLightInputs(ctx.v13.u32, ctx.v0.u32) ||
+        !ng2::nx::RegularLightInputs(ctx.v12.u32, ctx.v11.u32);
+    if (flush) ''' + on + '\n' + '\n'.join(ops) + arithmetic + 'if (flush) ' + off + rest
+
+
+def material_scale(body):
+    # Each product is immediately stored and passed to the inlined
+    # 837EDF40 setter, which starts and ends in scalar mode. No result
+    # can be subnormal for the guarded pair of inputs.
+    for source in (12, 0):
+        marker = f'// vmulfp128 v0,v{source},v9\n\t'
+        mode = 'ctx.fpscr.enableFlushMode();'
+        if body.count(marker + mode) != 1:
+            raise ValueError('unexpected TU3 material scale')
+        body = body.replace(marker + mode, marker +
+                            f'if (!ng2::nx::RegularLightInputs(ctx.v{source}.u32, ctx.v9.u32)) {mode}')
+    return body
 
 
 def upload_rows(body):
@@ -89,6 +110,20 @@ def upload_rows(body):
     return body
 
 
+def scalar_comparison(body):
+    # Already in scalar mode on entry. Equality falls through to scalar
+    # loads. The mismatch branch selects its own mode before doing math.
+    # Do not apply this to 837F3668, whose fast exit leaves FZ enabled.
+    start = body.index('ctx.fpscr.enableFlushModeUnconditional();')
+    end = body.index('cr6.setFromMask(', start)
+    reset = 'ctx.fpscr.disableFlushModeUnconditional();'
+    if body[start:end].count('simde_mm_cmpeq_ps(') != 1 or body.count(reset) != 1:
+        raise ValueError('review TU3 material comparison')
+    return body[:start] + '''vst1q_u32(ctx.v0.u32, ng2::nx::MaterialEqual(
+        vld1q_u32(ctx.v0.u32), vld1q_u32(ctx.v13.u32)));
+    ''' + body[end:].replace(reset, '')
+
+
 def material(parts):
     sources = {}
     for (addr, digest), part in zip(EXPECTED.items(), parts, strict=True):
@@ -98,6 +133,9 @@ def material(parts):
         sources[addr] = body
     light_upload = upload_rows(sources.pop('837EE2A0'))
     del sources['837EFF00']
+    for addr in ('837F3580', '837F37A8'):
+        sources[addr] = scalar_comparison(sources[addr])
+    sources['837F3580'] = material_scale(sources['837F3580'])
     sources['837EDF40'] = group_vectors(sources['837EDF40'])
     regs = sorted(set(REG.findall('\n'.join(sources.values()))))
     enter = '\n'.join(f'    auto mat_{r} = ctx.{r};' for r in regs)

@@ -37,10 +37,13 @@ struct StripLookup {
 struct StripBlocks {
   static constexpr unsigned width = 128, limit = IndexCache::maxBytes / 2;
   static constexpr unsigned capacity = limit / width, restart = 0xffff;
-  static constexpr unsigned buildBudget = 32, testBudget = 1536;
+  static constexpr unsigned buildBudget = 32, testBudget = 2048;
   static constexpr unsigned lightBoxBudget = 16, lightScanBudget = 4;
   static constexpr unsigned group = 8;
-  using Pages = IndexPages<4>;
+  // Reuse partial strips across camera turns while the three frame
+  // slots pin live masks. If the 3 MiB pool cannot satisfy a request,
+  // the draw still has the existing transient upload path.
+  using Pages = IndexPages<12>;
   using Bits = std::array<uint64_t, capacity / 64>;
   using Box = RestMesh::Bounds;
   struct Key {
@@ -224,6 +227,34 @@ struct StripBlocks {
       }
       return split;
     }
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    // Four adjacent boxes in parallel. Deinterleave low/high XYZ from
+    // the same 24-byte layout used for the light proofs. Preserve both
+    // the order of operations and the scalar per-box guard.
+    unsigned retained(const Box* boxes) const {
+      static_assert(sizeof(Box) == 6*sizeof(float) && offsetof(Box, hi) == 3*sizeof(float));
+      const auto a = vld3q_f32(boxes[0].lo);
+      const auto b = vld3q_f32(boxes[2].lo);
+      const auto empty = vcgtq_f32(vuzp1q_f32(a.val[0], b.val[0]), vuzp2q_f32(a.val[0], b.val[0]));
+      float32x4_t d0 = vdupq_n_f32(k[3][0]), d1 = vdupq_n_f32(k[3][1]);
+      float32x4_t d2 = vdupq_n_f32(k[3][2]), d3 = vdupq_n_f32(k[3][3]);
+      auto guard = vdupq_n_f32(.02f + error[3]);
+      for (unsigned i = 0; i < 3; ++i) {
+        const auto lo = vuzp1q_f32(a.val[i], b.val[i]);
+        const auto hi = vuzp2q_f32(a.val[i], b.val[i]);
+        const auto coeff = vld1q_f32(k[i]);
+        guard = vaddq_f32(guard, vmulq_n_f32(vmaxq_f32(vabsq_f32(lo), vabsq_f32(hi)), error[i]));
+        d0 = vaddq_f32(d0, vminq_f32(vmulq_laneq_f32(lo, coeff, 0), vmulq_laneq_f32(hi, coeff, 0)));
+        d1 = vaddq_f32(d1, vminq_f32(vmulq_laneq_f32(lo, coeff, 1), vmulq_laneq_f32(hi, coeff, 1)));
+        d2 = vaddq_f32(d2, vminq_f32(vmulq_laneq_f32(lo, coeff, 2), vmulq_laneq_f32(hi, coeff, 2)));
+        d3 = vaddq_f32(d3, vminq_f32(vmulq_laneq_f32(lo, coeff, 3), vmulq_laneq_f32(hi, coeff, 3)));
+      }
+      const auto distance = vmaxq_f32(vmaxq_f32(d0, d1), vmaxq_f32(d2, d3));
+      const auto reject = vorrq_u32(empty, vcgtq_f32(distance, guard));
+      const uint32x4_t lanes = {1, 2, 4, 8};
+      return vaddvq_u32(vbicq_u32(lanes, reject));
+    }
+#endif
     bool outside(const Box& box) const { return classify<false>(box) == reject; }
   };
 
@@ -486,6 +517,19 @@ struct StripBlocks {
           continue;
         }
       }
+#if defined(__aarch64__) && defined(__ARM_NEON)
+      // Stay in the same parent and mask word. Near the early exit
+      // handle one child at a time to keep budget accounting identical.
+      static_assert(group % 4 == 0);
+      if (!(i % 4) && n-i >= 4 && (visible+4)*width*5 <= (key.count+width)*4) {
+        const unsigned bits = planes.retained(&blocks.boxes[i]);
+        testLeft -= 4;
+        visible += std::popcount(bits);
+        result.keep[i >> 6] |= uint64_t(bits) << (i & 63);
+        i += 3;
+        continue;
+      }
+#endif
       --testLeft;
       if (planes.outside(blocks.boxes[i])) continue;
       mark(result.keep,i);

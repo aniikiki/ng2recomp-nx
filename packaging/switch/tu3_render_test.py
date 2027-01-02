@@ -88,7 +88,19 @@ class RenderTests(unittest.TestCase):
         self.assertIn('words = {r23.u64, r24.u64}', text)
         self.assertIn('if (generic) sub_82327CA8(ctx, base);', text)
         self.assertEqual(text.count('sub_82327210(ctx, base);'), 1)
+        self.assertEqual(text.count('query_light_area(ctx, base, childSphere);'), 1)
+        child = text.split('loc_8232736C:', 1)[1].split('goto loc_8232736C;', 1)[0]
+        self.assertIn('ctx.r1.u32 < 0x10600 || ctx.r1.u32 > 0x9fffffc0u', child)
+        self.assertIn('childWords = {r26.u64, r25.u64}', child)
+        call = child.index('query_light_area(ctx, base, childSphere);')
+        self.assertLess(child.index('ctx.r5.u64 = REX_LOAD_U32(r11.u32 + r31.u32);'), call)
+        self.assertLess(child.index('ctx.lr = 0x8232738C;'), call)
+        self.assertLess(call, child.index('r11.u64 = REX_LOAD_U32(r29.u32 + 24);'))
         self.assertEqual(text.count('light_82328D98(ctx, bank, base);'), 1)
+        self.assertIn('REX_LOAD_U32(bank.r3.u32) != 5', text)
+        self.assertIn('VerifyRenderMath<112, 0, 0>(ctx, base, sub_82328D98,', text)
+        self.assertIn('light_82328D98(state, bank, memory);', text)
+        self.assertIn('bank.save(state);', text)
         self.assertEqual(text.count('light_82327B88(ctx, bank, base);'), 2)
         self.assertEqual(text.count('light_8231F8C8(ctx, bank, base);'), 1)
         self.assertEqual(text.count('bank.distanceReady = false;'), 1)
@@ -98,6 +110,10 @@ class RenderTests(unittest.TestCase):
         self.assertIn('veorq_u32(query, vld1q_u32(bank.v0.u32))', text)
         self.assertIn('bank.distanceReady && !vmaxvq_u32(vsetq_lane_u32(0, different, 0))', text)
         self.assertEqual(text.count('bank.v0 = distance;'), 1)
+        for center in (11, 12):
+            self.assertIn(f'RegularLightInputs(bank.v0.u32, bank.v{center}.u32)', text)
+        for mode in ('enable', 'disable'):
+            self.assertEqual(text.count(f'if (flush) ctx.fpscr.{mode}FlushModeUnconditional();'), 2)
         self.assertIn('visit_light_area(ctx, base, scene, output, false);\n        previous_miss = false;', text)
         self.assertIn('ng2::nx::Compared("light-area-hit"', text)
         self.assertIn('ng2::nx::Compared("light-distance"', text)
@@ -140,6 +156,21 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(text.count('#pragma GCC unroll 8'), 4)
         self.assertNotIn('loc_823D305C', text)
         self.assertIn('__imp__sub_823D2930(ctx, base);', text)
+        self.assertIn('__imp__sub_823C08D8(ctx, base);', text)
+        self.assertIn('vmaxvq_u32(vld1q_u32(ctx.v10.u32))', text)
+        self.assertIn('segment_detail(ctx, base);', text)
+        self.assertEqual(text.count('\n\tsub_823C0358(ctx, base);'), 1)
+        self.assertEqual(text.count('\n\tsub_823C08D8(ctx, base);'), 1)
+        self.assertEqual(text.count('\n\tsub_823C26E0(ctx, base);'), 1)
+        self.assertIn('verify_tree_probe(ctx, base)', text)
+        leaf = text.split('static void world_points(', 1)[1].split('REX_EXTERN(sub_823C0F10)', 1)[0]
+        self.assertEqual(leaf.count('std::memcpy(REX_RAW_ADDR('), 5)
+        self.assertEqual(leaf.count('ng2::nx::MarkGuestStore('), 10)
+        self.assertEqual(leaf.count('ctr.u64 = 0;'), 5)
+        self.assertNotIn('goto loc_', leaf)
+        self.assertIn('m + 64 > sp - 128 && m < sp', text)
+        self.assertIn('VerifyRenderMath<128, 0, 144>', text)
+        self.assertIn('__imp__sub_823C0F10(ctx, base);', text)
 
     def test_wrong_body(self):
         for address in EXPECTED:
@@ -179,9 +210,22 @@ class RenderTests(unittest.TestCase):
                 self.assertLess(code.index('sub_837F11C8(ctx, base);'), code.index('points.observe('))
                 self.assertIn('sub_8234BF58(ctx, base);', code)
             elif fn is state_chain:
+                from native_stores import native_stores
+                self.assertEqual(code.count('bank.r3.u32 <= 0x9fffc000u'), len(SETTERS))
+                instrumented = native_stores(code)
+                self.assertEqual(instrumented.count('if (bank.r3.u32 > 0x9fffc000u)'), 50)
+                self.assertIn('ng2::nx::MarkGuestStore(base, bank.r8.u32 + 28);', instrumented)
                 self.assertEqual(code.count('set_state<'), 15)
                 self.assertIn('bank.save(ctx); sub_837EF688(ctx, base); bank.load(ctx);', code)
                 self.assertIn('bank.save(ctx); REX_CALL_INDIRECT_FUNC(target); bank.load(ctx);', code)
+                restore = code.split('REX_EXTERN(sub_837EC688) {')[1]
+                samplers = restore.split('loc_837EC704:')[1].split('\n}')[0]
+                original = files[list(STATES).index('837EC688')].read_text()
+                tail = original.split('loc_837EC704:')[1].split('\n}')[0]
+                self.assertEqual(samplers, '\n    bank.save(ctx);' + tail)
+                self.assertEqual(samplers.count('REX_CALL_INDIRECT_FUNC(ctr.u32);'), 1)
+                self.assertLess(samplers.index('bank.save(ctx);'), samplers.index('loc_837EC710:'))
+                self.assertNotIn('bank.load(ctx);', samplers)
                 self.assertIn('set_state<68>', code)  # dynamic fallback
                 self.assertEqual(code.count('bind_837685B8(ctx, bank, base);'), 3)
                 self.assertEqual(code.count('bind_83768668(ctx, bank, base);'), 2)
@@ -222,6 +266,14 @@ class RenderTests(unittest.TestCase):
                 self.assertEqual(text, '')
             elif address == '8232AB30':
                 self.assertLess(text.index('renderPool.claim'), text.index('__imp__sub_8232AB30'))
+            elif address == '822F4508':
+                self.assertIn('837E1778', POOL_AUDIT)
+                self.assertNotIn('sub_837E1778(ctx, base);', text)
+                self.assertIn('VerifyRenderMath<96, 0, 0>', text)
+                self.assertIn('REX_LOAD_U16(item + 64)', text)
+                self.assertIn('ctx.r10.u64 = index;', text)
+                self.assertIn('if (int32_t(count) > 0)', text)
+                self.assertIn('REX_GUEST_ACCESSES_VOLATILE', text)
             elif address == '837548F0':
                 self.assertIn('REX_EXTERN(nx_sub_837548F0)', text)
                 self.assertIn('#ifdef REX_GUEST_ACCESSES_VOLATILE', text)
@@ -245,6 +297,7 @@ class RenderTests(unittest.TestCase):
                 self.assertIn('save();\n    sub_82327CA8(ctx, base);\n    local_', text)
                 self.assertIn('REX_LOAD_U32(ctx.r3.u32) != 5', text)
             if address in ('82328D98', '82327B88'):
+                self.assertIn('RegularLightInputs(local_v0.u32, local_v', text)
                 self.assertEqual(text.count('simde_mm_set_epi32(0, 0, 0, -1)'),
                                  1 if address == '82328D98' else 3)
 

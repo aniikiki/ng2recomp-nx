@@ -317,8 +317,8 @@ def swap_summary(path, rows, mission=9):
                         or min(p.values()) < 0 or not 1 <= p["frames"] <= 32
                         or p.get("diff_ns", 0) + p.get("cleanup_ns", 0) > p["upload_ns"]
                         or p.get("spans", 0) > p.get("pending", 0) * 8
-                        or p["covered"] + max(p["compared"], p["transferred"]) > p["requested"]
-                        or p["covered"] + p["compared"] + p["transferred"] < p["requested"]):
+                        or p["covered"] + p.get("trimmed", 0) + max(p["compared"], p["transferred"]) > p["requested"]
+                        or p["covered"] + p.get("trimmed", 0) + p["compared"] + p["transferred"] < p["requested"]):
                     raise ValueError(f"inconsistent late upload at attempt {first}")
                 late_slots[slot][first] = p
                 continue
@@ -440,7 +440,7 @@ def swap_summary(path, rows, mission=9):
             if n := t["frames"]:
                 yield (f"{prefix} late slot {slot} on {n} frames, KiB/frame " +
                        ", ".join(f"{k} {t[k]/n/1024:.2f}" for k in
-                                 ("requested", "covered", "compared", "transferred")) +
+                                 ("requested", "covered", "trimmed", "compared", "transferred")) +
                        ", mean ms " + ", ".join(f"{k[:-3]} {t[k]/n/1e6:.3f}" for k in
                                                 ("check_ns", "palette_ns", "upload_ns")))
                 if "diff_ns" in t:
@@ -678,14 +678,15 @@ def stage_marks(path, rows, samples, cuts):
     return marks
 
 
-DRAW_CLASSES = ("skin", "mesh", "blend")
+DRAW_CLASSES = ("skin", "mesh", "blend", "other")
 
 
 def draw_probes(path, rows, samples):
     """One rotating draw per class per sampled list. Never sum these as a frame."""
     selected = {row["attempt"] for row in rows}
     result = {}
-    label = "NG2 NX draws skin_mesh_blend="
+    current = "NG2 NX draws skin_mesh_blend_other="
+    previous = "NG2 NX draws skin_mesh_blend="
     extra = "NG2 NX remains attempt_path_ps_ns="
     counters = "NG2 NX coverage attempt_kind_path_ps_ns_samples="
     known_paths = {"culled", "settled", "settling", "history", "baked", "skin", "rigid",
@@ -699,17 +700,21 @@ def draw_probes(path, rows, samples):
         if extra in line:
             tags.extend(line.partition(extra)[2].strip().split(","))
             continue
-        if label not in line:
+        if current in line:
+            label, kinds = current, DRAW_CLASSES
+        elif previous in line:
+            label, kinds = previous, DRAW_CLASSES[:3]
+        else:
             continue
         for entry in line.partition(label)[2].strip().split(","):
             attempt, *classes = entry.split("/")
             attempt = int(attempt)
             if attempt not in selected:
                 continue
-            if attempt in result or len(classes) != len(DRAW_CLASSES):
+            if attempt in result or len(classes) != len(kinds):
                 raise ValueError(f"invalid GPU draw group at attempt {attempt}")
             row = result[attempt] = {}
-            for key, data in zip(DRAW_CLASSES, classes):
+            for key, data in zip(kinds, classes):
                 count, *fields = data.split(":")
                 count = int(count)
                 if count < 0:
@@ -763,6 +768,7 @@ def draw_probes(path, rows, samples):
     return result
 
 
+ACTION_TAGS = ("ninpo_spend", "izuna_candidate", "fall", "charge_begin", "charge_level", "charge_end")
 FX_KINDS = {"3fbfe20cd1cca7f5": "quad_fade", "6f7368cce12b52a9": "quad_tint",
             "8c68b792aaddd9f8": "strip_fade", "c7f64b7edffa560e": "strip_tint"}
 
@@ -786,7 +792,7 @@ def effect_probes(path, rows, samples):
     for line in path.open(errors="replace"):
         if "NG2 NX action " in line:
             tag, _, text = line.partition("NG2 NX action ")[2].partition(" ")
-            if tag not in ("ninpo_spend", "izuna_candidate", "fall"):
+            if tag not in ACTION_TAGS:
                 continue
             data = fields(text)
             tick = int(data["tick"])
@@ -819,7 +825,7 @@ def effect_probes(path, rows, samples):
 
 
 def effect_summary(effects):
-    for tag in ("ninpo_spend", "izuna_candidate", "fall"):
+    for tag in ACTION_TAGS:
         marks = [i for i, data in effects.items() if "fx_" + tag in data]
         if marks:
             yield f"{tag} observed at attempts " + ", ".join(map(str, sorted(marks)))
@@ -911,6 +917,7 @@ def export_csv(path, rows, samples, cuts, tails, stages=None, probes=None, effec
 def residency(path):
     """Group CPU time across whole sampling windows, never apportion it to a frame."""
     groups = {}
+    locations = {}
     rejected = {}
     def placement(mask, preferred, cpu3_ns=0):
         # Permission in the process descriptor is distinct from a thread's
@@ -931,6 +938,16 @@ def residency(path):
             body = line.partition("NG2 NX application_affinity ")[2].strip()
             data = fields(body)
             yield "application " + body + placement(data["main_mask"], data["preferred"])
+        if "NG2 NX cpu_location " in line:
+            data = fields(line.partition("NG2 NX cpu_location ")[2])
+            hits = list(map(int, data["hits"].split(",")))
+            if len(hits) != 4 or min(hits) < 0 or sum(hits) != 8:
+                raise ValueError("invalid CPU location samples")
+            key = (data["role"], data["mask"], data["preferred"])
+            sums = locations.setdefault(key, [0] * 4)
+            for i, n in enumerate(hits):
+                sums[i] += n
+            continue
         if "NG2 NX cpu_residency " not in line:
             continue
         body = line.partition("NG2 NX cpu_residency ")[2].strip()
@@ -953,6 +970,12 @@ def residency(path):
         yield (f"whole log {role} mask={mask} preferred={preferred} CPU 0/1/2/3 {shares}, "
                f"{sum(ns) / 1e6:.2f} ms across {n} complete windows"
                + placement(mask, preferred, ns[3]))
+    for (role, mask, preferred), hits in sorted(locations.items()):
+        counts = "/".join(map(str, hits))
+        warning = f" [CPU 3 seen in {hits[3]} samples]" if hits[3] else ""
+        yield (f"whole log {role} mask={mask} preferred={preferred} "
+               f"CPU 0/1/2/3 location counts {counts} over {sum(hits)} samples"
+               + placement(mask, preferred) + warning)
     for reason, n in sorted(rejected.items()):
         yield f"CPU residency {reason} count={n}"
 

@@ -38,4 +38,20 @@ inline bool CoreDeltas(const CoreTimes& previous, const CoreTimes& now,
   }
   return sum != 0 && sum + tolerance >= total;
 }
+
+// Some kernels account for thread time but only return the current
+// timeslice on per-core queries. Keep samples separate from durations.
+struct CoreLocations {
+  unsigned rejected = 0, samples = 0;
+  std::array<unsigned, 4> hits{};
+
+  bool active() const { return rejected >= 3; }
+  void observe(bool consistent) { rejected = consistent ? 0 : rejected + 1; }
+  bool add(unsigned cpu) {
+    if (cpu >= hits.size()) return false;
+    ++hits[cpu];
+    return ++samples == 8;
+  }
+  void clear() { hits = {}; samples = 0; }
+};
 }  // namespace ng2::nx

@@ -26,10 +26,31 @@ class AssetPages {
     }
   };
   struct Proof {
-    uint32_t load{};
+    uint32_t load{}, firstCheck{};
     uint64_t frame{};
     Range main{}, mips{};
     uint64_t content{};
+
+    constexpr Proof() = default;
+    // Loading a set of meshes together otherwise synchronizes their
+    // full comparisons every 32 or 64 frames. Advance the first one
+    // only. Once aligned, keep the full cadence for each clean asset.
+    constexpr Proof(uint32_t epoch, uint64_t now, Range data, Range levels,
+                    uint64_t hash, uint32_t initialPeriod = 0)
+        : load(epoch), frame(now), main(data), mips(levels), content(hash) {
+      if (initialPeriod) {
+        const uint32_t p = data.address / page;
+        const uint32_t slot = ((p ^ (p >> 9)) * 2654435761u) >> 29;
+        firstCheck = initialPeriod * (1u + ((slot - 1u - uint32_t(now / initialPeriod)) & 7u));
+      }
+    }
+    constexpr bool fresh(uint64_t now, uint32_t period) const {
+      const auto age = now - frame;
+      return age < uint64_t(period) * 8 && (!firstCheck || age < firstCheck);
+    }
+    constexpr bool matches(uint32_t epoch, Range data, Range levels, uint64_t hash) const {
+      return load == epoch && main == data && mips == levels && content == hash;
+    }
   };
   enum class State : uint8_t { Untracked, Verify, Reuse, Dirty };
   // An XG packed 16-bit index buffer. Its draws may start in the
@@ -78,20 +99,28 @@ class AssetPages {
       __atomic_store_n(StoreCards(base) + 0xa0000u + p, uint8_t{0}, __ATOMIC_RELAXED);
   }
 
+  // Only the two-page BC1 and BC3 base levels can use the smaller
+  // threshold. A packed mesh or a partial page keeps its usual checks.
+  static constexpr bool smallTexture(uint32_t shape, Range main, Range mips) {
+    const auto tag = shape & 0xff000000u;
+    return main.bytes == 2 * page && !(mips.bytes % page) &&
+           (tag == blockShape(18, 0, 0) || tag == blockShape(20, 0, 0));
+  }
+
   // Revalidate at the original phase after at most eight due checks.
   // A load, changed shape, cold range or invalid alias never supplies proof.
   State check(uint8_t* base, uint32_t load, uint32_t shape, uint64_t frame,
               uint32_t period, const Proof& proof, Range main, Range mips, uint64_t content) {
-    if (!load || (load & 1) || !shape || !main.valid() || main.bytes < minBytes ||
+    if (!load || (load & 1) || !shape || !main.valid() ||
+        (main.bytes < minBytes && !smallTexture(shape, main, mips)) ||
         (mips.bytes && !mips.valid()) ||
         owners_[main.address / page].load(std::memory_order_acquire) != owner(load, shape))
       return State::Untracked;
-    const bool previous = proof.load == load && proof.main == main && proof.mips == mips &&
-                          proof.content == content;
+    const bool previous = proof.matches(load, main, mips, content);
     auto* cards = StoreCards(base);
     if (!clean(cards, main, load, previous) || (mips.bytes && !clean(cards, mips, load, previous)))
       return State::Dirty;
-    return previous && frame - proof.frame < uint64_t(period) * 8 ? State::Reuse : State::Verify;
+    return previous && proof.fresh(frame, period) ? State::Reuse : State::Verify;
   }
 
   // The cache owns the exact draw key and checks the upload generation

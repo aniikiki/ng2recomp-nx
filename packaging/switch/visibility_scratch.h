@@ -10,9 +10,15 @@ namespace ng2::nx {
 struct VisibilityScratch {
   alignas(16) uint32_t words[16];
 
+  static constexpr bool scalarInput(uint32_t bits) {
+    const auto magnitude = bits & 0x7fffffffu;
+    return !magnitude || (magnitude >= 0x00800000u && magnitude < 0x7f800000u);
+  }
+
   // Do not change the sign/payload of a NaN or propagate denormals
   // differently from the guest. Read only the original input ranges.
-  static bool regularInputs(const uint8_t* sphere, const uint8_t* matrix, const uint8_t* view) {
+  static bool regularInputs(const uint8_t* sphere, const uint8_t* matrix, const uint8_t* view,
+                            const uint8_t* ortho = nullptr) {
     const auto bad = [](const uint8_t* p) {
       const auto raw = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p)));
       const auto mag = vshlq_n_u32(raw, 1);
@@ -38,6 +44,7 @@ struct VisibilityScratch {
       // The last two loads overlap by two words. Do not read past byte 55.
       mask = vorrq_u16(mask, vorrq_u16(pair(view, view + 16), pair(view + 32, view + 40)));
     }
+    if (ortho) mask = vorrq_u16(mask, vreinterpretq_u16_u32(bad(ortho)));
     return vmaxvq_u16(mask) == 0;
   }
 

@@ -59,6 +59,59 @@ struct StreamBudget {
   }
 };
 
+// Large, dense runs of BC images can become visible together. Observe
+// only allocation order and physical extent, never stage or asset IDs.
+// A run is a hint for loading. It cannot validate a texture at draw time.
+struct TexturePacks {
+  static constexpr unsigned run = 32, pending = 128, images = 96;
+  static constexpr unsigned bytes = 8u << 20, perSwap = 640u << 10;
+  // Leave room for several independently visible groups. Mip padding
+  // is charged separately to the hard byte limit at preparation time.
+  static constexpr unsigned maxRunBytes = bytes / 4;
+  static constexpr unsigned lifetime = 90 * 60;
+  static constexpr bool fits(uint64_t size, uint64_t held, unsigned count) {
+    return size && size <= perSwap && held <= bytes - size && count < images;
+  }
+  static constexpr bool live(uint32_t current, uint32_t epoch, uint64_t now, uint64_t since) {
+    return (epoch & 1u) && current && (current | 1u) == epoch && now >= since &&
+           now - since < lifetime;
+  }
+};
+
+template<class Fetch>
+class TexturePackProbe {
+  uint32_t load_{}, first_{}, last_{}, count_{};
+  uint64_t bytes_{};
+  std::array<Fetch, TexturePacks::run> images_{};
+ public:
+  // Bound the entire run before admitting it. Ignore a trailing partial
+  // run and never split a long scenery array into smaller candidates.
+  template<class Offer>
+  void observe(uint32_t load, const Fetch& f, bool bc, Offer offer) {
+    const uint32_t page = f.base_address & 0x1ffffu;
+    if (!bc || !page || load != load_ || page < first_ || page > last_) {
+      if (load == load_ && count_ >= 4 && count_ <= images_.size() &&
+          bytes_ >= (1u << 20) && bytes_ <= TexturePacks::maxRunBytes)
+        offer(images_, count_);
+      load_ = load;
+      count_ = 0;
+      bytes_ = 0;
+      if (!bc || !page) return;
+    }
+    const uint64_t blocks = uint64_t(f.size_2d.width / 4 + 1) * (f.size_2d.height / 4 + 1);
+    const uint64_t size = blocks * (uint32_t(f.format) == 18 ? 8 : 16);
+    const uint32_t pages = (size + 4095) / 4096;
+    // Allow room for mipmaps and allocation alignment.
+    first_ = page + pages;
+    last_ = page + 2 * pages + 8;
+    if (count_ <= images_.size()) {
+      if (count_ < images_.size()) images_[count_] = f;
+      ++count_;
+      bytes_ += size;
+    }
+  }
+};
+
 // Track base-level page boundaries of confirmed loads, never mip aliases.
 // A large, cold pack can otherwise consume the entire CPU staging budget.
 // Proximity is only a scheduling hint. It never authorizes a cache hit.

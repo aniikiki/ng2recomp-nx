@@ -1,5 +1,6 @@
 // Frame-level samples for pairing one Switch session with later Docker runs.
 #include "frame_stats.h"
+#include "replay_trace.h"
 #include "core_layout.h"
 #include <array>
 #include <atomic>
@@ -51,19 +52,32 @@ struct Residency {
   CoreTimes last{};
   int64_t total = -1;
   uint32_t count = 0;
-  bool unsupported = false;
+  CoreLocations locations;
 
   void sample(CpuRole role, int64_t now) {
-    if (unsupported || now < 0 || count++ % 120 != 0) return;
+    if (now < 0) return;
+    // At most four core queries per 120 observations on either path.
+    const auto interval = locations.active() ? 31u : 120u;
+    if (count++ % interval != 0) return;
     constexpr const char* names[] = {"logic", "producer", "worker", "render"};
     const auto* name = names[unsigned(role)];
     const auto h = threadGetCurHandle();
+    if (locations.active()) {
+      if (locations.add(svcGetCurrentProcessorNumber())) {
+        const auto actual = ReadAffinity(h);
+        const auto& n = locations.hits;
+        REXLOG_INFO("NG2 NX cpu_location role={} mask={:#x} preferred={} hits={},{},{},{}",
+                    name, actual.allowed, actual.preferred, n[0], n[1], n[2], n[3]);
+        locations.clear();
+      }
+      return;
+    }
     CoreTimes current{};
     for (unsigned i = 0; i < current.size(); ++i) {
       u64 ticks = 0;
       if (R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCount, h, i)) &&
           R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCountDeprecated, h, i))) {
-        unsupported = true;
+        locations.rejected = 3;
         REXLOG_INFO("NG2 NX cpu_residency role={} unavailable", name);
         return;
       }
@@ -71,7 +85,9 @@ struct Residency {
     }
     if (total >= 0) {
       CoreTimes delta{};
-      if (CoreDeltas(last, current, now - total, delta)) {
+      const bool consistent = CoreDeltas(last, current, now - total, delta);
+      locations.observe(consistent);
+      if (consistent) {
         const auto actual = ReadAffinity(h);
         REXLOG_INFO("NG2 NX cpu_residency role={} mask={:#x} preferred={} "
                     "core_ns={},{},{},{} total_ns={}", name, actual.allowed, actual.preferred,
@@ -199,6 +215,8 @@ void LogCalibration() {
               "create_texture_us,create_pipeline_us,create_shader_us,dk_draws,dk_full,dk_fragments,"
               "dk_invalidate,dk_uploads,dk_readbacks,dk_compiles,tu3_scene");
 }
+
+int64_t ReadThreadCpuNs() { return ThreadNs(); }
 
 // Each role has a single writer. Reads are between successive boundaries
 // on that thread. A role change or an unavailable counter has no usable delta.

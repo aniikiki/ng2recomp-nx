@@ -19,6 +19,25 @@ STREAMS = {
 }
 EXPECTED = {**TEXTURES, **STREAMS}
 
+STAGE_BIND = '''{
+        ng2::nx::StageTexture update;
+        const bool direct = update.prepare(ng2::guest::GetBases(), bank.r3.u32, bank.r4.u32, bank.r5.u32, bank.r6.u64);
+        if (direct && !ng2::nx::CompareNative()) {
+            update.publish(base, [](uint32_t word) {
+                ng2::nx::BindCheck(word);
+            });
+            bank.r3.u64 = update.binding.minMip;
+        } else {
+            bank.save(ctx); sub_83759978(ctx, base); bank.load(ctx);
+#ifdef NG2_NX_SMOKE
+            if (direct) {
+                static thread_local uint64_t checked;
+                ng2::nx::Compared("stage-texture", checked, update.matches(bank.r3.u32));
+            }
+#endif
+        }
+    }'''
+
 
 def stage_updates(parts):
     # Keep each chain independent. The texture path still selects its
@@ -27,7 +46,12 @@ def stage_updates(parts):
     split = len(TEXTURES)
     textures = _chain(parts[:split], TEXTURES, 'stage', ('837E0E38', '83759978'))
     streams = _chain(parts[split:], STREAMS, 'stream', ('837645C8', '83762290'))
-    return textures + '\n' + streams
+    bind = 'bank.save(ctx); sub_83759978(ctx, base); bank.load(ctx);'
+    if textures.count(bind) != 1:
+        raise ValueError('unexpected TU3 stage binding')
+    headers = ('#include "src/gpu/guest.h"\n#include "packaging/switch/native_draw.h"\n'
+               '#include "packaging/switch/frame_checks.h"\n')
+    return headers + textures.replace(bind, STAGE_BIND) + '\n' + streams
 
 
 def _chain(parts, expected, prefix, boundaries):

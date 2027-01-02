@@ -78,7 +78,71 @@ static void TestIndices() {
   assert(!draw().reused && draw().reused && seen == State::Verify);
 }
 
+static void TestRefresh() {
+  static_assert(sizeof(Proof) == 40);
+  for (uint32_t period : {4u, 8u}) {
+    for (uint64_t tick : {0ull, 1234ull, 0x100000023ull}) {
+      std::array<uint32_t, 8> counts{};
+      for (uint32_t p = 2; p < 4098; ++p) {
+        const Range block{p * 4096, 16384};
+        const Proof first{2, tick, block, {}, 19, period};
+        const uint32_t dt = first.firstCheck;
+        assert(dt && !(dt % period) && dt <= period * 8);
+        assert(first.fresh(tick + dt - 1, period) && !first.fresh(tick + dt, period));
+        assert(!first.fresh(tick - 1, period));
+        ++counts[dt / period - 1];
+        const Proof next{2, tick + dt, block, {}, 19};
+        assert(next.fresh(next.frame + 8 * period - 1, period));
+        assert(!next.fresh(next.frame + 8 * period, period));
+        assert(!next.matches(4, block, {}, 19) && !next.matches(2, block, {}, 20));
+      }
+      for (auto count : counts) assert(count >= 480 && count <= 544);
+    }
+  }
+}
+
+static void TestSmallTextures() {
+  auto pages = std::make_unique<AssetPages>();
+  constexpr uint32_t page = AssetPages::page;
+  constexpr Range base{0x1500000, 2 * page}, levels{0x21a0000, 6 * page};
+  uint32_t load = 2;
+  for (auto format : {18u, 20u}) {
+    const auto shape = AssetPages::blockShape(format, 127, 127);
+    for (Range tail : {Range{}, levels}) {
+      for (auto view : {0xa0000000u, 0xc0000000u, 0xe0000000u - page}) {
+        for (auto offset : {base.address, base.address + base.bytes - 1,
+                            tail.address, tail.address + tail.bytes - 1}) {
+          if (!tail.bytes && (!offset || offset == ~0u)) continue;
+          load += 2;
+          pages->relocated(load + 1, base.address, shape);
+          auto state = [&](uint32_t frame, Proof proof) {
+            return pages->check(nullptr, load, shape, frame, 8, proof, base, tail, 77);
+          };
+          Proof proof{load, 12, base, tail, 77};
+          assert(state(12, {}) == State::Verify);
+          assert(state(75, proof) == State::Reuse);
+          assert(state(76, proof) == State::Verify);
+          assert(state(18, {load, 12, base, tail, 78}) == State::Verify);
+          MarkGuestStore(nullptr, view + offset);
+          assert(state(21, proof) == State::Dirty);
+          assert(state(21, {}) == State::Dirty);
+        }
+      }
+    }
+  }
+  for (auto key : {base.bytes, AssetPages::indexShape(base.bytes), AssetPages::blockShape(6, 127, 127)}) {
+    load += 2;
+    pages->relocated(load + 1, base.address, key);
+    assert(pages->check(nullptr, load, key, 0, 8, {}, base, {}, 77) == State::Untracked);
+  }
+  const auto shape = AssetPages::blockShape(18, 127, 127);
+  assert(!AssetPages::smallTexture(shape, {base.address, page}, levels));
+  assert(!AssetPages::smallTexture(shape, base, {levels.address, 1}));
+}
+
 int main() {
+  TestSmallTextures();
+  TestRefresh();
   TestIndices();
   auto table = std::make_unique<AssetPages>();
   auto& a = *table;
@@ -123,15 +187,15 @@ int main() {
   a.relocated(101,base,shape);
   assert(probe({},40,100) == State::Verify);
   AssetPages::written(nullptr,base+bytes-8,24);
-  assert(probe({100,40},44,100) == State::Dirty);
+  assert(probe({100,40,{},{},0},44,100) == State::Dirty);
   const auto near=base+bytes-page;
   a.relocated(101,near,bytes);
   assert(a.check(nullptr,100,bytes,45,4,{}, {near,bytes},{}, 456) == State::Dirty);
-  assert(probe({100,40},46,100) == State::Dirty);
+  assert(probe({100,40,{},{},0},46,100) == State::Dirty);
   a.relocated(103,base,shape);
   assert(probe({},48,102) == State::Verify);
   AssetPages::guestWrite(nullptr,0xc0000000 + base - 2*page, 4*page);
-  assert(probe({102,48},50,102) == State::Dirty);
+  assert(probe({102,48,{},{},0},50,102) == State::Dirty);
   // A fresh streaming pack must be verified before reuse. A second
   // relocation, even to the exact same address, cancels that proof.
   a.streamed(nullptr, 104, base, bytes, shape);
